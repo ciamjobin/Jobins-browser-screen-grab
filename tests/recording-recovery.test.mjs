@@ -282,6 +282,7 @@ function createChrome() {
   const outputDialogRequests = [];
   const screenWindowRequests = [];
   const revealedDownloads = [];
+  const folderViewerRequests = [];
   const revealRecordingStates = [];
   const downloadUiEvents = [];
   const downloadLifecycleEvents = [];
@@ -383,6 +384,9 @@ function createChrome() {
       onConnect: runtimeOnConnect,
       onStartup: createEvent(),
       onInstalled: createEvent(),
+      getURL(path) {
+        return `chrome-extension://jshotz-test/${path}`;
+      },
       async sendMessage(message) {
         if (message.target === 'screen') {
           screenMessages.push(message);
@@ -443,6 +447,10 @@ function createChrome() {
       },
       async create(options) {
         const tab = { id: nextExportWindowId++, active: false };
+        if (options.url === chrome.runtime.getURL('folder-viewer.html')) {
+          folderViewerRequests.push(options);
+          return tab;
+        }
         exportRequests.push(options);
         const requestId = new URL(options.url, 'https://extension.test').searchParams.get('requestId');
         const complete = () => {
@@ -569,6 +577,7 @@ function createChrome() {
     liveTab,
     offscreenMessages,
     outputDialogRequests,
+    folderViewerRequests,
     screenMessages,
     storage,
     revealRecordingStates,
@@ -2026,6 +2035,11 @@ test('queues a settled navigation follow-up for a pending regular click capture'
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   globalThis.chrome = fixture.chrome;
+  let visibleCaptureCount = 0;
+  fixture.chrome.tabs.captureVisibleTab = async () => {
+    visibleCaptureCount += 1;
+    return `data:image/png;base64,${Buffer.from(`frame-of-${fixture.liveTab.url}`).toString('base64')}`;
+  };
 
   try {
     await loadBackground();
@@ -2048,10 +2062,16 @@ test('queues a settled navigation follow-up for a pending regular click capture'
     await Promise.all([clickCapture, navigation]);
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(fixture.captureCount(), 4);
-    assert.equal(state.sequence, 41);
-    assert.equal(state.captures.at(-1).reason, 'click');
-    assert.equal(state.captures.at(-1).url, 'https://example.test/confirmation');
+    assert.equal(visibleCaptureCount, 3);
+    // The click keeps the page it was performed on; the landing page becomes its own step.
+    assert.equal(state.sequence, 42);
+    assert.deepEqual(
+      state.captures.slice(-2).map(({ reason, url }) => ({ reason, url })),
+      [
+        { reason: 'click', url: 'https://example.test/recovered' },
+        { reason: 'navigation', url: 'https://example.test/confirmation' }
+      ]
+    );
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -2100,6 +2120,70 @@ test('captures a slow redirected landing page after the action frame is saved', 
     globalThis.chrome = originalChrome;
   }
 });
+
+// Captures are queued, so a burst of actions is processed well after the page has moved on.
+for (const { reason, label } of [
+  { reason: 'click', label: 'Sign in' },
+  { reason: 'link-action', label: 'Open statement' }
+]) {
+  test(`illustrates a queued ${reason} step with the page the user acted on`, async () => {
+    const originalChrome = globalThis.chrome;
+    const fixture = createChrome();
+    globalThis.chrome = fixture.chrome;
+    const actionUrl = fixture.liveTab.url;
+    let bufferedFrames = 0;
+    let queued = [];
+
+    try {
+      fixture.chrome.tabs.captureVisibleTab = async () => {
+        bufferedFrames += 1;
+        return `data:image/png;base64,${Buffer.from(`frame-of-${fixture.liveTab.url}`).toString('base64')}`;
+      };
+      await loadBackground();
+      const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+      await sendMessage(messageListener, { type: 'GET_STATE' });
+      fixture.blockOffscreenProcessing();
+
+      queued = [
+        sendMessage(
+          messageListener,
+          { type: 'CLICK_CAPTURE', reason: 'click', label: 'Earlier step', actionAt: Date.now() },
+          { tab: fixture.liveTab }
+        ),
+        sendMessage(
+          messageListener,
+          { type: 'CLICK_CAPTURE', reason, label, actionAt: Date.now() + 1 },
+          { tab: fixture.liveTab }
+        )
+      ];
+
+      await waitForCondition(() => bufferedFrames === 2, 'Both action frames were not buffered.');
+      // The queue is still draining when the submitted action lands on the next page.
+      fixture.liveTab.url = 'https://example.test/next-step';
+      fixture.liveTab.title = 'Next step';
+      fixture.releaseOffscreenProcessing();
+      await Promise.all(queued);
+
+      assert.equal(
+        Buffer.from(fixture.offscreenMessages.at(-1).dataUrl.split(',')[1], 'base64').toString(),
+        `frame-of-${actionUrl}`
+      );
+      const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+      assert.deepEqual(
+        state.captures.slice(-2).map(({ reason: storedReason, label: storedLabel, url, title }) =>
+          ({ reason: storedReason, label: storedLabel, url, title })),
+        [
+          { reason: 'click', label: 'Earlier step', url: actionUrl, title: 'Recovered page' },
+          { reason, label, url: actionUrl, title: 'Recovered page' }
+        ]
+      );
+    } finally {
+      fixture.releaseOffscreenProcessing();
+      await Promise.allSettled(queued);
+      globalThis.chrome = originalChrome;
+    }
+  });
+}
 
 test('uses post-render live screen frames for redirected landing pages', async () => {
   const originalChrome = globalThis.chrome;
@@ -4170,7 +4254,7 @@ test('stops and saves folder-named timestamped PDF and Word documents together',
 
     assert.equal(saved.recording, false);
     assert.equal(saved.fileLocationOpened, true);
-    assert.equal(saved.fileLocationFallback, true);
+    assert.equal(saved.fileLocationFallback, false);
     assert.equal(saved.savedOutputFilenames.length, 2);
     const sharedBase = /^session_before_crash_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}$/;
     const pdfBase = saved.savedOutputFilenames[0].replace(/\.pdf$/, '');
@@ -4181,7 +4265,10 @@ test('stops and saves folder-named timestamped PDF and Word documents together',
     assert.ok(folder.written.has(`${pdfBase}.pdf`));
     assert.ok(folder.written.has(`${pdfBase}.docx`));
     assert.equal(fixture.exportRequests.length, 0);
-    assert.deepEqual(fixture.revealedDownloads, ['default-folder']);
+    assert.deepEqual(fixture.folderViewerRequests, [{
+      url: 'chrome-extension://jshotz-test/folder-viewer.html'
+    }]);
+    assert.deepEqual(fixture.revealedDownloads, []);
     const manifest = JSON.parse(folder.written.get('flow-manifest.json'));
     assert.ok(
       manifest.debugLog.some((line) =>

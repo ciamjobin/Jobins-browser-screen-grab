@@ -80,10 +80,10 @@ function setSavedStatus(result, reveal = false) {
       : [];
   if (!names.length) throw new Error(result?.lastError || 'JShotz did not create an output file.');
   let message = `Saved ${names.join(' and ')}.`;
-  if (reveal && state?.outputFolder?.name) {
-    message += ' Opened Downloads; Chrome cannot directly open the selected capture folder.';
-  } else if (reveal && result?.fileLocationOpened === false) {
+  if (reveal && result?.fileLocationOpened === false) {
     message += ` Could not open the file location: ${result.fileLocationError || 'Chrome did not provide a download location.'}`;
+  } else if (reveal && state?.outputFolder?.name) {
+    message += ' Opened the attached folder in JShotz.';
   } else if (reveal) {
     message += result?.fileLocationFallback ? ' Opened Downloads.' : ' Opened the file location.';
   }

@@ -949,10 +949,9 @@ async function captureVisibleTabWithRetry(windowId) {
 }
 
 async function grabPngDataUrl(captureRequest, tab) {
-  if (
-    captureRequest.bufferedViewportDataUrl &&
-    captureRequest.bufferedViewportUrl === tab.url
-  ) return captureRequest.bufferedViewportDataUrl;
+  // Once the action frame exists it stays authoritative. Falling back to a live frame here would
+  // illustrate the action with whichever page the queue has since caught up to.
+  if (captureRequest.bufferedViewportDataUrl) return captureRequest.bufferedViewportDataUrl;
   let bufferedScreenError = '';
   if (captureRequest.bufferedScreenFrameId) {
     const buffered = await askScreen('SCREEN_TAKE_BUFFERED', {
@@ -2932,10 +2931,8 @@ async function performCapture(captureRequest) {
           ? 'ok'
           : 'fell back to visible frame'
       : 'n/a';
-    const usesBufferedViewport = Boolean(
-      captureRequest.bufferedViewportDataUrl &&
-      captureRequest.bufferedViewportUrl === page.url
-    );
+    // The title and URL have to describe the buffered frame, not the page that replaced it.
+    const usesBufferedViewport = Boolean(captureRequest.bufferedViewportDataUrl);
     const capture = {
       title: usesBufferedViewport && captureRequest.bufferedViewportTitle
         ? captureRequest.bufferedViewportTitle
@@ -4331,6 +4328,17 @@ async function revealSavedFiles(downloadId) {
   }
 }
 
+async function openSelectedCaptureFolder() {
+  try {
+    await chrome.tabs.create({ url: chrome.runtime.getURL('folder-viewer.html') });
+    return { opened: true, fallback: false };
+  } catch (error) {
+    const message = error?.message || String(error);
+    console.warn('Could not open the selected capture folder viewer:', message);
+    return { opened: false, fallback: false, error: message };
+  }
+}
+
 async function waitForDownloadCompletion(downloadId) {
   if (
     !Number.isSafeInteger(downloadId) ||
@@ -4777,11 +4785,10 @@ async function stopRecording(
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   try {
     await updateBadge(next);
-    // The output is complete before the recording is marked stopped, then its folder is revealed.
-    // File System Access handles do not expose a native path. For a selected capture folder,
-    // opening Downloads is the closest location browser extensions may reveal.
     if (shouldRevealSavedFiles) {
-      fileLocationResult = await revealSavedFiles(savedToFolder ? undefined : revealId);
+      fileLocationResult = savedToFolder
+        ? await openSelectedCaptureFolder()
+        : await revealSavedFiles(revealId);
     }
     return {
       ...next,

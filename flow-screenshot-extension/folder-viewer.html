@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Attached Folder | JShotz</title>
+  <link rel="stylesheet" href="folder-viewer.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="page-header">
+      <div class="brand-line">
+        <span class="brand-mark" aria-hidden="true">JS</span>
+        <span>JShotz <span class="brand-divider">/</span> Attached folder</span>
+      </div>
+      <div class="title-row">
+        <div class="title-copy">
+          <h1 id="folderName">Capture folder</h1>
+          <p id="folderStatus" role="status" aria-live="polite">Loading attached folder...</p>
+        </div>
+        <div class="header-actions">
+          <button id="refreshFolder" class="button secondary" type="button">Refresh</button>
+          <button id="reconnectFolder" class="button primary" type="button" hidden>Reconnect access</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="files-section" aria-labelledby="filesHeading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Folder contents</p>
+            <h2 id="filesHeading">Files</h2>
+          </div>
+          <span id="fileCount" class="file-count">Loading</span>
+        </div>
+        <ul id="fileList" class="file-list" aria-live="polite"></ul>
+        <p id="emptyMessage" class="empty-message" hidden>This folder is empty.</p>
+        <p id="errorMessage" class="error-message" role="alert" hidden></p>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="folder-viewer.js"></script>
+</body>
+</html>

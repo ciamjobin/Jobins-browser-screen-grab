@@ -115,9 +115,10 @@ async function openPopup(
   state = reconnectedFolderState,
   activeTabId = null,
   existingSessionFolders = [],
-  attachedFolderName = null
+  attachedFolderName = null,
+  attachedFolderFiles = []
 ) {
-  await page.addInitScript(({ state, activeTabId, existingSessionFolders, attachedFolderName }) => {
+  await page.addInitScript(({ state, activeTabId, existingSessionFolders, attachedFolderName, attachedFolderFiles }) => {
     let currentState = JSON.parse(JSON.stringify(state));
     const copyState = () => JSON.parse(JSON.stringify(currentState));
     window.__updatePopupState = (patch) => {
@@ -134,7 +135,20 @@ async function openPopup(
         name: attachedFolderName,
         queryPermission: async () => 'granted',
         requestPermission: async () => 'granted',
-        async *values() {}
+        async *values() {
+          for (const fileName of attachedFolderFiles) {
+            yield {
+              kind: 'file',
+              name: fileName,
+              async getFile() {
+                return new File(['test file contents'], fileName, {
+                  type: fileName.endsWith('.json') ? 'application/json' : 'image/png',
+                  lastModified: 1710000000000
+                });
+              }
+            };
+          }
+        }
       };
       Object.defineProperty(window, 'indexedDB', { configurable: true, value: {
         open() {
@@ -265,7 +279,7 @@ async function openPopup(
         }
       }
     };
-  }, { state, activeTabId, existingSessionFolders, attachedFolderName });
+  }, { state, activeTabId, existingSessionFolders, attachedFolderName, attachedFolderFiles });
   await page.route(`${popupOrigin}/**`, fulfillPopupAsset);
   await page.goto(popupUrl);
   const recordingElsewhere = Boolean(
@@ -440,6 +454,44 @@ test('Ctrl+Alt+S saves, stops, and requests the file location', async ({ page })
     window.__popupMessages.find((message) => message.type === 'STOP')
   );
   expect(stopMessage.reveal).toBe(true);
+});
+
+test('reports that save and open location opened the attached folder viewer', async ({ page }) => {
+  await openPopup(
+    page,
+    { ...reconnectedFolderState, outputFolder: { name: 'Working captures' } },
+    null,
+    [],
+    'Working captures'
+  );
+
+  await page.keyboard.press('Control+Alt+S');
+  await page.keyboard.press('Control+Alt+S');
+
+  await expect(page.locator('#toast')).toHaveText(
+    'Saved as Working captures.pdf and opened the attached folder in JShotz.'
+  );
+  const stopMessage = await page.evaluate(() =>
+    window.__popupMessages.find((message) => message.type === 'STOP')
+  );
+  expect(stopMessage.reveal).toBe(true);
+});
+
+test('folder viewer lists files from the attached capture folder', async ({ page }) => {
+  await openPopup(
+    page,
+    { ...reconnectedFolderState, outputFolder: { name: 'Working captures' } },
+    null,
+    [],
+    'Working captures',
+    ['step-01.png', 'flow-manifest.json']
+  );
+  await page.goto(`${popupOrigin}/folder-viewer.html`);
+
+  await expect(page.getByRole('heading', { name: 'Working captures' })).toBeVisible();
+  await expect(page.getByRole('listitem')).toHaveCount(2);
+  await expect(page.getByRole('link', { name: 'Open step-01.png' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Download flow-manifest.json' })).toBeVisible();
 });
 
 test('generates selected evidence documents after a recording stops', async ({ page }) => {

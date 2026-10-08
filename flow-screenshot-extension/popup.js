@@ -146,7 +146,9 @@ function showSaveResult(state, { locationRequested = false, selectedFolderName =
   if (names.length) {
     if (locationRequested) {
       const message = selectedFolderName
-        ? `Saved as ${names.join(' and ')}. Opened Downloads; Chrome cannot directly open the selected capture folder.`
+        ? state?.fileLocationOpened === false
+          ? `Saved as ${names.join(' and ')}, but could not open the attached folder in JShotz: ${state.fileLocationError || 'The folder viewer could not be opened.'}`
+          : `Saved as ${names.join(' and ')} and opened the attached folder in JShotz.`
         : state?.fileLocationOpened === false
           ? `Saved as ${names.join(' and ')}, but could not open the file location: ${state.fileLocationError || 'Chrome did not provide a download location.'}`
           : state?.fileLocationFallback
@@ -154,6 +156,9 @@ function showSaveResult(state, { locationRequested = false, selectedFolderName =
             : `Saved as ${names.join(' and ')} and opened the file location.`;
       statusEl.textContent = message;
       statusEl.className = state?.fileLocationOpened === false ? 'status error' : 'status idle';
+      if (selectedFolderName) {
+        showToast(message, state?.fileLocationOpened === false ? 'error' : 'success');
+      }
       return;
     }
     showToast(`Saved as ${names.join(' and ')}`);
