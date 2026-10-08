@@ -6,6 +6,15 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 
 const run = promisify(execFile);
+
+// Compress-Archive reports failures as non-terminating errors, which still leave PowerShell's exit
+// code at 0, so a missing archive would otherwise look like a successful build.
+async function compressArchive(command, archivePath) {
+  await run('powershell', ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; ${command}`]);
+  await readFile(archivePath).catch(() => {
+    throw new Error(`Compress-Archive reported success but did not write ${path.basename(archivePath)}`);
+  });
+}
 const SRC = 'flow-screenshot-extension';
 const OUT = 'dist';
 
@@ -41,11 +50,10 @@ for (const [target, config] of Object.entries(TARGETS)) {
   }
 
   const zip = path.resolve(OUT, `${packageName}-${version}-${target}.zip`);
-  await run('powershell', [
-    '-NoProfile',
-    '-Command',
-    `Compress-Archive -Path '${path.resolve(stage)}\\*' -DestinationPath '${zip}' -CompressionLevel Optimal -Force`
-  ]);
+  await compressArchive(
+    `Compress-Archive -Path '${path.resolve(stage)}\\*' -DestinationPath '${zip}' -CompressionLevel Optimal -Force`,
+    zip
+  );
 
   const files = await readdir(stage);
   console.log(`${target.padEnd(12)} ${files.length} files -> ${path.basename(zip)}`);
@@ -60,11 +68,10 @@ const teamReleaseFiles = [
 for (const file of teamReleaseFiles) await readFile(file);
 
 const teamReleaseZip = path.resolve(OUT, `${packageName}-${version}-team-release.zip`);
-await run('powershell', [
-  '-NoProfile',
-  '-Command',
-  `Compress-Archive -LiteralPath ${teamReleaseFiles.map((file) => `'${file}'`).join(',')} -DestinationPath '${teamReleaseZip}' -CompressionLevel Optimal -Force`
-]);
+await compressArchive(
+  `Compress-Archive -LiteralPath ${teamReleaseFiles.map((file) => `'${file}'`).join(',')} -DestinationPath '${teamReleaseZip}' -CompressionLevel Optimal -Force`,
+  teamReleaseZip
+);
 console.log(`${'team release'.padEnd(12)} ${teamReleaseFiles.length} files -> ${path.basename(teamReleaseZip)}`);
 
 await writeFile(path.join(OUT, 'VERSION'), `${version}\n`);

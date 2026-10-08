@@ -2124,7 +2124,8 @@ test('captures a slow redirected landing page after the action frame is saved', 
 // Captures are queued, so a burst of actions is processed well after the page has moved on.
 for (const { reason, label } of [
   { reason: 'click', label: 'Sign in' },
-  { reason: 'link-action', label: 'Open statement' }
+  { reason: 'field-edited', label: 'username edited' },
+  { reason: 'toggle', label: 'sms = checked' }
 ]) {
   test(`illustrates a queued ${reason} step with the page the user acted on`, async () => {
     const originalChrome = globalThis.chrome;
@@ -2184,6 +2185,57 @@ for (const { reason, label } of [
     }
   });
 }
+
+test('gives every action in a burst its own frame without waiting on the page', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const actions = [
+    { reason: 'field-edited', label: 'username edited' },
+    { reason: 'click', label: 'Continue' },
+    { reason: 'field-edited', label: 'code edited' },
+    { reason: 'toggle', label: 'sms = checked' },
+    { reason: 'click', label: 'Verify' },
+    { reason: 'field-edited', label: 'password edited' }
+  ];
+  let screen = 0;
+  let queued = [];
+
+  try {
+    // Each action happens on a different screen of the same single-page flow.
+    fixture.chrome.tabs.captureVisibleTab = async () => {
+      screen += 1;
+      return `data:image/png;base64,${Buffer.from(`screen-${screen}`).toString('base64')}`;
+    };
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+
+    queued = actions.map(({ reason, label }, index) => sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason, label, actionAt: (index + 1) * 1000 },
+      { tab: fixture.liveTab }
+    ));
+    await Promise.all(queued);
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.deepEqual(
+      state.captures.slice(-actions.length).map(({ label }) => label),
+      actions.map(({ label }) => label)
+    );
+    // Distinct frames, in action order: no step reuses another step's screenshot.
+    assert.deepEqual(
+      fixture.offscreenMessages.map(({ dataUrl }) =>
+        Buffer.from(dataUrl.split(',')[1], 'base64').toString()
+      ),
+      actions.map((_, index) => `screen-${index + 1}`)
+    );
+    assert.equal(fixture.captureTimeline().includes('render-settle-start'), false);
+  } finally {
+    await Promise.allSettled(queued);
+    globalThis.chrome = originalChrome;
+  }
+});
 
 test('uses post-render live screen frames for redirected landing pages', async () => {
   const originalChrome = globalThis.chrome;

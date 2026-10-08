@@ -414,6 +414,17 @@ const USER_ACTION_REASONS = new Set([
   'modal-link-action'
 ]);
 
+// A step is evidence of the page the user acted on, so these reasons capture their pixels and page
+// details together at action time instead of re-reading either one after the queue catches up.
+const ACTION_FRAME_REASONS = new Set([
+  ...USER_ACTION_REASONS,
+  'field-edited',
+  'modal-edited',
+  'toggle',
+  'modal-toggle',
+  'text-selected'
+]);
+
 function shouldKeepDuplicate(reason, apiRows) {
   return apiRows.length > 0 || !DEDUPE_REASONS.has(reason);
 }
@@ -736,7 +747,7 @@ function bufferActionViewport(captureState, captureTarget, reason) {
       if (
         !state.recording ||
         state.paused ||
-        !USER_ACTION_REASONS.has(reason) ||
+        !ACTION_FRAME_REASONS.has(reason) ||
         isLinkCaptureReason(reason) ||
         state.settings.fullPage && FULL_PAGE_REASONS.has(reason) ||
         (state.settings.captureMode !== 'tab' && state.settings.captureMode !== 'api') ||
@@ -744,7 +755,8 @@ function bufferActionViewport(captureState, captureTarget, reason) {
       ) return null;
       const before = await chrome.tabs.get(captureTarget.tabId).catch(() => null);
       if (!before) return null;
-      const dataUrl = await captureVisibleTabWithRetry(captureTarget.windowId).catch(() => null);
+      // Give up quickly: these run in bursts, so a long retry ladder here would stall the queue.
+      const dataUrl = await captureVisibleTabWithRetry(captureTarget.windowId, 1).catch(() => null);
       if (!dataUrl) return null;
       const after = await chrome.tabs.get(captureTarget.tabId).catch(() => null);
       if (!after || before.url !== after.url) return null;
@@ -931,16 +943,16 @@ function isTabAccessDenied(error) {
   );
 }
 
-async function captureVisibleTabWithRetry(windowId) {
+async function captureVisibleTabWithRetry(windowId, maxRetries = CAPTURE_RETRY_DELAYS_MS.length) {
   let lastError = null;
-  for (let attempt = 0; attempt <= CAPTURE_RETRY_DELAYS_MS.length; attempt += 1) {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
       return await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
     } catch (error) {
       lastError = error;
       // Retrying cannot restore a revoked activeTab grant or a denied host permission.
       if (isTabAccessDenied(error)) break;
-      const wait = CAPTURE_RETRY_DELAYS_MS[attempt];
+      const wait = attempt < maxRetries ? CAPTURE_RETRY_DELAYS_MS[attempt] : undefined;
       if (wait === undefined) break;
       await delay(wait);
     }
@@ -2864,9 +2876,13 @@ async function performCapture(captureRequest) {
   const state = await getState();
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
 
+  // An action frame already holds the pixels and page details from the moment of the action, so
+  // there is nothing left to settle or render-wait for. Skipping both keeps the queue short enough
+  // that later actions still get a frame of their own.
+  const hasActionFrame = Boolean(captureRequest.bufferedViewportDataUrl);
   // Let the page settle (navigation paint, click-driven UI updates) before grabbing the frame.
   const settle =
-    captureRequest.bufferedScreenFrameId || reason === 'toggle' ||
+    hasActionFrame || captureRequest.bufferedScreenFrameId || reason === 'toggle' ||
     reason === 'modal-toggle'
       ? 0
       : reason === 'navigation'
@@ -2876,12 +2892,12 @@ async function performCapture(captureRequest) {
           : reason === 'dialog-opened'
             ? 550
             : 450;
-  await delay(settings.captureApi ? settle + 500 : settle);
+  if (settle) await delay(settings.captureApi ? settle + 500 : settle);
 
   await waitForNewTabLinkTarget(target);
   const tabId = target?.tabId;
   if (!Number.isSafeInteger(tabId)) return;
-  await waitForRenderedPage(tabId, reason);
+  if (!hasActionFrame) await waitForRenderedPage(tabId, reason);
   const latest = await getState();
   if (!isActiveCapture(latest, sessionId, captureGeneration)) return;
   if (reason === 'devtools-update' && latest.settings.captureMode !== 'screen') {
@@ -2974,7 +2990,16 @@ async function performCapture(captureRequest) {
         if (wantsFullPage) await setFullPageProgressVisibility(tab.id, false);
       }
     }
-    return await persistCapture({ ...capture, rawDataUrl });
+    // A transition frame is retaken once the page settles, so read the details off the frame that
+    // was actually kept rather than the ones collected before the wait.
+    const settledPage = !usesBufferedViewport && PAGE_TRANSITION_REASONS.has(reason)
+      ? await getPageContext(tab.id, await chrome.tabs.get(tab.id).catch(() => tab))
+      : null;
+    return await persistCapture({
+      ...capture,
+      ...(settledPage ? { title: settledPage.title, url: settledPage.url } : {}),
+      rawDataUrl
+    });
   } finally {
     if (wantsFullPage) await clearFullPageProgress(tab.id);
   }
