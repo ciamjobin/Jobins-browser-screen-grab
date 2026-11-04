@@ -1,6 +1,6 @@
 # JShotz User Guide
 
-**Version 3.14.7**
+**Version 3.14.11**
 
 JShotz is a browser extension for Chrome, Edge, and Firefox that records a browsing flow as clean
 screenshots and exports PDF or Word documents. Each document shows the action time above its image
@@ -26,14 +26,14 @@ happened in a browser session.
 ## 1. Installing the extension
 
 **Chrome / Edge**
-1. Unzip `JShotz-3.14.7-chrome-edge.zip`.
+1. Unzip `JShotz-3.14.11-chrome-edge.zip`.
 2. Go to `chrome://extensions` (or `edge://extensions`).
 3. Turn on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the unzipped folder that contains `manifest.json`.
 5. If updating, remove or disable the old version first so only one JShotz copy is loaded.
 
 **Firefox**
-1. Unzip `JShotz-3.14.7-firefox.zip`.
+1. Unzip `JShotz-3.14.11-firefox.zip`.
 2. Go to `about:debugging#/runtime/this-firefox`.
 3. Click **Load Temporary Add-on** and select the `manifest.json` inside the unzipped folder.
 4. Firefox 128+ is required.

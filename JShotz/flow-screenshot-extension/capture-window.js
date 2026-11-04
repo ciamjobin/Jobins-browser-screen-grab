@@ -211,6 +211,17 @@ async function takeBufferedFrame(frameId) {
   return { dataUrl: await blobDataUrl(blob) };
 }
 
+// Captures that are cancelled, skipped or fail never take their frame; free it so the buffer only
+// holds frames that are still waiting in the capture queue.
+function discardBufferedFrame(frameId) {
+  const blob = bufferedFrames.get(frameId);
+  if (!blob) return false;
+  bufferedFrames.delete(frameId);
+  bufferedBytes = Math.max(0, bufferedBytes - blob.size);
+  reportScreenMemoryStatus();
+  return true;
+}
+
 function sampleSource(source, width, height) {
   try {
     sampleCanvas.width = SAMPLE_WIDTH;
@@ -514,8 +525,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       );
       break;
     case 'SCREEN_FRAME_PROCESSED':
+      discardBufferedFrame(message.frameId);
       releaseAutomaticFrame(message.frameId);
       sendResponse({ ok: true });
+      break;
+    case 'SCREEN_DISCARD_BUFFERED':
+      sendResponse({ ok: true, discarded: discardBufferedFrame(message.frameId) });
       break;
     case 'SCREEN_SUPPRESS_MONITOR':
       suppressVisualMonitor(message.durationMs);

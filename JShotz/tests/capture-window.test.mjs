@@ -356,6 +356,27 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
     assert.equal(queuedResponse.dataUrl, fullFrame);
   }
 
+  const unusedFrame = await new Promise((resolveResponse) => {
+    runtimeListeners[0]({ target: 'screen', type: 'SCREEN_BUFFER_CAPTURE' }, {}, resolveResponse);
+  });
+  const discardResponse = await new Promise((resolveResponse) => {
+    runtimeListeners[0](
+      { target: 'screen', type: 'SCREEN_DISCARD_BUFFERED', frameId: unusedFrame.frameId },
+      {},
+      resolveResponse
+    );
+  });
+  assert.equal(discardResponse.ok, true);
+  assert.equal(discardResponse.discarded, true);
+  const discardedTake = await new Promise((resolveResponse) => {
+    runtimeListeners[0](
+      { target: 'screen', type: 'SCREEN_TAKE_BUFFERED', frameId: unusedFrame.frameId },
+      {},
+      resolveResponse
+    );
+  });
+  assert.ok(discardedTake.error);
+
   for (let sampleNumber = 0; sampleNumber < 7; sampleNumber += 1) {
     now += 250;
     sample = new Uint8ClampedArray(sample);

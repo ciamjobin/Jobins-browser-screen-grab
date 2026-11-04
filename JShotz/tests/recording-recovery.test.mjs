@@ -304,6 +304,7 @@ function createChrome() {
   let nextExportWindowId = 1000;
   let completeOutputDuringWindowCreate = false;
   let sendUnrelatedOutputBeforeCompletion = false;
+  let outputCompletionDelayMs = 0;
   const captureTimeline = [];
   let renderSettlePending = false;
   let resolveRenderSettle = null;
@@ -408,6 +409,7 @@ function createChrome() {
           if (message.type === 'SCREEN_SUPPRESS_MONITOR') return { ok: true };
           if (message.type === 'SCREEN_SET_ACTIVE') return { ok: true, active: Boolean(message.active) };
           if (message.type === 'SCREEN_FRAME_PROCESSED') return { ok: true };
+          if (message.type === 'SCREEN_DISCARD_BUFFERED') return { ok: true, discarded: true };
           if (message.type === 'SCREEN_STOP') {
             downloadLifecycleEvents.push('screen-stop');
             return { ok: true };
@@ -476,7 +478,7 @@ function createChrome() {
           complete();
         };
         if (completeOutputDuringWindowCreate) sendCompletion();
-        else setTimeout(sendCompletion, 0);
+        else setTimeout(sendCompletion, outputCompletionDelayMs);
         return tab;
       },
       async remove(tabId) {
@@ -641,6 +643,9 @@ function createChrome() {
     },
     setUnrelatedOutputBeforeCompletion(value) {
       sendUnrelatedOutputBeforeCompletion = value;
+    },
+    setOutputCompletionDelayMs(value) {
+      outputCompletionDelayMs = value;
     },
     addExistingDownload(filename) {
       existingDownloadFilenames.add(filename);
@@ -1821,11 +1826,10 @@ test('waits for the rendered page before capturing a title-driven SPA transition
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
     assert.equal(state.recording, true);
     assert.equal(state.sequence, 41);
-    assert.equal(fixture.captureCount(), 2);
+    assert.equal(fixture.captureCount(), 1);
     assert.deepEqual(fixture.captureTimeline(), [
       'render-settle-start',
       'render-settle-complete',
-      'capture-visible-tab',
       'capture-visible-tab'
     ]);
   } finally {
@@ -1918,7 +1922,7 @@ test('captures a same-URL title change while an action screenshot is still proce
   }
 });
 
-test('waits for the rendered page before capturing a navigation link', async () => {
+test('captures a navigation link from the page it was clicked on', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   fixture.setRenderSettlePending(true);
@@ -1929,37 +1933,148 @@ test('waits for the rendered page before capturing a navigation link', async () 
     const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
     await sendMessage(messageListener, { type: 'GET_STATE' });
     const actionAt = Date.UTC(2026, 8, 15, 13, 6, 10);
+    const sourceUrl = fixture.liveTab.url;
 
-    const linkClicked = sendMessage(
+    // The link step is evidence of the click, so its frame is grabbed at once, before the
+    // destination renders; the destination is recorded by its own navigation capture.
+    await sendMessage(
       messageListener,
-      { type: 'CLICK_CAPTURE', reason: 'link', label: 'Privacy and security', actionAt },
+      { type: 'CLICK_CAPTURE', reason: 'link', label: 'Privacy and security', actionAt, pageUrl: sourceUrl },
       { tab: fixture.liveTab }
     );
-    await fixture.waitForRenderSettle();
-
-    assert.equal(fixture.captureCount(), 0);
-    assert.deepEqual(fixture.captureTimeline(), ['render-settle-start']);
-
-    fixture.liveTab.title = 'Privacy and security';
-    fixture.liveTab.url = 'https://example.test/privacy';
-    fixture.resolveRenderSettle();
-    await linkClicked;
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
     assert.equal(state.sequence, 41);
     assert.equal(fixture.captureCount(), 1);
-    assert.equal(state.captures.at(-1).title, 'Privacy and security');
-    assert.equal(state.captures.at(-1).url, 'https://example.test/privacy');
+    assert.equal(state.captures.at(-1).reason, 'link');
+    assert.equal(state.captures.at(-1).url, sourceUrl);
     assert.equal(state.captures.at(-1).actionAt, new Date(actionAt).toISOString());
-    assert.deepEqual(fixture.offscreenMessages.at(-1).titleBar, {
-      title: 'Privacy and security',
-      url: 'https://example.test/privacy'
+    assert.deepEqual(fixture.captureTimeline(), ['capture-visible-tab']);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('uses the last frame of the clicked page when a link navigated before its grab', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const sourceUrl = fixture.liveTab.url;
+
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Open menu', pageUrl: sourceUrl },
+      { tab: fixture.liveTab }
+    );
+    assert.equal(fixture.captureCount(), 1);
+
+    fixture.liveTab.title = 'Privacy and security';
+    fixture.liveTab.url = 'https://example.test/privacy';
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'link', label: 'Privacy and security', pageUrl: sourceUrl },
+      { tab: fixture.liveTab }
+    );
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(fixture.captureCount(), 1);
+    assert.equal(state.captures.at(-1).reason, 'link');
+    assert.equal(state.captures.at(-1).url, sourceUrl);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog.some((line) =>
+        line.includes('BUFFER_FALLBACK_LAST_FRAME reason=link why=page-replaced')
+      )
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('releases the screen frame of a click that opened a dialog', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: true,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen',
+          savePng: false,
+          savePdf: false
+        }
+      }
     });
-    assert.deepEqual(fixture.captureTimeline(), [
-      'render-settle-start',
-      'render-settle-complete',
-      'capture-visible-tab'
-    ]);
+    const actionAt = Date.now();
+    const pending = sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Delete', actionAt, dialogGrace: true },
+      { tab: fixture.liveTab }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    await sendMessage(messageListener, { type: 'CANCEL_ACTION', actionAt, label: 'Delete' }, { tab: fixture.liveTab });
+    await pending;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const log = fixture.storageSnapshot().flowRecorderLog || [];
+      if (log.some((line) => line.includes('SCREEN_FRAME_DISCARDED click'))) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const buffered = fixture.screenMessages.find(({ type }) => type === 'SCREEN_BUFFER_CAPTURE');
+    assert.ok(buffered);
+    assert.equal(fixture.screenMessages.filter(({ type }) => type === 'SCREEN_TAKE_BUFFERED').length, 0);
+    const discarded = fixture.screenMessages.filter(({ type }) => type === 'SCREEN_DISCARD_BUFFERED');
+    assert.equal(discarded.length, 1);
+    assert.match(discarded[0].frameId, /^frame-/);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('SCREEN_FRAME_DISCARDED click'))
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('captures a navigation link from the clicked page in API mode', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    const sourceUrl = fixture.liveTab.url;
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Open menu', pageUrl: sourceUrl },
+      { tab: fixture.liveTab }
+    );
+    const before = fixture.captureCount();
+
+    fixture.liveTab.title = 'Privacy and security';
+    fixture.liveTab.url = 'https://example.test/privacy';
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'link', label: 'Privacy and security', pageUrl: sourceUrl },
+      { tab: fixture.liveTab }
+    );
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(fixture.captureCount(), before);
+    assert.equal(state.captures.at(-1).reason, 'link');
+    assert.equal(state.captures.at(-1).url, sourceUrl);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -1991,7 +2106,7 @@ test('captures committed URL-bar navigation but ignores a late page completion',
     });
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(fixture.captureCount(), 2);
+    assert.equal(fixture.captureCount(), 1);
     assert.equal(state.captures.at(-1).reason, 'navigation');
     assert.equal(state.captures.at(-1).url, 'https://example.test/news');
   } finally {
@@ -2023,7 +2138,7 @@ test('coalesces a navigation title update into its committed navigation capture'
     await navigation;
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(fixture.captureCount(), 2);
+    assert.equal(fixture.captureCount(), 1);
     assert.equal(state.sequence, 41);
     assert.equal(state.captures.at(-1).reason, 'navigation');
   } finally {
@@ -2062,7 +2177,7 @@ test('queues a settled navigation follow-up for a pending regular click capture'
     await Promise.all([clickCapture, navigation]);
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(visibleCaptureCount, 3);
+    assert.equal(visibleCaptureCount, 2);
     // The click keeps the page it was performed on; the landing page becomes its own step.
     assert.equal(state.sequence, 42);
     assert.deepEqual(
@@ -2115,7 +2230,7 @@ test('captures a slow redirected landing page after the action frame is saved', 
     assert.equal(landed.sequence, 42);
     assert.equal(landed.captures.at(-1).reason, 'navigation');
     assert.equal(landed.captures.at(-1).url, 'https://landing.example.test/home');
-    assert.equal(visibleCaptureCount, 3);
+    assert.equal(visibleCaptureCount, 2);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -2339,9 +2454,97 @@ test('captures only the final landing page in an API-mode redirect chain', async
     assert.equal(state.captures.at(-1).url, 'https://landing.example.test/plan-home');
     assert.ok(
       fixture.storageSnapshot().flowRecorderLog.some((line) =>
-        line.includes('CAPTURE_SKIPPED_STALE navigation') && line.includes('/authorize')
+        /CAPTURE_(SKIPPED_STALE|SUPERSEDED) #\d+ navigation/.test(line) && line.includes('/authorize')
       )
     );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('captures a snapshot of an endless redirect loop instead of superseding every hop', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  fixture.chrome.tabs.captureVisibleTab = async () =>
+    `data:image/png;base64,${Buffer.from(fixture.liveTab.url).toString('base64')}`;
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+
+    const hops = [];
+    let path = '/auth/error';
+    for (let hop = 0; hop < 12; hop += 1) {
+      path += '/auth/error';
+      fixture.liveTab.title = 'Error';
+      fixture.liveTab.url = `https://example.test${path}`;
+      hops.push(fixture.chrome.webNavigation.onCommitted.listeners[0]({
+        tabId: fixture.liveTab.id,
+        frameId: 0,
+        url: fixture.liveTab.url,
+        transitionType: 'link',
+        transitionQualifiers: ['client_redirect']
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    await Promise.all(hops);
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.ok(state.sequence >= 41, `expected a capture of the loop, sequence=${state.sequence}`);
+    assert.ok(state.captures.some((capture) => String(capture.url || '').includes('/auth/error/auth/error')));
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('TRANSITION_LOOP_SNAPSHOT'))
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('API mode attaches page API calls to the next capture', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+
+    const response = await sendMessage(
+      messageListener,
+      {
+        type: 'API_CAPTURE',
+        detail: {
+          outcome: 'success',
+          url: 'https://example.test/api/send-code',
+          method: 'POST',
+          status: 200,
+          payload: '{}',
+          body: '{"sent":true}'
+        }
+      },
+      { tab: fixture.liveTab, url: fixture.liveTab.url }
+    );
+    assert.equal(response?.ok, true);
+    assert.equal((await sendMessage(messageListener, { type: 'GET_STATE' })).apiSeen, 1);
+
+    await sendMessage(messageListener, { type: 'CLICK_CAPTURE', reason: 'click', label: 'Send code' }, {
+      tab: fixture.liveTab
+    });
+    let last;
+    for (let attempt = 0; attempt < 40 && !last; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      last = (await sendMessage(messageListener, { type: 'GET_STATE' })).captures.find(
+        (capture) => capture.label === 'Send code'
+      );
+    }
+    assert.ok(last, 'click capture was stored');
+    assert.equal(last.mode, 'api');
+    assert.equal(last.apiCalls, 1);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -2451,6 +2654,53 @@ test('captures refresh, browser history, and typed-address navigations with expl
       assert.equal(state.captures.at(-1).url, fixture.liveTab.url);
     }
   } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('captures a bookmark-loaded page as soon as the user starts using it while it is still busy', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+
+  try {
+    globalThis.chrome = fixture.chrome;
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    fixture.liveTab.title = 'Register';
+    fixture.liveTab.url = 'https://registration-uat.example.test/?appId=1104';
+    fixture.setRenderSettlePending(true);
+
+    const committed = fixture.chrome.webNavigation.onCommitted.listeners[0]({
+      tabId: fixture.liveTab.id,
+      frameId: 0,
+      url: fixture.liveTab.url,
+      transitionType: 'auto_bookmark',
+      transitionQualifiers: []
+    });
+    await fixture.waitForRenderSettle();
+    const capturesBeforeInput = fixture.captureCount();
+
+    await sendMessage(
+      messageListener,
+      { type: 'USER_INPUT_STARTED', input: 'pointerdown', pageUrl: fixture.liveTab.url },
+      { tab: { id: fixture.liveTab.id }, frameId: 0 }
+    );
+    await committed;
+
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    for (let attempt = 0; attempt < 50 && state.sequence < 41; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    }
+    assert.ok(fixture.captureCount() > capturesBeforeInput, 'the page frame is grabbed after the input interrupt');
+    assert.ok(!fixture.captureTimeline().includes('render-settle-complete'), 'did not wait for the busy page to settle');
+    assert.equal(state.sequence, 41);
+    assert.equal(state.captures.at(-1).reason, 'typed-navigation');
+    assert.equal(state.captures.at(-1).url, fixture.liveTab.url);
+    assert.ok(fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('RENDER_SETTLE_USER_INPUT_REPORTED')));
+  } finally {
+    fixture.resolveRenderSettle();
     globalThis.chrome = originalChrome;
   }
 });
@@ -2908,7 +3158,7 @@ test('captures a new-tab link from the page it opens', async () => {
     assert.equal(state.captures.at(-1).title, 'Privacy and security');
     assert.equal(state.captures.at(-1).url, 'https://example.test/privacy');
     assert.equal(capturedTabId, privacyTab.id);
-    assert.equal(fixture.captureCount(), 3);
+    assert.equal(fixture.captureCount(), 2);
     assert.deepEqual(fixture.offscreenMessages.at(-1).titleBar, {
       title: 'Privacy and security',
       url: 'https://example.test/privacy'
@@ -3254,6 +3504,135 @@ test('ignores another output window completion while saving a checkpoint', async
   }
 });
 
+test('does not fail a checkpoint when the export tab closes before OUTPUT_DONE arrives', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  fixture.setOutputCompletionDelayMs(80);
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+
+    const savePromise = sendMessage(messageListener, {
+      type: 'SAVE_FLOW',
+      outputFilename: 'close-race',
+      outputFormats: ['pdf']
+    });
+    for (let attempt = 0; attempt < 20 && fixture.exportRequests.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(fixture.exportRequests.length, 1);
+    await fixture.chrome.tabs.onRemoved.listeners[0](1000, { windowId: fixture.liveTab.windowId, isWindowClosing: false });
+
+    const saved = await savePromise;
+    assert.equal(saved.recording, true);
+    assert.equal(saved.lastError, null);
+    assert.match(saved.savedPdfFilename, /^.+_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.pdf$/);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('joins a repeated Stop click instead of exporting twice', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  fixture.setOutputCompletionDelayMs(60);
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+
+    const stopMessage = { type: 'STOP', outputFilename: 'double-stop', outputFormats: ['pdf'] };
+    const [first, second] = await Promise.all([
+      sendMessage(messageListener, stopMessage),
+      sendMessage(messageListener, stopMessage)
+    ]);
+
+    assert.equal(first.recording, false);
+    assert.equal(second.recording, false);
+    assert.equal(first.lastError, null);
+    assert.equal(second.lastError, null);
+    assert.equal(fixture.exportRequests.length, 1);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('LIFECYCLE_JOINED stopping'))
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('retries the export when the hidden output tab is navigated away by a bookmark', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  fixture.setOutputCompletionDelayMs(80);
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+
+    const savePromise = sendMessage(messageListener, {
+      type: 'SAVE_FLOW',
+      outputFilename: 'hijacked-export',
+      outputFormats: ['pdf']
+    });
+    for (let attempt = 0; attempt < 20 && fixture.exportRequests.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(fixture.exportRequests.length, 1);
+    const hijackedTabId = 1000;
+    await Promise.all(
+      fixture.chrome.tabs.onUpdated.listeners.map((listener) =>
+        listener(hijackedTabId, { url: 'https://registration-uat.example/?appId=1104' }, {
+          id: hijackedTabId,
+          url: 'https://registration-uat.example/?appId=1104'
+        })
+      )
+    );
+
+    const saved = await savePromise;
+    assert.equal(saved.recording, true);
+    assert.equal(saved.lastError, null);
+    assert.equal(fixture.exportRequests.length, 2);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('OUTPUT_TAB_HIJACKED'))
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('keeps the recorder on the page tab instead of adopting a JShotz exporter tab', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const exporterTab = {
+    id: 777,
+    windowId: fixture.liveTab.windowId,
+    active: true,
+    url: 'chrome-extension://jshotz-test/exporter.html?filename=Jshotz%2FJShotz-interim.pdf'
+  };
+  fixture.chrome.tabs.query = async () => [{ ...exporterTab }, { ...fixture.liveTab }];
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.notEqual(state.tabId, exporterTab.id);
+    assert.equal(state.tabId, fixture.liveTab.id);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
 test('keeps the interim PDF when stopping without a final document', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
@@ -3451,6 +3830,60 @@ test('falls back to Downloads when the output file location cannot be revealed d
     assert.deepEqual(fixture.revealRecordingStates, [false]);
   } finally {
     globalThis.chrome = originalChrome;
+  }
+});
+
+test('runs a single resume when Continue recording is clicked repeatedly', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalIndexedDb = globalThis.indexedDB;
+  const fixture = createChrome();
+  const folder = createResumeFolder();
+  globalThis.chrome = fixture.chrome;
+  globalThis.indexedDB = createIndexedDb();
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: false,
+        settings: {
+          captureMode: 'tab',
+          captureOnClick: true,
+          captureOnScroll: true,
+          captureApi: false,
+          stampTimestamp: false,
+          fullPage: false,
+          savePng: false,
+          savePdf: false
+        }
+      }
+    });
+    await saveCaptureFolder(folder.directoryHandle);
+    await loadBackground();
+
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const resumeMessage = {
+      type: 'RESUME_FROM_FOLDER',
+      settings: { captureMode: 'tab', fullPage: false, savePng: false, savePdf: false }
+    };
+    const results = await Promise.all([
+      sendMessage(messageListener, resumeMessage),
+      sendMessage(messageListener, resumeMessage),
+      sendMessage(messageListener, resumeMessage)
+    ]);
+
+    for (const resumed of results) {
+      assert.equal(resumed.recording, true);
+      assert.equal(resumed.sequence, 2);
+    }
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.sequence, 2);
+    assert.equal(state.captures.length, 2);
+    const log = fixture.storageSnapshot().flowRecorderLog;
+    assert.equal(log.filter((line) => line.includes('SESSION_RESUMED')).length, 1);
+    assert.equal([...folder.written.keys()].filter((name) => /^00[2-9]_.*\.png$/.test(name)).length, 1);
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.indexedDB = originalIndexedDb;
   }
 });
 
@@ -4167,6 +4600,74 @@ test('checkpoints capture metadata to the selected folder before stop', async ()
     assert.equal(manifest.screenshots[0].title, fixture.liveTab.title);
     assert.equal(manifest.screenshots[0].reason, 'manual');
   } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.indexedDB = originalIndexedDb;
+  }
+});
+
+test('writes the folder manifest once a capture burst has caught up', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalIndexedDb = globalThis.indexedDB;
+  const fixture = createChrome();
+  const folder = createResumeFolder({ withPreviousCapture: false });
+  globalThis.chrome = fixture.chrome;
+  globalThis.indexedDB = createIndexedDb();
+  let manifestWrites = 0;
+  const realGetFileHandle = folder.directoryHandle.getFileHandle.bind(folder.directoryHandle);
+  folder.directoryHandle.getFileHandle = async (name, options) => {
+    if (name === 'flow-manifest.json') manifestWrites += 1;
+    return realGetFileHandle(name, options);
+  };
+  let queued = [];
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true,
+        tabId: fixture.liveTab.id,
+        windowId: fixture.liveTab.windowId,
+        sessionId: fixture.sessionId,
+        sequence: 0,
+        captures: [],
+        trackedTabIds: [fixture.liveTab.id],
+        outputFolder: { name: folder.directoryHandle.name },
+        settings: {
+          captureMode: 'tab',
+          captureOnClick: true,
+          captureOnScroll: true,
+          captureApi: false,
+          fullPage: false,
+          savePng: true,
+          savePdf: false
+        }
+      },
+      flowRecorderSessionTracking: {
+        sessionId: fixture.sessionId,
+        tabIds: [fixture.liveTab.id],
+        windowIds: [fixture.liveTab.windowId]
+      }
+    });
+    await saveCaptureFolder(folder.directoryHandle);
+    await loadBackground();
+
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    queued = Array.from({ length: 6 }, (_, index) => sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: `Step ${index + 1}`, actionAt: (index + 1) * 1000 },
+      { tab: fixture.liveTab }
+    ));
+    await Promise.all(queued);
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.captures.length, 6);
+    // Every screenshot is on disk, but the backlog did not pay to rewrite the manifest each time.
+    assert.equal(state.captures.every(({ filename }) => folder.written.has(filename)), true);
+    assert.ok(manifestWrites < 6, `manifest rewritten ${manifestWrites} times for 6 captures`);
+    const manifest = JSON.parse(folder.written.get('flow-manifest.json'));
+    assert.equal(manifest.screenshotCount, 6);
+  } finally {
+    await Promise.allSettled(queued);
     globalThis.chrome = originalChrome;
     globalThis.indexedDB = originalIndexedDb;
   }

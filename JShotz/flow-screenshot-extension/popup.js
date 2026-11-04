@@ -324,6 +324,9 @@ async function beginRecording(sessionFolderName) {
 
 async function continueFromAttachedFolder() {
   if (!requireAvailableCaptureMode()) return false;
+  // The saved folder handle loads asynchronously when the popup opens; a quick click must wait for
+  // it rather than asking the user to pick the folder again.
+  if (selectedCaptureFolderHandle?.kind !== 'directory') await preloadSelectedCaptureFolder();
   const directoryHandle = selectedCaptureFolderHandle;
   if (directoryHandle?.kind !== 'directory') {
     showToast('Choose the folder containing earlier screenshots to continue.');
@@ -602,7 +605,7 @@ function updateResumeCaptureButton(state) {
   resumeCaptureFromFolderEl.disabled = Boolean(state?.recording) && !reconnecting;
   continueRecordingEl.hidden = Boolean(state?.recording || state?.recordingElsewhere);
   continueRecordingEl.disabled =
-    standalonePopup || Boolean(state?.recording || state?.recordingElsewhere);
+    standalonePopup || Boolean(state?.recording || state?.recordingElsewhere || state?.lifecycleBusy);
 }
 
 function hasCompletedEvidence(state) {
@@ -719,7 +722,16 @@ function render(state) {
   const bufferedCount = Math.max(0, Number(state?.pendingCaptureCount) || 0);
   const bufferedStatus = bufferedCount ? ` \u00b7 ${bufferedCount} buffered` : '';
   const captureModeSelectionNeeded = !sessionRecording && !controls.captureMode.value;
-  if (captureModeSelectionNeeded) {
+  const busyLabel = {
+    starting: 'Starting a new recording\u2026',
+    resuming: 'Continuing from the capture folder\u2026',
+    preparing: 'Reading the capture folder\u2026',
+    stopping: 'Stopping and saving evidence\u2026'
+  }[state?.lifecycleBusy];
+  if (busyLabel) {
+    statusEl.textContent = busyLabel;
+    statusEl.className = 'status idle';
+  } else if (captureModeSelectionNeeded) {
     statusEl.textContent = 'Choose an available capture source before starting.';
     statusEl.className = 'status error';
   } else if (problem) {
@@ -753,7 +765,7 @@ function render(state) {
       ? 'Stop recording'
       : 'Start new recording';
   toggleEl.classList.toggle('stop', recording);
-  if (!awaitingChoice) toggleEl.disabled = standalonePopup || recordingElsewhere;
+  if (!awaitingChoice) toggleEl.disabled = standalonePopup || recordingElsewhere || Boolean(busyLabel);
   pauseResumeEl.hidden = !recording;
   pauseResumeEl.disabled = !recording;
   pauseResumeEl.textContent = paused ? 'Continue recording' : 'Pause recording';
@@ -936,6 +948,7 @@ async function finishRecording(
   if (keepFiles && opensDownloadLocation) {
     statusEl.textContent = 'The document is being created. Please wait. The folder will open when ready...';
   }
+  statusEl.className = 'status recording';
   stoppingStatusText = statusEl.textContent;
   const payload = {
     keepFiles,

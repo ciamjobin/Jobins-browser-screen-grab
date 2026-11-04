@@ -91,6 +91,8 @@ function resetRecordingSession() {
   cookieConsentSurfaces = [];
   scrollAnchors = new WeakMap();
   capturedDialogs = new WeakSet();
+  if (messageWatch) clearTimeout(messageWatch.timer);
+  messageWatch = null;
   document.getElementById('jshotz-full-page-progress')?.remove();
   document.getElementById('jshotz-full-page-progress-style')?.remove();
 }
@@ -145,8 +147,53 @@ function requestCapture(reason, label, options = {}, actionAt) {
   // ordinary full-page capture; that must not read as a user scroll.
   if (!isScrollCapture(reason)) suppressScrollUntil = requestedAt + 2500;
 
-  sendRuntimeMessage({ type: 'CLICK_CAPTURE', reason, label, ...options, actionAt: sourceActionAt });
+  sendRuntimeMessage({
+    type: 'CLICK_CAPTURE',
+    reason,
+    label,
+    pageUrl: String(window.location?.href || ''),
+    ...options,
+    actionAt: sourceActionAt
+  });
 }
+
+// Records how each click was classified, so a step missing from the output can be traced to the
+// click that should have produced it.
+function traceClick(decision, label, element) {
+  sendRuntimeMessage({
+    type: 'ACTION_TRACE',
+    decision,
+    label: label || '',
+    tag: element?.tagName ? element.tagName.toLowerCase() : '',
+    pageUrl: String(window.location?.href || '')
+  });
+}
+
+// Settled captures wait for the page to finish reacting. When the click instead leaves the page,
+// that wait dies with the document, so send the step while the old page is still on screen.
+const pendingSettledCaptures = new Set();
+
+function trackSettledCapture(reason, label, actionAt) {
+  const entry = { reason, label, actionAt, done: false };
+  pendingSettledCaptures.add(entry);
+  return entry;
+}
+
+function finishSettledCapture(entry) {
+  pendingSettledCaptures.delete(entry);
+  if (entry.done) return false;
+  entry.done = true;
+  return true;
+}
+
+function flushSettledCapturesBeforeUnload() {
+  for (const entry of [...pendingSettledCaptures]) {
+    if (finishSettledCapture(entry)) requestCapture(entry.reason, entry.label, undefined, entry.actionAt);
+  }
+}
+
+window.addEventListener('beforeunload', flushSettledCapturesBeforeUnload, true);
+window.addEventListener('pagehide', flushSettledCapturesBeforeUnload, true);
 
 const SETTLE_QUIET_MS = 400;
 const SETTLE_MAX_WAIT_MS = 8000;
@@ -196,18 +243,116 @@ function looksBusy() {
 // screen appears. Wait for the settled page and capture it once, rather than recording the spinner
 // and the result as separate steps.
 async function requestCaptureAfterSettle(reason, label, actionAt) {
+  const entry = trackSettledCapture(reason, label, actionAt);
   // Dialogs often mount after their click handler's async state update or entrance animation.
   // Give that small window to appear so its opening frame replaces the underlying page-click frame.
   await new Promise((resolve) => setTimeout(resolve, MODAL_OPEN_GRACE_MS));
-  if (activeModal()) return;
+  if (activeModal()) {
+    finishSettledCapture(entry);
+    return;
+  }
 
   const deadline = Date.now() + SETTLE_MAX_WAIT_MS;
   await waitForQuiet(SETTLE_QUIET_MS, SETTLE_MAX_WAIT_MS);
   while (looksBusy() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
+  if (!finishSettledCapture(entry)) return;
   if (activeModal()) return;
   requestCapture(reason, label, undefined, actionAt);
+}
+
+// A click is evidence of the control being pressed, so it keeps the screen as it was at the click.
+// It is sent at once - a navigating click can replace or unload the page within a few hundred ms.
+// If a dialog opens instead, the click is withdrawn so the dialog's opening frame replaces it.
+function requestClickCapture(label, actionAt) {
+  requestCapture('click', label, { dialogGrace: true }, actionAt);
+  setTimeout(() => {
+    if (activeModal()) sendRuntimeMessage({ type: 'CANCEL_ACTION', actionAt, label });
+  }, MODAL_OPEN_GRACE_MS);
+}
+
+// A click that only shows an inline result ("Security code re-sent", a validation error, a toast)
+// changes the screen without any navigation, title change, or dialog. The click frame is taken at
+// the click, so watch briefly for such a message and record the screen once it is visible.
+const MESSAGE_SELECTOR = [
+  '[role="alert"]',
+  '[role="status"]',
+  '[aria-live="polite"]',
+  '[aria-live="assertive"]',
+  '[class*="alert" i]',
+  '[class*="toast" i]',
+  '[class*="notification" i]',
+  '[class*="snackbar" i]',
+  '[class*="message" i]',
+  '[class*="banner" i]',
+  '[class*="feedback" i]',
+  '[class*="error" i]',
+  '[class*="success" i]'
+].join(',');
+const MESSAGE_WATCH_MS = 4000;
+const MESSAGE_POLL_MS = 250;
+const MESSAGE_MIN_TEXT = 4;
+const MESSAGE_MAX_TEXT = 300;
+let messageWatch = null;
+
+function messageText(element) {
+  return String(element.innerText ?? element.textContent ?? '').trim().replace(/\s+/g, ' ');
+}
+
+function isShownMessage(element) {
+  if (!isVisible(element)) return false;
+  if (element.closest?.('[id^="jshotz-"]')) return false;
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : null;
+  if (style && (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0)) {
+    return false;
+  }
+  const text = messageText(element);
+  return text.length >= MESSAGE_MIN_TEXT && text.length <= MESSAGE_MAX_TEXT;
+}
+
+function visibleMessages() {
+  const shown = new Map();
+  let candidates = [];
+  try {
+    candidates = [...document.querySelectorAll(MESSAGE_SELECTOR)];
+  } catch {
+    return shown;
+  }
+  for (const element of candidates) {
+    if (isShownMessage(element)) shown.set(element, messageText(element));
+  }
+  return shown;
+}
+
+function watchForActionMessage() {
+  if (messageWatch) clearTimeout(messageWatch.timer);
+  const baseline = visibleMessages();
+  const baselineTexts = new Set(baseline.values());
+  const startUrl = String(window.location?.href || '');
+  const watch = { timer: 0, polls: Math.ceil(MESSAGE_WATCH_MS / MESSAGE_POLL_MS) };
+  messageWatch = watch;
+  const poll = () => {
+    if (messageWatch !== watch) return;
+    // A new route is recorded as a page transition; its banners are part of that page, not a reply.
+    if (watch.polls-- <= 0 || activeModal() || String(window.location?.href || '') !== startUrl) {
+      messageWatch = null;
+      return;
+    }
+    // The innermost new message is the readable one; its wrappers repeat the same text.
+    let found = '';
+    for (const [element, text] of visibleMessages()) {
+      if (baseline.get(element) === text || baselineTexts.has(text)) continue;
+      if (!found || text.length < found.length) found = text;
+    }
+    if (!found) {
+      watch.timer = setTimeout(poll, MESSAGE_POLL_MS);
+      return;
+    }
+    messageWatch = null;
+    requestCapture('message-shown', found.slice(0, 120), undefined, Date.now());
+  };
+  watch.timer = setTimeout(poll, MESSAGE_POLL_MS);
 }
 
 function describeEditedField(element) {
@@ -424,11 +569,13 @@ function modalCaptureOptions(dialog) {
 }
 
 async function requestModalActionAfterSettle(reason, label, sourceDialog, actionAt) {
+  const entry = trackSettledCapture(reason, label, actionAt);
   const deadline = Date.now() + SETTLE_MAX_WAIT_MS;
   await waitForQuiet(SETTLE_QUIET_MS, SETTLE_MAX_WAIT_MS);
   while (looksBusy() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
+  if (!finishSettledCapture(entry)) return;
 
   const dialog = activeModal();
   // Opening a different modal is already captured by scanForDialogs().
@@ -502,6 +649,27 @@ function closestClickTarget(event, selector) {
   return null;
 }
 
+// Frameworks wire actions to elements without semantic markup, e.g. <a>Resend security code</a>
+// with a script click handler and no href. Treat such an element as a control when it is an
+// anchor, has an inline handler, or is focusable and shows a pointer cursor - but never a large
+// text container, which a stray click on would otherwise turn into a step.
+const SCRIPTED_CONTROL_SELECTOR = 'a, [onclick], [tabindex]:not([tabindex="-1"])';
+const SCRIPTED_CONTROL_MAX_TEXT = 120;
+
+function closestScriptedControl(event) {
+  const start = clickPathElements(event)[0];
+  for (let element = start; element; element = element.parentElement || element.getRootNode?.()?.host || null) {
+    if (element === document.body || element === document.documentElement) break;
+    if (!element.matches?.(SCRIPTED_CONTROL_SELECTOR)) continue;
+    const text = String(element.textContent ?? element.innerText ?? '').replace(/\s+/g, ' ').trim();
+    if (text.length > SCRIPTED_CONTROL_MAX_TEXT) return null;
+    if (element.tagName === 'A' || element.hasAttribute('onclick')) return element;
+    const cursor = typeof getComputedStyle === 'function' ? getComputedStyle(element).cursor : '';
+    if (cursor === 'pointer') return element;
+  }
+  return null;
+}
+
 function linkCaptureOptions(link, dialog, event) {
   const options = dialog ? modalCaptureOptions(dialog) || {} : {};
   const target = String(link.getAttribute?.('target') || '').trim().toLowerCase();
@@ -560,6 +728,19 @@ function requestOutputDialog(mode) {
   sendRuntimeMessage({ type: 'OPEN_OUTPUT_DIALOG', mode });
 }
 
+// The first interaction on a freshly loaded page tells the background the page is on screen, so a
+// pending page-load shot is taken now instead of after the user's typing/clicks change the page.
+let userInputReportedUrl = '';
+function reportFirstUserInput(event) {
+  const pageUrl = String(window.location?.href || '');
+  if (userInputReportedUrl === pageUrl || !event.isTrusted) return;
+  userInputReportedUrl = pageUrl;
+  sendRuntimeMessage({ type: 'USER_INPUT_STARTED', input: event.type, pageUrl });
+}
+for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'wheel']) {
+  window.addEventListener(type, reportFirstUserInput, { capture: true, passive: true });
+}
+
 window.addEventListener(
   'keydown',
   (event) => {
@@ -596,14 +777,17 @@ window.addEventListener(
     const link = closestClickTarget(event, LINK_SELECTOR);
     if (link) {
       const dialog = modalForElement(link);
-      if (openDialog && !dialog) return;
+      const linkLabel = describe(link);
       const options = linkCaptureOptions(link, dialog, event);
       if (options.opensNewTab || isNavigationalLink(link)) {
-        requestCapture(dialog ? 'modal-link' : 'link', describe(link), options, actionAt);
+        traceClick(dialog ? 'modal-link' : 'link', linkLabel, link);
+        requestCapture(dialog ? 'modal-link' : 'link', linkLabel, options, actionAt);
       } else if (dialog) {
-        requestModalActionAfterSettle('modal-link-action', describe(link), dialog, actionAt);
+        traceClick('modal-link-action', linkLabel, link);
+        requestModalActionAfterSettle('modal-link-action', linkLabel, dialog, actionAt);
       } else {
-        requestCaptureAfterSettle('link-action', describe(link), actionAt);
+        traceClick('link-action', linkLabel, link);
+        requestCaptureAfterSettle('link-action', linkLabel, actionAt).then(watchForActionMessage);
       }
       return;
     }
@@ -612,6 +796,7 @@ window.addEventListener(
     const option = closestClickTarget(event, OPTION_SELECTOR);
     if (option) {
       const dialog = modalForElement(option) || openDialog;
+      traceClick(dialog ? 'modal-selection' : 'selection', describe(option), option);
       if (dialog) {
         requestModalActionAfterSettle('modal-selection', describe(option), dialog, actionAt);
       } else {
@@ -622,27 +807,35 @@ window.addEventListener(
 
     const list = closestClickTarget(event, LIST_SELECTOR);
     if (list) {
+      traceClick('ignored-list', describe(list), list);
       return;
     }
 
     const dialog = modalForElement(target);
-    // A visible modal owns interaction. Background controls and its underlying page should not
-    // create captures until the modal closes or the user acts inside it.
-    if (openDialog && !dialog) return;
-
-    const trigger = closestClickTarget(event, INTERACTIVE_SELECTOR);
-    if (!trigger) return;
+    const trigger = closestClickTarget(event, INTERACTIVE_SELECTOR) || closestScriptedControl(event);
+    if (!trigger) {
+      traceClick(openDialog && !dialog ? 'ignored-dialog-backdrop' : 'ignored-not-interactive', describe(target), target);
+      return;
+    }
+    // A real modal's backdrop intercepts page clicks (ignored above). A control outside the dialog
+    // that still received the click is uncovered, e.g. a stale or non-modal panel matched as a
+    // dialog, so the click is a genuine page action and must not be dropped.
 
     const triggerLabel = describe(trigger);
     if (EXIT_ACTION_PATTERN.test(triggerLabel)) {
+      traceClick('exit-click', triggerLabel, trigger);
       requestCapture(dialog ? 'modal-click' : 'click', triggerLabel, dialog ? modalCaptureOptions(dialog) : undefined, actionAt);
       return;
     }
 
-    if (trigger instanceof HTMLInputElement && (trigger.type === 'checkbox' || trigger.type === 'radio')) return;
+    if (trigger instanceof HTMLInputElement && (trigger.type === 'checkbox' || trigger.type === 'radio')) {
+      traceClick('ignored-checkbox', triggerLabel, trigger);
+      return;
+    }
 
     const toggleRole = trigger.getAttribute?.('role');
     if (toggleRole === 'checkbox' || toggleRole === 'radio' || toggleRole === 'switch') {
+      traceClick('toggle', triggerLabel, trigger);
       setTimeout(() => {
         const state = trigger.getAttribute('aria-checked') === 'true' ? 'checked' : 'unchecked';
         requestCapture(
@@ -656,17 +849,23 @@ window.addEventListener(
     }
 
     const opensList = trigger.hasAttribute('aria-haspopup') || trigger.hasAttribute('aria-expanded');
-    if (opensList) return;
+    if (opensList) {
+      traceClick('ignored-opens-list', triggerLabel, trigger);
+      return;
+    }
 
     if (dialog) {
+      traceClick('modal-click', triggerLabel, trigger);
       requestModalActionAfterSettle('modal-click', describe(trigger), dialog, actionAt);
       return;
     }
 
-    // A button click on a client-rendered page often swaps in a loading spinner before the real
-    // next screen appears; capturing immediately would just record the spinner. Waiting for the
-    // page to stop actively changing catches the settled result instead.
-    requestCaptureAfterSettle('click', describe(trigger), actionAt);
+    traceClick('click', triggerLabel, trigger);
+    // The step is evidence of the control being clicked, so capture the screen as it was at the
+    // click. Waiting for the result would date the frame after any action the user takes next, and
+    // the screen it settles into is already recorded by that next step.
+    requestClickCapture(describe(trigger), actionAt);
+    watchForActionMessage();
   },
   true
 );
@@ -677,6 +876,7 @@ window.addEventListener(
 const SCROLL_STEP_RATIO = 0.6;
 const SCROLL_END_SLACK = 4;
 const SCROLL_MIN_TRAVEL = 40;
+const SCROLL_CONTINUOUS_RATIO = 0.95;
 
 document.addEventListener(
   'scroll',
@@ -692,6 +892,7 @@ document.addEventListener(
     // virtualize long lists, so this must be checked against the scroller and its ancestors.
     if (!isDocument && scroller.closest(LIST_SELECTOR)) {
       clearTimeout(scrollTimer);
+      scrollTimer = 0;
       scrollAnchors.set(scroller, scroller.scrollTop);
       return;
     }
@@ -701,6 +902,7 @@ document.addEventListener(
     const modalScroller = dialog && dialog === openDialog && isLargeModalScroller(scroller, dialog);
     if (openDialog && !modalScroller) {
       clearTimeout(scrollTimer);
+      scrollTimer = 0;
       if (!isDocument) scrollAnchors.set(scroller, scroller.scrollTop);
       return;
     }
@@ -724,22 +926,36 @@ document.addEventListener(
 
     if (travelled < screenful * SCROLL_STEP_RATIO && !(atEnd && travelled >= SCROLL_MIN_TRAVEL)) return;
 
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => {
-      const currentModal = activeModal();
-      if (modalScroller ? currentModal !== dialog : currentModal) return;
-      const settled = isDocument ? window.scrollY : scroller.scrollTop;
-      scrollAnchors.set(key, settled);
-      const label =
-        settled >= limit - SCROLL_END_SLACK
-          ? 'end of page'
-          : `${Math.round((settled / limit) * 100)}% down`;
+    const scrollLabel = (offset) =>
+      offset >= limit - SCROLL_END_SLACK ? 'end of page' : `${Math.round((offset / limit) * 100)}% down`;
+    const sendScroll = (offset, at) => {
+      const label = scrollLabel(offset);
       requestCapture(
         modalScroller ? 'modal-scrolled' : 'scrolled',
         modalScroller ? `${describe(dialog)} ${label}` : label,
         modalScroller ? modalCaptureOptions(dialog) : undefined,
-        actionAt
+        at
       );
+    };
+
+    // Waiting for a pause would let one long continuous scroll skip straight to where it stopped,
+    // losing every screenful in between. Once a whole screenful has passed, record it now.
+    if (scrollTimer && travelled >= screenful * SCROLL_CONTINUOUS_RATIO && !atEnd) {
+      clearTimeout(scrollTimer);
+      scrollTimer = 0;
+      scrollAnchors.set(key, position);
+      sendScroll(position, actionAt);
+      return;
+    }
+
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = 0;
+      const currentModal = activeModal();
+      if (modalScroller ? currentModal !== dialog : currentModal) return;
+      const settled = isDocument ? window.scrollY : scroller.scrollTop;
+      scrollAnchors.set(key, settled);
+      sendScroll(settled, actionAt);
     }, 450);
   },
   true

@@ -23,15 +23,23 @@ const OFFSCREEN_PATH = 'offscreen.html';
 // captureVisibleTab is rate limited; serialize captures and pace them.
 let captureChain = Promise.resolve();
 let pendingCaptureCount = 0;
+// Bumped when a recording starts or resumes: queued work from an earlier session is detached so it
+// cannot hold up, be counted against, or report errors into the new session.
+let capturePipelineEpoch = 0;
+// Start, resume and stop run one at a time; a repeated click joins the operation already running.
+let lifecycleChain = Promise.resolve();
+let lifecycleInFlight = null;
 let screenMemorySnapshot = null;
 let viewportBufferChain = Promise.resolve();
 let pendingViewportBufferCount = 0;
+let pendingTransitionBufferCount = 0;
 let captureDrainInProgress = false;
 let interimOutputChain = Promise.resolve();
 let interimOutputRunning = false;
 let queuedInterimOutputRequest = null;
 let captureRequestSequence = 0;
 let lastRawCaptureHash = '';
+let lastManifestCheckpointAt = 0;
 let lastTabTitles = new Map();
 const pendingNavigationTabIds = new Set();
 const captureCancellationSignals = new Map();
@@ -72,11 +80,19 @@ function skippedUnreadableCaptureNotice(count) {
 // in background storage during a recording and is included in the final session manifest, so a
 // diagnostic log never interrupts the user with a browser download prompt.
 const LOG_KEY = 'flowRecorderLog';
-const MAX_LOG_LINES = 1000;
+const MAX_LOG_LINES = 2000;
 let logChain = Promise.resolve();
 
+// A redirect loop can grow a URL without bound; long tokens would push the history that explains
+// the problem out of the capped log.
+function compactLogText(text) {
+  return String(text).replace(/\S{161,}/g, (token) =>
+    `${token.slice(0, 110)}…(${token.length} chars)…${token.slice(-30)}`
+  );
+}
+
 function logLine(text) {
-  const line = `[${new Date().toISOString()}] ${text}`;
+  const line = `[${new Date().toISOString()}] ${compactLogText(text)}`;
   logChain = logChain
     .then(async () => {
       const stored = await chrome.storage.local.get(LOG_KEY);
@@ -90,6 +106,26 @@ function logLine(text) {
 
 function logFileSave(status, type, filename, destination) {
   logLine(`FILE_SAVE status=${status} type=${type} destination=${destination} filename=${filename}`);
+}
+
+function logCaptureRequest(sequence, captureRequest) {
+  const { reason, label, target, expectedUrl, expectedTitle, bufferedViewportDataUrl, bufferedScreenFrameId } = captureRequest;
+  logLine(
+    `CAPTURE_REQUEST #${sequence} reason=${reason} label=${label ? `"${label}"` : '(none)'} ` +
+    `expectedUrl=${shortUrl(expectedUrl)} expectedTitle=${expectedTitle || '(none)'} ` +
+    `bufferedViewport=${Boolean(bufferedViewportDataUrl)} bufferedScreen=${Boolean(bufferedScreenFrameId)}`
+  );
+}
+
+function logScreenshotFrame(sequence, title, url, reason, label, action) {
+  logLine(
+    `SCREENSHOT_FRAME #${sequence} action=${action} reason=${reason} label=${label ? `"${label}"` : '(none)'} ` +
+    `title="${title}" url=${shortUrl(url)}`
+  );
+}
+
+function logCaptureDedupe(sequence, reason, label, status) {
+  logLine(`CAPTURE_DEDUPE #${sequence} ${reason}${label ? ` "${label}"` : ''} status=${status}`);
 }
 
 async function flushLog() {
@@ -422,8 +458,13 @@ const ACTION_FRAME_REASONS = new Set([
   'modal-edited',
   'toggle',
   'modal-toggle',
-  'text-selected'
+  'text-selected',
+  // A scroll position is gone as soon as the user keeps scrolling; grab it when it is reported.
+  'scrolled',
+  'modal-scrolled',
+  'message-shown'
 ]);
+const NO_LAST_FRAME_FALLBACK_REASONS = new Set(['scrolled', 'modal-scrolled', 'message-shown']);
 
 function shouldKeepDuplicate(reason, apiRows) {
   return apiRows.length > 0 || !DEDUPE_REASONS.has(reason);
@@ -582,6 +623,114 @@ const FULL_PAGE_CAPTURE_QUEUE_WATCHDOG_MS = 330000;
 const NEW_TAB_LINK_HANDOFF_MS = 800;
 const MAX_PENDING_VIEWPORT_BUFFERS = 10;
 const MAX_PREBUFFERED_CAPTURE_FRAMES = 10;
+// An action captured live this long after it happened shows whatever page replaced it, which is
+// worse evidence than no screenshot at all.
+const MAX_LIVE_ACTION_CAPTURE_AGE_MS = 8000;
+// One navigation fires several lifecycle events (navigation, url-change, history-navigation, ...).
+// Only the newest queued transition for a tab is worth capturing unless a user action sits between them.
+const latestTransitionTargetByTab = new Map();
+// Superseding is meant for a short redirect chain. A page that keeps redirecting (e.g. an error
+// page looping on itself) would otherwise supersede every frame and leave no evidence at all, so
+// once a chain has run this long the next transition is captured as whatever the tab then shows.
+const TRANSITION_CHAIN_SNAPSHOT_MS = 2500;
+const TRANSITION_CHAIN_GAP_MS = 1500;
+const TRANSITION_CHAIN_MIN_HOPS = 5;
+const LOOP_SNAPSHOT_RENDER_MS = 300;
+const transitionChainByTab = new Map();
+// A plain click is sent the moment it happens; if it opens a dialog, the content script cancels it
+// so the dialog's frame replaces the step. The queue holds such a click this long for that cancel.
+const DIALOG_GRACE_WAIT_MS = 1000;
+const pendingDialogGraceTargets = new Map();
+const cancelledActionKeys = new Map();
+// The newest good frame per tab (one image each). An action whose page had already been replaced
+// when its frame was grabbed falls back to this when it shows that same page.
+const lastFrameByTab = new Map();
+
+function actionKey(tabId, actionAt) {
+  return `${tabId}:${Number(actionAt) || 0}`;
+}
+
+function rememberTabFrame(tabId, frame) {
+  if (!Number.isSafeInteger(tabId) || !frame?.dataUrl || !frame.url) return;
+  lastFrameByTab.set(tabId, { dataUrl: frame.dataUrl, url: frame.url, title: frame.title || '', at: Date.now() });
+}
+
+function lastFrameForPage(tabId, pageUrl) {
+  const frame = lastFrameByTab.get(tabId);
+  return frame && pageUrl && frame.url && samePageUrl(pageUrl, frame.url) ? frame : null;
+}
+
+function cancelPendingAction(tabId, actionAt) {
+  const key = actionKey(tabId, actionAt);
+  const target = pendingDialogGraceTargets.get(key);
+  if (target) {
+    target.cancelled = true;
+    target.resolveDialogGrace?.();
+    return true;
+  }
+  const now = Date.now();
+  for (const [staleKey, at] of cancelledActionKeys) {
+    if (now - at > 5000) cancelledActionKeys.delete(staleKey);
+  }
+  cancelledActionKeys.set(key, now);
+  return false;
+}
+
+function resetActionFrameState() {
+  lastFrameByTab.clear();
+  cancelledActionKeys.clear();
+  for (const target of pendingDialogGraceTargets.values()) target.resolveDialogGrace?.();
+  pendingDialogGraceTargets.clear();
+}
+
+function resetCapturePipeline(why) {
+  const detached = pendingCaptureCount;
+  capturePipelineEpoch += 1;
+  for (const signals of captureCancellationSignals.values()) {
+    for (const signal of signals) signal();
+  }
+  for (const target of latestTransitionTargetByTab.values()) {
+    target.supersededBy = target.supersededBy || -1;
+    target.interruptRenderWait?.();
+  }
+  latestTransitionTargetByTab.clear();
+  transitionChainByTab.clear();
+  resetActionFrameState();
+  pendingUserActionCaptures.clear();
+  pendingNavigationTabIds.clear();
+  queuedInterimOutputRequest = null;
+  captureChain = Promise.resolve();
+  viewportBufferChain = Promise.resolve();
+  pendingCaptureCount = 0;
+  pendingViewportBufferCount = 0;
+  pendingTransitionBufferCount = 0;
+  captureDrainInProgress = false;
+  if (detached) logLine(`CAPTURE_QUEUE_RESET ${why} detached=${detached} stale capture(s) from the previous session`);
+}
+
+function lifecycleBusy() {
+  return lifecycleInFlight?.kind || null;
+}
+
+// Joins an identical operation already in flight (double-clicked Stop, Continue clicked again while
+// a slow folder restore runs); anything else waits its turn so sessions never overlap.
+function runLifecycle(kind, operation) {
+  if (lifecycleInFlight?.kind === kind) {
+    logLine(`LIFECYCLE_JOINED ${kind}: already in progress`);
+    return lifecycleInFlight.promise;
+  }
+  const entry = { kind, promise: null };
+  lifecycleInFlight = entry;
+  const promise = lifecycleChain
+    .catch(() => {})
+    .then(() => operation())
+    .finally(() => {
+      if (lifecycleInFlight === entry) lifecycleInFlight = null;
+    });
+  entry.promise = promise;
+  lifecycleChain = promise.then(() => {}, () => {});
+  return promise;
+}
 
 function currentMemoryStatus() {
   const runtimeMemory = readRuntimeMemory();
@@ -740,6 +889,7 @@ function createCaptureRequest(reason, label, state, modal, target, actionAt, req
 function bufferActionViewport(captureState, captureTarget, reason) {
   if (pendingViewportBufferCount >= MAX_PENDING_VIEWPORT_BUFFERS) return Promise.resolve(null);
   pendingViewportBufferCount += 1;
+  const viewportEpoch = capturePipelineEpoch;
   const buffered = viewportBufferChain
     .catch(() => {})
     .then(async () => {
@@ -748,25 +898,164 @@ function bufferActionViewport(captureState, captureTarget, reason) {
         !state.recording ||
         state.paused ||
         !ACTION_FRAME_REASONS.has(reason) ||
-        isLinkCaptureReason(reason) ||
+        // A new-tab link's frame belongs to the tab it opens, which does not exist yet.
+        isLinkCaptureReason(reason) && captureTarget.opensNewTab ||
         state.settings.fullPage && FULL_PAGE_REASONS.has(reason) ||
         (state.settings.captureMode !== 'tab' && state.settings.captureMode !== 'api') ||
         !Number.isSafeInteger(captureTarget.windowId)
       ) return null;
-      const before = await chrome.tabs.get(captureTarget.tabId).catch(() => null);
-      if (!before) return null;
-      // Give up quickly: these run in bursts, so a long retry ladder here would stall the queue.
-      const dataUrl = await captureVisibleTabWithRetry(captureTarget.windowId, 1).catch(() => null);
-      if (!dataUrl) return null;
-      const after = await chrome.tabs.get(captureTarget.tabId).catch(() => null);
-      if (!after || before.url !== after.url) return null;
-      return { dataUrl, url: after.url, title: after.title || '' };
+      const tabId = captureTarget.tabId;
+      const pageUrl = captureTarget.pageUrl || '';
+      const fallback = (why) => {
+        // An older frame of the page would show a different scroll position or a page without
+        // the message being recorded; a live grab later is closer evidence than that.
+        if (NO_LAST_FRAME_FALLBACK_REASONS.has(reason)) return null;
+        const last = lastFrameForPage(tabId, pageUrl);
+        if (!last) return null;
+        logLine(
+          `BUFFER_FALLBACK_LAST_FRAME reason=${reason} why=${why} pageUrl=${shortUrl(pageUrl)} ` +
+            `frameAgeMs=${Date.now() - last.at}`
+        );
+        return { dataUrl: last.dataUrl, url: last.url, title: last.title, fallback: true };
+      };
+      const before = await chrome.tabs.get(tabId).catch(() => null);
+      if (!before) return fallback('tab-gone');
+      // The page the action happened on was already replaced (fast navigation or SPA route change):
+      // a grab now would show the destination, not what the user clicked.
+      if (pageUrl && !samePageUrl(pageUrl, before.url)) return fallback('page-replaced');
+      if (!before.active) return fallback('tab-inactive');
+      // Keep the retry ladder short (these run in bursts), but long enough to ride out the
+      // captureVisibleTab per-second quota when the queue is grabbing frames at the same time.
+      const dataUrl = await captureVisibleTabWithRetry(captureTarget.windowId, 2).catch(() => null);
+      if (!dataUrl) return fallback('grab-failed');
+      const after = await chrome.tabs.get(tabId).catch(() => null);
+      // Without the source page URL, a URL change during the grab makes the frame ambiguous. With it,
+      // the tab still showed that page when the grab started, and Chrome keeps painting the old page
+      // until the next one renders, so the frame is the page the action happened on.
+      if (!after || (!pageUrl && before.url !== after.url)) return fallback('url-changed');
+      const frameUrl = before.url;
+      // The page heading describes the step; the tab title is often a generic site/host name.
+      const page = after.url === frameUrl ? await getPageContext(tabId, after) : null;
+      const title = page && page.url === frameUrl ? page.title : before.title || '';
+      const frame = { dataUrl, url: frameUrl, title };
+      rememberTabFrame(tabId, frame);
+      return frame;
     })
     .finally(() => {
-      pendingViewportBufferCount = Math.max(0, pendingViewportBufferCount - 1);
+      if (viewportEpoch === capturePipelineEpoch) {
+        pendingViewportBufferCount = Math.max(0, pendingViewportBufferCount - 1);
+      }
     });
   viewportBufferChain = buffered.then(() => {}, () => {});
+  
+  // Log when viewport is buffered
+  buffered.then(
+    frame => {
+      if (frame) {
+        logLine(
+          `BUFFER_VIEWPORT reason=${reason} url=${shortUrl(frame.url)} title="${frame.title}"` +
+            `${frame.fallback ? ' source=last-frame' : ''}`
+        );
+      }
+    },
+    () => {} // Ignore errors
+  );
+  
   return buffered;
+}
+
+// A page transition's screenshot must show the page as it first rendered. Grabbing it only when the
+// serial queue gets there let earlier slow captures push it past the user's next actions (e.g. the
+// login page shot already showing the typed username), so the frame is taken here, at event time.
+// Resolves to a frame, { skip } when the page is already gone, or null to fall back to a live grab.
+function bufferTransitionViewport(captureState, captureTarget, reason, actionAt) {
+  const loopSnapshot = Boolean(captureTarget.loopSnapshot);
+  if (!PAGE_TRANSITION_REASONS.has(reason) || (!captureTarget.expectedUrl && !loopSnapshot)) {
+    return Promise.resolve(null);
+  }
+  if (pendingTransitionBufferCount >= MAX_PENDING_VIEWPORT_BUFFERS) return Promise.resolve(null);
+  pendingTransitionBufferCount += 1;
+  const transitionEpoch = capturePipelineEpoch;
+  let interrupt;
+  const interrupted = new Promise((resolve) => {
+    interrupt = resolve;
+  });
+  // Superseding transitions and user actions on the tab end the wait: a superseded transition will
+  // be dropped anyway, and after a user action the page is as rendered as it will get before changing.
+  captureTarget.interruptRenderWait = interrupt;
+  const tabId = captureTarget.tabId;
+  return (async () => {
+    const state = await captureState;
+    if (
+      !state.recording ||
+      state.paused ||
+      (state.settings.captureMode !== 'tab' && state.settings.captureMode !== 'api') ||
+      !Number.isSafeInteger(tabId)
+    ) return null;
+    const settle = loopSnapshot
+      ? await Promise.race([delay(LOOP_SNAPSHOT_RENDER_MS), interrupted]).then(() => ({ aborted: 'loop-snapshot' }))
+      : await waitForRenderedPage(tabId, reason, 0, {
+        expectedUrl: captureTarget.expectedUrl,
+        interrupted
+      });
+    if (captureTarget.supersededBy) return null;
+    if (settle?.aborted === 'url-changed' || settle?.aborted === 'tab-closed') {
+      return { skip: 'stale', url: settle.url || '' };
+    }
+    const grab = viewportBufferChain
+      .catch(() => {})
+      .then(async () => {
+        if (captureTarget.supersededBy) return null;
+        const before = await chrome.tabs.get(tabId).catch(() => null);
+        if (!before) return { skip: 'stale', url: '' };
+        if (!loopSnapshot && !samePageUrl(captureTarget.expectedUrl, before.url)) {
+          return { skip: 'stale', url: before.url };
+        }
+        if (!before.active) return null;
+        const dataUrl = await captureVisibleTabWithRetry(before.windowId, 2).catch(() => null);
+        if (!dataUrl) return null;
+        const after = await chrome.tabs.get(tabId).catch(() => null);
+        if (!after || !after.active) return null;
+        if (after.url !== before.url && !loopSnapshot) return null;
+        // In a redirect loop the page context may describe yet another hop; the tab's own data is
+        // what was on screen when the frame was taken.
+        const page = loopSnapshot ? { url: before.url, title: before.title } : await getPageContext(tabId, after);
+        return {
+          dataUrl,
+          url: loopSnapshot ? before.url : after.url,
+          title: page.url === (loopSnapshot ? before.url : after.url) ? page.title : after.title || ''
+        };
+      });
+    viewportBufferChain = grab.then(() => {}, () => {});
+    const frame = await grab;
+    if (frame?.dataUrl) {
+      rememberTabFrame(tabId, frame);
+      logLine(
+        `BUFFER_TRANSITION reason=${reason} url=${shortUrl(frame.url)} title="${frame.title}" ` +
+          `settle=${settle?.aborted || (settle?.settled ? 'settled' : 'timeout')} ` +
+          `lagMs=${Date.now() - actionAt}`
+      );
+    }
+    return frame;
+  })()
+    .catch(() => null)
+    .finally(() => {
+      if (transitionEpoch === capturePipelineEpoch) {
+        pendingTransitionBufferCount = Math.max(0, pendingTransitionBufferCount - 1);
+      }
+      if (captureTarget.interruptRenderWait === interrupt) delete captureTarget.interruptRenderWait;
+    });
+}
+
+// The page-load shot must not wait past the user's first interaction: the in-page settle script can
+// miss it (or keep waiting on background DOM churn), and the frame would then show typed values.
+function interruptTransitionWaitForInput(tabId, pageUrl, input) {
+  const target = latestTransitionTargetByTab.get(tabId);
+  if (!target?.interruptRenderWait || target.loopSnapshot) return false;
+  if (target.expectedUrl && pageUrl && !samePageUrl(target.expectedUrl, pageUrl)) return false;
+  logLine(`RENDER_SETTLE_USER_INPUT_REPORTED tabId=${tabId} input=${input} url=${shortUrl(pageUrl)}: taking the page-load shot now`);
+  target.interruptRenderWait();
+  return true;
 }
 
 function captureNow(reason, label, requestedState, modal, target, allowDuringDrain = false) {
@@ -777,18 +1066,76 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
   if (ownsResultingNavigation) pendingUserActionCaptures.add(captureTarget);
   const actionAt = captureActionTime(captureTarget.actionAt);
   const requestSequence = ++captureRequestSequence;
+  if (captureTarget.dialogGrace && Number.isSafeInteger(captureTarget.tabId)) {
+    const graceKey = actionKey(captureTarget.tabId, captureTarget.actionAt);
+    if (cancelledActionKeys.delete(graceKey)) {
+      captureTarget.cancelled = true;
+    } else {
+      captureTarget.dialogGraceKey = graceKey;
+      captureTarget.dialogGraceWait = new Promise((resolve) => {
+        captureTarget.resolveDialogGrace = resolve;
+      });
+      pendingDialogGraceTargets.set(graceKey, captureTarget);
+    }
+  }
   const prebufferLimit = Math.min(
     MAX_PREBUFFERED_CAPTURE_FRAMES,
     currentMemoryStatus().maxPrebufferedCaptureFrames
   );
-  const shouldPrebufferViewportCapture = pendingCaptureCount < MAX_PENDING_VIEWPORT_BUFFERS;
+  // Action frames must be taken at action time even when the queue is backed up - that is exactly
+  // when a later live grab would show the wrong page. bufferActionViewport caps in-flight grabs itself.
+  const shouldPrebufferViewportCapture =
+    ACTION_FRAME_REASONS.has(reason) || pendingCaptureCount < MAX_PENDING_VIEWPORT_BUFFERS;
+  if (Number.isSafeInteger(captureTarget.tabId)) {
+    const previous = latestTransitionTargetByTab.get(captureTarget.tabId);
+    if (PAGE_TRANSITION_REASONS.has(reason)) {
+      const now = Date.now();
+      const chain = transitionChainByTab.get(captureTarget.tabId);
+      if (chain && now - chain.lastAt <= TRANSITION_CHAIN_GAP_MS) {
+        chain.lastAt = now;
+        chain.count += 1;
+      } else {
+        transitionChainByTab.set(captureTarget.tabId, { startedAt: now, lastAt: now, count: 1 });
+      }
+      const activeChain = transitionChainByTab.get(captureTarget.tabId);
+      if (previous) previous.supersededBy = requestSequence;
+      if (
+        now - activeChain.startedAt >= TRANSITION_CHAIN_SNAPSHOT_MS &&
+        activeChain.count >= TRANSITION_CHAIN_MIN_HOPS
+      ) {
+        captureTarget.loopSnapshot = true;
+        // The URL keeps changing, so whatever the tab shows is the evidence; nothing to match against.
+        captureTarget.expectedUrl = '';
+        captureTarget.expectedTitle = '';
+        logLine(
+          `TRANSITION_LOOP_SNAPSHOT #${requestSequence} ${reason} transitions=${activeChain.count} ` +
+            `overMs=${now - activeChain.startedAt}: capturing the page as shown instead of waiting for it to settle`
+        );
+        // Not registered as the latest transition, so the loop cannot supersede this snapshot.
+        latestTransitionTargetByTab.delete(captureTarget.tabId);
+        transitionChainByTab.set(captureTarget.tabId, { startedAt: now, lastAt: now, count: 0 });
+      } else {
+        latestTransitionTargetByTab.set(captureTarget.tabId, captureTarget);
+      }
+    } else {
+      latestTransitionTargetByTab.delete(captureTarget.tabId);
+      transitionChainByTab.delete(captureTarget.tabId);
+    }
+    previous?.interruptRenderWait?.();
+  } else if (!PAGE_TRANSITION_REASONS.has(reason)) {
+    for (const previous of latestTransitionTargetByTab.values()) previous.interruptRenderWait?.();
+    latestTransitionTargetByTab.clear();
+    transitionChainByTab.clear();
+  }
   const shouldPrebufferScreenCapture = pendingCaptureCount < prebufferLimit;
   const captureState = requestedState
     ? Promise.resolve(requestedState)
     : recoverRecordingSession(captureTarget.tabId);
-  const bufferedViewportFrame = shouldPrebufferViewportCapture
-    ? bufferActionViewport(captureState, captureTarget, reason)
-    : Promise.resolve(null);
+  const bufferedViewportFrame = PAGE_TRANSITION_REASONS.has(reason)
+    ? bufferTransitionViewport(captureState, captureTarget, reason, actionAt)
+    : shouldPrebufferViewportCapture
+      ? bufferActionViewport(captureState, captureTarget, reason)
+      : Promise.resolve(null);
   const bufferedScreenFrame = captureTarget.bufferedScreenFrameId
     ? Promise.resolve({ frameId: captureTarget.bufferedScreenFrameId })
     : shouldPrebufferScreenCapture
@@ -802,13 +1149,30 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
       })
       : Promise.resolve(null);
   pendingCaptureCount += 1;
+  const pipelineEpoch = capturePipelineEpoch;
 
   // Add the task to the queue before any asynchronous state recovery. This preserves the order in
   // which page actions arrive, rather than the order in which storage reads happen to complete.
   captureChain = captureChain
     .then(async () => {
+      if (pipelineEpoch !== capturePipelineEpoch) {
+        logLine(`CAPTURE_DROPPED_OLD_SESSION #${requestSequence} ${reason}${label ? ` "${label}"` : ''}`);
+        return null;
+      }
       const state = await captureState;
       if (!state.recording || state.paused) return state;
+      if (captureTarget.dialogGraceWait && !captureTarget.cancelled) {
+        const remainingGraceMs = actionAt + DIALOG_GRACE_WAIT_MS - Date.now();
+        if (remainingGraceMs > 0) await Promise.race([captureTarget.dialogGraceWait, delay(remainingGraceMs)]);
+      }
+      if (captureTarget.dialogGraceKey) pendingDialogGraceTargets.delete(captureTarget.dialogGraceKey);
+      if (captureTarget.cancelled) {
+        logLine(
+          `CAPTURE_CANCELLED #${requestSequence} ${reason}${label ? ` "${label}"` : ''} ` +
+            `(the click opened a dialog; the dialog capture replaces this step)`
+        );
+        return state;
+      }
       const bufferedFrame = await bufferedScreenFrame;
       if (captureTarget.preexistingNewTab) {
         const tab = await chrome.tabs.get(captureTarget.tabId).catch(() => captureTarget.preexistingNewTab);
@@ -824,10 +1188,15 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
         requestSequence
       );
       captureRequest.bufferedScreenFrameId = bufferedFrame?.frameId || null;
-      const bufferedViewport = await bufferedViewportFrame;
+      // A superseded transition is dropped in performCapture; don't hold the queue for its frame.
+      const bufferedViewport =
+        PAGE_TRANSITION_REASONS.has(reason) && captureTarget.supersededBy ? null : await bufferedViewportFrame;
+      captureRequest.transitionSkip = bufferedViewport?.skip || '';
+      captureRequest.transitionSkipUrl = bufferedViewport?.skip ? bufferedViewport.url : '';
       captureRequest.bufferedViewportDataUrl = bufferedViewport?.dataUrl || null;
-      captureRequest.bufferedViewportUrl = bufferedViewport?.url || '';
-      captureRequest.bufferedViewportTitle = bufferedViewport?.title || '';
+      captureRequest.bufferedViewportUrl = bufferedViewport?.dataUrl ? bufferedViewport.url : '';
+      captureRequest.bufferedViewportTitle = bufferedViewport?.dataUrl ? bufferedViewport.title : '';
+      logCaptureRequest(requestSequence, captureRequest);
       const longCaptureLikely = captureRequest.settings.fullPage && FULL_PAGE_REASONS.has(reason);
       const captureWatchdogMs =
         longCaptureLikely
@@ -852,6 +1221,10 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
       }
     })
     .catch(async (error) => {
+      if (pipelineEpoch !== capturePipelineEpoch) {
+        logLine(`CAPTURE_ERROR_OLD_SESSION ${reason}: ${error?.message || error}`);
+        return;
+      }
       if (isTabAccessDenied(error)) {
         logLine(`CAPTURE_SKIPPED ${reason}${label ? ` "${label}"` : ''}: ${error.message}`);
         await flushLog();
@@ -894,9 +1267,28 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
     })
     .finally(() => {
       if (ownsResultingNavigation) pendingUserActionCaptures.delete(captureTarget);
-      pendingCaptureCount = Math.max(0, pendingCaptureCount - 1);
+      if (
+        captureTarget.dialogGraceKey &&
+        pendingDialogGraceTargets.get(captureTarget.dialogGraceKey) === captureTarget
+      ) {
+        pendingDialogGraceTargets.delete(captureTarget.dialogGraceKey);
+      }
+      if (latestTransitionTargetByTab.get(captureTarget.tabId) === captureTarget) {
+        latestTransitionTargetByTab.delete(captureTarget.tabId);
+      }
+      pendingCaptureCount = pipelineEpoch === capturePipelineEpoch
+        ? Math.max(0, pendingCaptureCount - 1)
+        : pendingCaptureCount;
       if (captureTarget.bufferedScreenFrameId) {
         askScreen('SCREEN_FRAME_PROCESSED', { frameId: captureTarget.bufferedScreenFrameId });
+      } else {
+        bufferedScreenFrame.then((frame) => {
+          if (frame?.frameId) {
+            askScreen('SCREEN_DISCARD_BUFFERED', { frameId: frame.frameId }).then((result) => {
+              if (result?.discarded) logLine(`SCREEN_FRAME_DISCARDED ${reason} (capture did not use it)`);
+            }, () => {});
+          }
+        }, () => {});
       }
       if (pendingCaptureCount === 0 && queuedInterimOutputRequest && !interimOutputRunning) {
         startInterimOutputWorker();
@@ -963,19 +1355,34 @@ async function captureVisibleTabWithRetry(windowId, maxRetries = CAPTURE_RETRY_D
 async function grabPngDataUrl(captureRequest, tab) {
   // Once the action frame exists it stays authoritative. Falling back to a live frame here would
   // illustrate the action with whichever page the queue has since caught up to.
-  if (captureRequest.bufferedViewportDataUrl) return captureRequest.bufferedViewportDataUrl;
+  if (captureRequest.bufferedViewportDataUrl) {
+    const urlMatch = captureRequest.expectedUrl
+      ? samePageUrl(captureRequest.expectedUrl, captureRequest.bufferedViewportUrl)
+      : 'n/a';
+    logLine(
+      `GRAB_PNG #${captureRequest.requestSequence} source=buffered-viewport urlMatch=${urlMatch} ` +
+        `url=${shortUrl(captureRequest.bufferedViewportUrl)}`
+    );
+    return captureRequest.bufferedViewportDataUrl;
+  }
   let bufferedScreenError = '';
   if (captureRequest.bufferedScreenFrameId) {
     const buffered = await askScreen('SCREEN_TAKE_BUFFERED', {
       frameId: captureRequest.bufferedScreenFrameId
     });
-    if (buffered?.dataUrl) return buffered.dataUrl;
+    if (buffered?.dataUrl) {
+      logLine(`GRAB_PNG #${captureRequest.requestSequence} source=buffered-screen`);
+      return buffered.dataUrl;
+    }
     bufferedScreenError = buffered?.error || '';
     console.warn('Buffered screen frame unavailable, using the live capture:', buffered?.error);
   }
   if (captureRequest.settings.captureMode === 'screen' && captureRequest.streamActive) {
     const result = await askScreen('SCREEN_CAPTURE');
-    if (result?.dataUrl) return result.dataUrl;
+    if (result?.dataUrl) {
+      logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-screen`);
+      return result.dataUrl;
+    }
     const screenError = result?.error || bufferedScreenError || 'the shared frame is unavailable';
     if (/blank or unavailable/i.test(screenError)) {
       await markScreenUnavailable(
@@ -990,6 +1397,7 @@ async function grabPngDataUrl(captureRequest, tab) {
       `Screen sharing stopped (${screenError}). Select a screen or window again to resume DevTools capture.`
     );
   }
+  logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-tab-capture`);
   return captureVisibleTabWithRetry(tab.windowId);
 }
 
@@ -1009,6 +1417,8 @@ async function markScreenUnavailable(message) {
 
 async function grabSettledTransitionFrame(captureRequest, tab, firstDataUrl) {
   if (!PAGE_TRANSITION_REASONS.has(captureRequest.reason)) return firstDataUrl;
+  // The buffered frame was already taken after the render wait; a second grab would only return it again.
+  if (captureRequest.bufferedViewportDataUrl) return firstDataUrl;
   await ensureOffscreen();
   const firstScore = await askOffscreen('OFFSCREEN_SCORE_CAPTURE', { dataUrl: firstDataUrl });
   await delay(800);
@@ -1018,9 +1428,10 @@ async function grabSettledTransitionFrame(captureRequest, tab, firstDataUrl) {
   const firstRatio = Number(firstScore?.paintedRatio) || 0;
   const secondRatio = Number(secondScore?.paintedRatio) || 0;
   if (secondRatio + 0.01 < firstRatio * 0.7) {
-    logLine(`TRANSITION_FRAME_RETAINED_FIRST reason=${captureRequest.reason} first=${firstRatio.toFixed(3)} second=${secondRatio.toFixed(3)}`);
+    logLine(`TRANSITION_FRAME #${captureRequest.requestSequence} kept=first firstRatio=${firstRatio.toFixed(3)} secondRatio=${secondRatio.toFixed(3)} reason=${captureRequest.reason}`);
     return firstDataUrl;
   }
+  logLine(`TRANSITION_FRAME #${captureRequest.requestSequence} kept=second firstRatio=${firstRatio.toFixed(3)} secondRatio=${secondRatio.toFixed(3)} reason=${captureRequest.reason}`);
   return secondDataUrl;
 }
 
@@ -1040,41 +1451,107 @@ const RENDER_SETTLE_REASONS = new Set([
 const RENDER_SETTLE_MIN_WAIT_MS = 900;
 const RENDER_SETTLE_TITLE_MIN_WAIT_MS = 1800;
 const RENDER_SETTLE_QUIET_MS = 700;
+// Pages with constant background DOM churn (analytics, animated widgets) never go quiet; once the
+// visible layout has not changed for this long the page counts as rendered anyway.
+const RENDER_SETTLE_STABLE_LAYOUT_MS = 1500;
 const RENDER_SETTLE_MAX_WAIT_MS = 9000;
 const RENDER_SETTLE_TITLE_MAX_WAIT_MS = 12000;
 const RENDER_SETTLE_POLL_MS = 120;
+// Some applications keep a spinner/aria-busy element visible permanently. After this grace period
+// a quiet DOM counts as rendered even if a busy indicator is still present.
+const RENDER_SETTLE_BUSY_GRACE_MS = 2500;
+// With other captures waiting, a long settle delays every one of them; cap it so the queue drains.
+const RENDER_SETTLE_BACKLOG_MAX_WAIT_MS = 3500;
+// A loaded page (DOM parsed, images done, no spinner) whose DOM keeps churning (clocks, polling,
+// animations) never goes quiet; after this long it is as rendered as it gets.
+const RENDER_SETTLE_VISUAL_READY_MS = 4000;
 
-function renderSettleOptions(reason) {
+function renderSettleOptions(reason, backlog = 0) {
   if (!RENDER_SETTLE_REASONS.has(reason)) return null;
   const titleChange = reason === 'title-change';
+  const maxWaitMs = titleChange ? RENDER_SETTLE_TITLE_MAX_WAIT_MS : RENDER_SETTLE_MAX_WAIT_MS;
   return {
     reason,
     minWaitMs: titleChange ? RENDER_SETTLE_TITLE_MIN_WAIT_MS : RENDER_SETTLE_MIN_WAIT_MS,
     quietMs: RENDER_SETTLE_QUIET_MS,
-    maxWaitMs: titleChange ? RENDER_SETTLE_TITLE_MAX_WAIT_MS : RENDER_SETTLE_MAX_WAIT_MS,
+    stableLayoutMs: RENDER_SETTLE_STABLE_LAYOUT_MS,
+    maxWaitMs: backlog > 0 ? Math.min(maxWaitMs, RENDER_SETTLE_BACKLOG_MAX_WAIT_MS) : maxWaitMs,
+    busyGraceMs: RENDER_SETTLE_BUSY_GRACE_MS,
+    visualReadyMs: RENDER_SETTLE_VISUAL_READY_MS,
     pollMs: RENDER_SETTLE_POLL_MS
   };
 }
 
-async function waitForRenderedPage(tabId, reason) {
-  const options = renderSettleOptions(reason);
+// executeScript never settles when its document is torn down by a navigation, which previously
+// froze the whole capture queue until the watchdog fired.
+function withTimeout(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+const RENDER_SETTLE_URL_POLL_MS = 250;
+const PAGE_SCRIPT_TIMEOUT_MS = 2500;
+
+// Resolves once the tab has left expectedUrl (or closed), so a render wait on a redirect page ends
+// as soon as the redirect happens instead of running against a dead document.
+function watchTabLeavesUrl(tabId, expectedUrl) {
+  let timer;
+  let disposed = false;
+  const promise = new Promise((resolve) => {
+    if (!expectedUrl) return;
+    const poll = async () => {
+      if (disposed) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (disposed) return;
+      if (!tab) return resolve({ aborted: 'tab-closed', url: '' });
+      if (tab.url && !samePageUrl(expectedUrl, tab.url)) return resolve({ aborted: 'url-changed', url: tab.url });
+      timer = setTimeout(poll, RENDER_SETTLE_URL_POLL_MS);
+    };
+    timer = setTimeout(poll, RENDER_SETTLE_URL_POLL_MS);
+  });
+  return {
+    promise,
+    dispose() {
+      disposed = true;
+      clearTimeout(timer);
+    }
+  };
+}
+
+async function waitForRenderedPage(tabId, reason, backlog = 0, { expectedUrl = '', interrupted = null } = {}) {
+  const options = renderSettleOptions(reason, backlog);
   if (!options) return null;
 
-  const [injected] = await chrome.scripting
+  const urlWatch = watchTabLeavesUrl(tabId, expectedUrl);
+  const settled = chrome.scripting
     .executeScript({
       target: { tabId },
       world: 'ISOLATED',
       args: [options],
-      func: async ({ minWaitMs, quietMs, maxWaitMs, pollMs }) => {
+      func: async ({ minWaitMs, quietMs, stableLayoutMs, maxWaitMs, busyGraceMs, visualReadyMs, pollMs }) => {
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const startedAt = performance.now();
         let lastActivityAt = startedAt;
+        let lastLayoutChangeAt = startedAt;
+        let userInput = '';
         let previousSignature = '';
         let previousResourceCount = performance.getEntriesByType('resource').length;
         let fontsReady = !document.fonts?.ready;
         const noteActivity = () => {
           lastActivityAt = performance.now();
         };
+        // Once the user starts interacting, the page is already on screen; waiting longer would only
+        // record their typing/clicks on top of the page-load shot.
+        const inputEvents = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'wheel'];
+        const noteInput = (event) => {
+          if (event.isTrusted && !userInput) userInput = event.type;
+        };
+        for (const type of inputEvents) window.addEventListener(type, noteInput, { capture: true, passive: true });
         const mutationObserver = new MutationObserver(noteActivity);
         mutationObserver.observe(document.documentElement, {
           childList: true,
@@ -1149,13 +1626,33 @@ async function waitForRenderedPage(tabId, reason) {
               noteActivity();
             }
             current = signature();
-            if (previousSignature && current.value !== previousSignature) noteActivity();
+            if (previousSignature && current.value !== previousSignature) {
+              noteActivity();
+              lastLayoutChangeAt = performance.now();
+            }
             previousSignature = current.value;
 
             const elapsedMs = performance.now() - startedAt;
-            const ready = document.readyState !== 'loading' && fontsReady && !current.incompleteImages && !current.busy;
-            if (ready && elapsedMs >= minWaitMs && performance.now() - lastActivityAt >= quietMs) {
-              return { settled: true, waitedMs: Math.round(elapsedMs) };
+            const busyBlocking = current.busy && elapsedMs < busyGraceMs;
+            const ready = document.readyState !== 'loading' && fontsReady && !current.incompleteImages && !busyBlocking;
+            if (userInput && document.readyState !== 'loading') {
+              return { settled: true, waitedMs: Math.round(elapsedMs), busy: current.busy, userInput };
+            }
+            const now = performance.now();
+            if (ready && elapsedMs >= minWaitMs && now - lastActivityAt >= quietMs) {
+              return { settled: true, waitedMs: Math.round(elapsedMs), busy: current.busy };
+            }
+            if (ready && elapsedMs >= minWaitMs && now - lastLayoutChangeAt >= stableLayoutMs) {
+              return { settled: true, waitedMs: Math.round(elapsedMs), busy: current.busy, stableLayout: true };
+            }
+            if (
+              visualReadyMs &&
+              elapsedMs >= visualReadyMs &&
+              document.readyState !== 'loading' &&
+              !current.incompleteImages &&
+              !current.busy
+            ) {
+              return { settled: true, waitedMs: Math.round(elapsedMs), busy: false, visualReady: true };
             }
             await sleep(pollMs);
           }
@@ -1169,16 +1666,46 @@ async function waitForRenderedPage(tabId, reason) {
         } finally {
           mutationObserver.disconnect();
           resourceObserver?.disconnect();
+          for (const type of inputEvents) window.removeEventListener(type, noteInput, { capture: true });
         }
       }
     })
-    .catch(() => [null]);
-  const result = injected?.result || null;
+    .then(([injected]) => injected?.result || null, () => null);
+  let result;
+  try {
+    result = await withTimeout(
+      Promise.race([
+        settled,
+        urlWatch.promise,
+        ...(interrupted ? [interrupted.then(() => ({ aborted: 'interrupted' }))] : [])
+      ]),
+      options.maxWaitMs + 1500,
+      { aborted: 'script-timeout' }
+    );
+  } finally {
+    urlWatch.dispose();
+  }
+  if (result?.aborted) {
+    logLine(
+      `RENDER_SETTLE_ABORTED ${reason} cause=${result.aborted}` +
+        (result.url ? ` url=${shortUrl(result.url)}` : '') +
+        (expectedUrl ? ` expectedUrl=${shortUrl(expectedUrl)}` : '')
+    );
+    return result;
+  }
   if (result && !result.settled) {
     logLine(
-      `RENDER_SETTLE_TIMEOUT ${reason} waited=${result.waitedMs}ms ready=${result.readyState || 'unknown'} ` +
-        `images=${result.incompleteImages ?? 'unknown'} busy=${Boolean(result.busy)}`
+      `RENDER_SETTLE_TIMEOUT ${reason} waited=${result.waitedMs}ms max=${options.maxWaitMs}ms backlog=${backlog} ` +
+        `ready=${result.readyState || 'unknown'} images=${result.incompleteImages ?? 'unknown'} busy=${Boolean(result.busy)}`
     );
+  } else if (result?.settled && result.userInput) {
+    logLine(`RENDER_SETTLE_USER_INPUT ${reason} waited=${result.waitedMs}ms input=${result.userInput}: capturing before the interaction changes the page`);
+  } else if (result?.settled && result.visualReady) {
+    logLine(`RENDER_SETTLE_VISUAL_READY ${reason} waited=${result.waitedMs}ms (page loaded, ignoring ongoing DOM activity)`);
+  } else if (result?.settled && result.stableLayout) {
+    logLine(`RENDER_SETTLE_STABLE_LAYOUT ${reason} waited=${result.waitedMs}ms (layout stable, background DOM activity ignored)`);
+  } else if (result?.settled && result.busy) {
+    logLine(`RENDER_SETTLE_BUSY_IGNORED ${reason} waited=${result.waitedMs}ms (busy indicator stayed visible)`);
   }
   return result;
 }
@@ -1358,7 +1885,7 @@ function matchesExpectedPage(captureRequest, page) {
 // Read title, URL, and the visible heading together. The heading is more useful than a generic
 // site-wide browser title, while returning all three from one page execution keeps them coherent.
 async function getPageContext(tabId, fallbackTab) {
-  const [injected] = await chrome.scripting
+  const [injected] = await withTimeout(chrome.scripting
     .executeScript({
       target: { tabId },
       world: 'ISOLATED',
@@ -1392,7 +1919,7 @@ async function getPageContext(tabId, fallbackTab) {
         return { heading: '', title: document.title || '', url: location.href || '' };
       }
     })
-    .catch(() => [null]);
+    .catch(() => [null]), PAGE_SCRIPT_TIMEOUT_MS, [null]);
   const result = injected?.result && typeof injected.result === 'object' ? injected.result : {};
   const url = String(result.url || fallbackTab?.url || '');
   const documentTitle = pageMetadataText(result.title || fallbackTab?.title || '');
@@ -2862,6 +3389,16 @@ async function isCaptureRequestActive(captureRequest) {
   return isActiveCapture(state, captureRequest.sessionId, captureRequest.captureGeneration);
 }
 
+function isSupersededTransition(captureRequest) {
+  const supersededBy = captureRequest.target?.supersededBy;
+  if (!PAGE_TRANSITION_REASONS.has(captureRequest.reason) || !supersededBy) return false;
+  logLine(
+    `CAPTURE_SUPERSEDED #${captureRequest.requestSequence} ${captureRequest.reason} ` +
+      `by #${supersededBy} expectedUrl=${shortUrl(captureRequest.expectedUrl)}`
+  );
+  return true;
+}
+
 async function performCapture(captureRequest) {
   const startedAt = Date.now();
   const {
@@ -2875,11 +3412,34 @@ async function performCapture(captureRequest) {
   } = captureRequest;
   const state = await getState();
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
+  if (isSupersededTransition(captureRequest)) return;
+  if (captureRequest.transitionSkip) {
+    logLine(
+      `CAPTURE_SKIPPED_STALE #${captureRequest.requestSequence} ${reason} at-event ` +
+        `expectedUrl=${shortUrl(captureRequest.expectedUrl)} actualUrl=${shortUrl(captureRequest.transitionSkipUrl)} ` +
+        `(page was replaced before it finished rendering)`
+    );
+    return;
+  }
 
   // An action frame already holds the pixels and page details from the moment of the action, so
   // there is nothing left to settle or render-wait for. Skipping both keeps the queue short enough
   // that later actions still get a frame of their own.
   const hasActionFrame = Boolean(captureRequest.bufferedViewportDataUrl);
+  const actionAgeMs = Date.now() - captureRequest.actionAt;
+  if (
+    !hasActionFrame &&
+    !captureRequest.bufferedScreenFrameId &&
+    ACTION_FRAME_REASONS.has(reason) &&
+    (settings.captureMode === 'tab' || settings.captureMode === 'api') &&
+    actionAgeMs > MAX_LIVE_ACTION_CAPTURE_AGE_MS
+  ) {
+    logLine(
+      `CAPTURE_SKIPPED_LATE #${captureRequest.requestSequence} ${reason}${label ? ` "${label}"` : ''} ` +
+        `age=${actionAgeMs}ms: no action-time frame, a live grab would show a later page`
+    );
+    return;
+  }
   // Let the page settle (navigation paint, click-driven UI updates) before grabbing the frame.
   const settle =
     hasActionFrame || captureRequest.bufferedScreenFrameId || reason === 'toggle' ||
@@ -2897,7 +3457,31 @@ async function performCapture(captureRequest) {
   await waitForNewTabLinkTarget(target);
   const tabId = target?.tabId;
   if (!Number.isSafeInteger(tabId)) return;
-  if (!hasActionFrame) await waitForRenderedPage(tabId, reason);
+  if (!hasActionFrame) {
+    // Cheap URL check first: a transition whose page has already been replaced would only be
+    // discarded after the render wait, holding up every capture queued behind it.
+    if (captureRequest.expectedUrl) {
+      const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (currentTab?.url && !samePageUrl(captureRequest.expectedUrl, currentTab.url)) {
+        logLine(
+          `CAPTURE_SKIPPED_STALE #${captureRequest.requestSequence} ${reason} before-render-wait ` +
+            `expectedUrl=${shortUrl(captureRequest.expectedUrl)} actualUrl=${shortUrl(currentTab.url)}`
+        );
+        return;
+      }
+    }
+    const settled = await waitForRenderedPage(tabId, reason, Math.max(0, pendingCaptureCount - 1), {
+      expectedUrl: captureRequest.expectedUrl
+    });
+    if (isSupersededTransition(captureRequest)) return;
+    if (settled?.aborted === 'url-changed' || settled?.aborted === 'tab-closed') {
+      logLine(
+        `CAPTURE_SKIPPED_STALE #${captureRequest.requestSequence} ${reason} during-render-wait ` +
+          `expectedUrl=${shortUrl(captureRequest.expectedUrl)} actualUrl=${shortUrl(settled.url || '')}`
+      );
+      return;
+    }
+  }
   const latest = await getState();
   if (!isActiveCapture(latest, sessionId, captureGeneration)) return;
   if (reason === 'devtools-update' && latest.settings.captureMode !== 'screen') {
@@ -2914,20 +3498,32 @@ async function performCapture(captureRequest) {
   }
 
   const wantsFullPage = settings.fullPage && FULL_PAGE_REASONS.has(reason);
-  if (!wantsFullPage && settings.captureMode !== 'screen' && !(await isVisibleCaptureTarget(tab))) {
+  // A buffered frame was taken while its page was visible and current. Re-validating it against the
+  // live tab would drop correct evidence just because the user has already moved on.
+  if (!hasActionFrame && !wantsFullPage && settings.captureMode !== 'screen' && !(await isVisibleCaptureTarget(tab))) {
     logLine(`CAPTURE_SKIPPED ${reason}${label ? ` "${label}"` : ''}: the action tab is no longer visible.`);
     return;
   }
 
-  const page = await getPageContext(tab.id, tab);
+  const page = hasActionFrame
+    ? {
+      title: captureRequest.bufferedViewportTitle || captureRequest.bufferedViewportUrl || 'Untitled page',
+      documentTitle: '',
+      url: captureRequest.bufferedViewportUrl
+    }
+    : await getPageContext(tab.id, tab);
   if (!matchesExpectedPage(captureRequest, page)) {
     logLine(
-      `CAPTURE_SKIPPED_STALE ${reason}${label ? ` "${label}"` : ''} ` +
+      `CAPTURE_SKIPPED_STALE #${captureRequest.requestSequence} ${reason}${label ? ` "${label}"` : ''} ` +
         `expectedUrl=${shortUrl(captureRequest.expectedUrl)} actualUrl=${shortUrl(page.url)} ` +
         `expectedTitle=${captureRequest.expectedTitle || '(none)'} actualTitle=${page.documentTitle || '(none)'}`
     );
     return;
   }
+  logLine(
+    `PERFORM_CAPTURE #${captureRequest.requestSequence} page-settled ` +
+    `reason=${reason} title="${page.title}" url=${shortUrl(page.url)}`
+  );
 
   // Full-page capture renders the page itself, not whatever surface a mode normally captures - that
   // applies just as well in Screen/window and API mode as it does in Tab viewport mode. The queue
@@ -2981,11 +3577,14 @@ async function performCapture(captureRequest) {
     let rawDataUrl;
     if (typeof fullPage === 'string') {
       rawDataUrl = fullPage;
+      logLine(`PERFORM_CAPTURE #${captureRequest.requestSequence} using-full-page-string`);
     } else {
       if (wantsFullPage) await setFullPageProgressVisibility(tab.id, true);
       try {
+        logLine(`PERFORM_CAPTURE #${captureRequest.requestSequence} grab-start usesBufferedViewport=${usesBufferedViewport}`);
         rawDataUrl = await grabPngDataUrl(captureRequest, tab);
         rawDataUrl = await grabSettledTransitionFrame(captureRequest, tab, rawDataUrl);
+        logLine(`PERFORM_CAPTURE #${captureRequest.requestSequence} grab-complete rawDataUrlLength=${rawDataUrl ? rawDataUrl.length : 0}`);
       } finally {
         if (wantsFullPage) await setFullPageProgressVisibility(tab.id, false);
       }
@@ -3068,6 +3667,16 @@ async function persistFullPageParts({
   return entries;
 }
 
+// The manifest is a crash-recovery checkpoint that rewrites every entry, so it gets more expensive
+// as a session grows. Write it once the queue has caught up, or periodically during a long burst,
+// rather than making every screenshot wait for it. Stop always writes a final one.
+const MANIFEST_CHECKPOINT_MAX_GAP_MS = 5000;
+
+function shouldCheckpointManifest() {
+  return pendingCaptureCount <= 1 ||
+    Date.now() - lastManifestCheckpointAt >= MANIFEST_CHECKPOINT_MAX_GAP_MS;
+}
+
 async function persistCapture({
   rawDataUrl,
   title,
@@ -3114,6 +3723,11 @@ async function persistCapture({
     trimBlankMargins: Boolean(fullPageInfo)
   });
   const rawHash = hashText(rawDataUrl);
+  logLine(
+    `PERSIST_CAPTURE #${requestSequence} seq=${sequence} hash=${rawHash} ` +
+    `reason=${reason} label=${label ? `"${label}"` : '(none)'} ` +
+    `title="${title}" url=${shortUrl(url)}`
+  );
   rawDataUrl = null;
   if (processed?.error) {
     restoreQueuedApiRows();
@@ -3126,10 +3740,12 @@ async function persistCapture({
 
   if (!shouldKeepDuplicate(reason, apiRows) && rawHash === lastRawCaptureHash) {
     restoreQueuedApiRows();
-    logLine(`SKIP (duplicate) ${reason}${label ? ` "${label}"` : ''} mode=${mode} fullPage=${fullPageInfo}`);
+    logCaptureDedupe(sequence, reason, label, 'skipped_duplicate');
+    logLine(`SKIP (duplicate) #${requestSequence} seq=${sequence} hash=${rawHash} lastHash=${lastRawCaptureHash} reason=${reason}${label ? ` "${label}"` : ''} mode=${mode} fullPage=${fullPageInfo}`);
     return null;
   }
   lastRawCaptureHash = rawHash;
+  logLine(`PERSIST_CAPTURE #${requestSequence} stored hash=${rawHash} newSequence=${sequence}`);
 
   const pngDataUrl = processed.pngDataUrl || rawDataUrl;
   const jpeg = processed.jpeg;
@@ -3141,18 +3757,22 @@ async function persistCapture({
     ? imageFileName
     : downloadsFilename;
 
+  logScreenshotFrame(sequence, title, url, reason, label, 'persisting');
+
   if (settings.savePng) {
     if (savesToSelectedFolder(state)) {
       const pngBlob = await (await fetch(pngDataUrl)).blob();
       try {
         await writeSelectedCaptureFolderFile(filename, pngBlob);
         logFileSave('completed', 'png', filename, 'selected-folder');
+        logScreenshotFrame(sequence, title, url, reason, label, 'stored_folder');
         const latest = await getState();
         await setState({ folderWrittenFiles: [...latest.folderWrittenFiles, filename] });
       } catch (error) {
         logFileSave('failed', 'png', filename, 'selected-folder');
         filename = downloadsFilename;
         logFileSave('requested', 'png', filename, 'downloads');
+        logScreenshotFrame(sequence, title, url, reason, label, 'fallback_download');
         const downloadId = await downloadWithHiddenUi({ url: pngDataUrl, filename, saveAs: false });
         const latest = await getState();
         await setState({
@@ -3164,6 +3784,7 @@ async function persistCapture({
       }
     } else {
       logFileSave('requested', 'png', filename, 'downloads');
+      logScreenshotFrame(sequence, title, url, reason, label, 'stored_downloads');
       const downloadId = await downloadWithHiddenUi({ url: pngDataUrl, filename, saveAs: false });
       await setState({ downloadIds: [...(await getState()).downloadIds, downloadId] });
     }
@@ -3200,8 +3821,9 @@ async function persistCapture({
     filename: settings.savePng ? filename : null
   };
 
-  if (entry.filename && savesToSelectedFolder(state)) {
+  if (entry.filename && savesToSelectedFolder(state) && shouldCheckpointManifest()) {
     try {
+      lastManifestCheckpointAt = Date.now();
       await writeCaptureFolderManifest(
         await writableSelectedCaptureFolder(state),
         state.sessionId,
@@ -3225,8 +3847,9 @@ async function persistCapture({
   });
   await updateBadge(next);
   logLine(
-    `#${sequence} ${reason}${label ? ` "${label}"` : ''} mode=${mode} fullPage=${fullPageInfo}` +
-      `${apiRows.length ? ` apiCalls=${apiRows.length}` : ''} url=${shortUrl(url)} (${Date.now() - startedAt}ms)`
+    `CAPTURE_STORED #${sequence} request=${requestSequence} reason=${reason}${label ? ` "${label}"` : ''} ` +
+    `mode=${mode} fullPage=${fullPageInfo} title="${title}" url=${shortUrl(url)}` +
+    `${apiRows.length ? ` apiCalls=${apiRows.length}` : ''} elapsed=${Date.now() - startedAt}ms`
   );
   if (shouldQueueInterimOutput(sequence)) {
     queueInterimOutput(state.sessionId, sequence);
@@ -3302,6 +3925,7 @@ async function queueApiCall({
     response: body || '(empty response)'
   });
   if (apiQueue.length > 12) apiQueue.shift();
+  logLine(`API_CALL_QUEUED ${String(method || '').slice(0, 10)} ${shortUrl(String(url || ''))} status=${status || 'failed'} queued=${apiQueue.length}`);
 
   const state = await getState();
   await setState({ apiSeen: state.apiSeen + 1 });
@@ -3312,6 +3936,18 @@ async function queueApiCall({
 // Neither the service worker (no blob URLs) nor an offscreen document (chrome.runtime only)
 // can write browser downloads, so a short-lived extension page does it.
 async function exportOutputsInWindow(outputFiles, excludedSequences) {
+  const first = await exportOutputsInWindowOnce(outputFiles, excludedSequences);
+  if (!first.hijacked) return first;
+  // The user navigated the hidden export tab (bookmark, typed URL) before it finished. That tab is
+  // theirs now; build the files again in a fresh one.
+  logLine('OUTPUT_TAB_HIJACKED retrying the export in a new background tab');
+  const retry = await exportOutputsInWindowOnce(outputFiles, excludedSequences);
+  return retry.hijacked
+    ? { error: 'The background output tab was navigated away before the files were written.' }
+    : retry;
+}
+
+async function exportOutputsInWindowOnce(outputFiles, excludedSequences) {
   const requestId = outputRequestId();
   const params = new URLSearchParams({
     filename: outputFiles[0]?.filename || '',
@@ -3325,11 +3961,22 @@ async function exportOutputsInWindow(outputFiles, excludedSequences) {
   let outputTabId = null;
   let completeOutputRequest;
   const resultPromise = new Promise((resolve) => {
+    let done = false;
+    let closeGraceTimer = null;
     const finish = (value) => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      if (closeGraceTimer) clearTimeout(closeGraceTimer);
       chrome.runtime.onMessage.removeListener(onMessage);
       chrome.tabs.onRemoved.removeListener(onRemoved);
+      chrome.tabs.onUpdated?.removeListener?.(onUpdated);
       resolve(value);
+    };
+    const onUpdated = (tabId, changeInfo) => {
+      if (tabId !== outputTabId || done || !changeInfo?.url) return;
+      if (isOwnExtensionPage(changeInfo.url)) return;
+      finish({ error: 'The background output tab was navigated away.', hijacked: true });
     };
     const onMessage = (message) => {
       if (message?.type !== 'OUTPUT_DONE' || message.requestId !== requestId) return;
@@ -3342,13 +3989,25 @@ async function exportOutputsInWindow(outputFiles, excludedSequences) {
       );
       finish(message.error ? { error: message.error } : { ok: true, downloadIds });
     };
-    const onRemoved = (windowId) => {
-      if (windowId === outputTabId) finish({ error: 'The background output task was closed early.' });
+    const onRemoved = (tabId) => {
+      if (tabId !== outputTabId || done) return;
+      // OUTPUT_DONE can still be in flight when the export tab closes. Give it a brief grace period.
+      closeGraceTimer = setTimeout(async () => {
+        const saved = await Promise.all(
+          outputFiles.map(async (output) => downloadedOutputFileExists(output.filename))
+        );
+        if (saved.every(Boolean)) {
+          finish({ ok: true, downloadIds: [] });
+          return;
+        }
+        finish({ error: 'The background output task was closed early.' });
+      }, 1500);
     };
     const timer = setTimeout(() => finish({ error: 'Timed out while writing output files.' }), 120000);
 
     chrome.runtime.onMessage.addListener(onMessage);
     chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.tabs.onUpdated?.addListener?.(onUpdated);
     completeOutputRequest = finish;
   });
 
@@ -3377,6 +4036,14 @@ async function exportOutputsInWindow(outputFiles, excludedSequences) {
   } else {
     for (const output of outputFiles) {
       logFileSave('failed', output.format, output.filename, 'downloads');
+    }
+    // A failed export must not leave its tab behind, where session recovery or the user could pick
+    // it up. A hijacked tab now shows the user's page, so it is left alone.
+    if (Number.isSafeInteger(outputTabId) && !result.hijacked) {
+      const leftover = await chrome.tabs.get(outputTabId).catch(() => null);
+      if (leftover && isOwnExtensionPage(leftover.url || leftover.pendingUrl || '')) {
+        await chrome.tabs.remove(outputTabId).catch(() => {});
+      }
     }
   }
   return result;
@@ -3722,14 +4389,29 @@ async function injectRecordingScripts(tabId, captureApi = false) {
   await configureApiHookForTab(tabId, captureApi);
 }
 
+// JShotz's own pages (exporter, folder viewer, screen window) are never part of a recorded flow.
+function isOwnExtensionPage(url) {
+  if (!url) return false;
+  try {
+    const base = chrome.runtime.getURL('');
+    if (base && String(url).startsWith(base)) return true;
+  } catch {
+    // Fall through to the scheme check.
+  }
+  return /^(chrome|moz|ms-browser)-extension:\/\/[^/]+\/(exporter|folder-viewer|screen|offscreen)\.html/i.test(
+    String(url)
+  );
+}
+
 async function findRecoveryTab(preferredTabId) {
   if (Number.isSafeInteger(preferredTabId)) {
     const preferred = await chrome.tabs.get(preferredTabId).catch(() => null);
-    if (preferred?.active) return preferred;
+    if (preferred?.active && !isOwnExtensionPage(preferred.url || preferred.pendingUrl)) return preferred;
   }
-  const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  const usable = (tab) => tab && !isOwnExtensionPage(tab.url || tab.pendingUrl);
+  const lastFocused = (await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => [])).find(usable);
   if (lastFocused) return lastFocused;
-  const [anyActive] = await chrome.tabs.query({ active: true }).catch(() => []);
+  const anyActive = (await chrome.tabs.query({ active: true }).catch(() => [])).find(usable);
   return anyActive || null;
 }
 
@@ -3819,6 +4501,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   await clearSessionTracking();
   await clearStoredFrames();
+  resetCapturePipeline('start');
   captureRequestSequence = 0;
   await setState({
     lastError: null,
@@ -3831,6 +4514,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   await setDownloadUi(false);
   apiQueue = [];
   lastRawCaptureHash = '';
+  lastManifestCheckpointAt = 0;
   lastTabTitles.clear();
   pendingUserActionCaptures.clear();
   pendingNavigationTabIds.clear();
@@ -3899,6 +4583,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   await injectRecordingScripts(tab.id, merged.captureApi);
 
   await updateBadge(state);
+  resetActionFrameState();
   logLine(
     `SESSION_START mode=${merged.captureMode} folder=${outputFolderName || sessionFolderName} url=${shortUrl(tab.url || '')}`
   );
@@ -4071,6 +4756,7 @@ async function resumeRecordingFromFolder(tab, settings) {
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   await clearSessionTracking();
   await clearStoredFrames();
+  resetCapturePipeline('resume');
   await setState({
     lastError: null,
     completedEvidence: null,
@@ -4159,6 +4845,7 @@ async function resumeRecordingFromFolder(tab, settings) {
 
   await injectRecordingScripts(tab.id, merged.captureApi);
   await updateBadge(state);
+  resetActionFrameState();
   logLine(`SESSION_RESUMED folder=${restored.folderName} captures=${restoredFrames.captures.length}`);
   await captureNow('start');
   const resumed = await getState();
@@ -4643,6 +5330,7 @@ async function stopRecording(
   const state = await getState();
   if (keepFiles) await setDownloadUi(false);
   logLine(`SESSION_END keepFiles=${keepFiles} createPdf=${createPdf} captures=${state.captures.length}`);
+  resetActionFrameState();
   await configureApiHooks(state.trackedTabIds, false);
   const excluded = Array.isArray(excludedSequences)
     ? normalizeSequenceList(excludedSequences)
@@ -4852,6 +5540,11 @@ async function openOutputDialog(mode) {
 
 /* ---------------------------------------------------------------- listeners */
 
+async function isRecordedTab(tabId) {
+  const state = await recoverRecordingSession(tabId);
+  return Boolean(state.recording && Number.isSafeInteger(tabId) && state.trackedTabIds.includes(tabId));
+}
+
 function isTrackableFlowTab(tab) {
   const url = String(tab?.url || '');
   return !url || /^(?:https?:|chrome:\/\/newtab|edge:\/\/newtab|about:(?:blank|newtab))/i.test(url);
@@ -4927,9 +5620,14 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
     ? 'refresh'
     : qualifiers.includes('forward_back')
       ? 'history-navigation'
-      : details.transitionType === 'typed' || details.transitionType === 'generated'
+      : ['typed', 'generated', 'auto_bookmark', 'keyword', 'keyword_generated'].includes(details.transitionType) ||
+          qualifiers.includes('from_address_bar')
         ? 'typed-navigation'
         : 'navigation';
+  logLine(
+    `NAVIGATION_COMMITTED tabId=${details.tabId} transition=${details.transitionType || 'unknown'} ` +
+      `qualifiers=${qualifiers.join(',') || 'none'} reason=${reason} url=${shortUrl(details.url || '')}`
+  );
   await captureCommittedNavigation(details, reason);
 });
 
@@ -4968,6 +5666,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   lastTabTitles.delete(tabId);
+  lastFrameByTab.delete(tabId);
   const state = await recoverRecordingSession();
   if (!state.recording) return;
   await untrackSessionTab(state, tabId);
@@ -5070,7 +5769,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'GET_STATE':
         {
           const state = await withDevToolsStatus(await recoverRecordingSession());
-          sendResponse({ ...state, pendingCaptureCount, memoryStatus: currentMemoryStatus() });
+          sendResponse({
+            ...state,
+            pendingCaptureCount,
+            lifecycleBusy: lifecycleBusy(),
+            memoryStatus: currentMemoryStatus()
+          });
         }
         break;
 
@@ -5198,60 +5902,54 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
 
       case 'START': {
-        const current = await getState();
-        if (current.recording) {
-          sendResponse(await recoverRecordingSession());
-          return;
-        }
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab) {
-          sendResponse(await setState({ lastError: 'No active tab found.' }));
-          return;
-        }
-        try {
-          sendResponse(await startRecording(tab, message.settings, null, message.sessionFolderName));
-        } catch (error) {
-          sendResponse(await setState({
-            recording: false,
-            pendingResumeFolder: null,
-            folderAccessNeeded: false,
-            lastError: error.message
-          }));
-        }
+        sendResponse(await runLifecycle('starting', async () => {
+          const current = await getState();
+          if (current.recording) return recoverRecordingSession();
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          if (!tab) return setState({ lastError: 'No active tab found.' });
+          try {
+            return await startRecording(tab, message.settings, null, message.sessionFolderName);
+          } catch (error) {
+            return setState({
+              recording: false,
+              pendingResumeFolder: null,
+              folderAccessNeeded: false,
+              lastError: error.message
+            });
+          }
+        }));
         break;
       }
 
       case 'PREPARE_RESUME_FROM_FOLDER':
-        try {
-          sendResponse(await prepareResumeFromFolder());
-        } catch (error) {
-          sendResponse(await setState({ pendingResumeFolder: null, lastError: error.message }));
-        }
+        sendResponse(await runLifecycle('preparing', async () => {
+          try {
+            return await prepareResumeFromFolder();
+          } catch (error) {
+            return setState({ pendingResumeFolder: null, lastError: error.message });
+          }
+        }));
         break;
 
       case 'RESUME_FROM_FOLDER': {
-        const current = await getState();
-        if (current.recording) {
-          sendResponse(await recoverRecordingSession());
-          return;
-        }
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab) {
-          sendResponse(await setState({ lastError: 'No active tab found.' }));
-          return;
-        }
-        try {
-          sendResponse(await resumeRecordingFromFolder(tab, message.settings));
-        } catch (error) {
-          sendResponse(await setState({
-            recording: false,
-            outputFolder: null,
-            pendingResumeFolder: null,
-            folderWrittenFiles: [],
-            folderAccessNeeded: false,
-            lastError: error.message
-          }));
-        }
+        sendResponse(await runLifecycle('resuming', async () => {
+          const current = await getState();
+          if (current.recording) return recoverRecordingSession();
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          if (!tab) return setState({ lastError: 'No active tab found.' });
+          try {
+            return await resumeRecordingFromFolder(tab, message.settings);
+          } catch (error) {
+            return setState({
+              recording: false,
+              outputFolder: null,
+              pendingResumeFolder: null,
+              folderWrittenFiles: [],
+              folderAccessNeeded: false,
+              lastError: error.message
+            });
+          }
+        }));
         break;
       }
 
@@ -5322,25 +6020,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
 
       case 'STOP':
-        try {
-          sendResponse(
-            await stopRecording(
+        sendResponse(await runLifecycle('stopping', async () => {
+          try {
+            return await stopRecording(
               message.keepFiles !== false,
               message.outputFilename || message.pdfFilename,
               message.excludedSequences,
               Boolean(message.reveal),
               message.createPdf !== false,
               message.outputFormats
-            )
-          );
-        } catch (error) {
-          await cleanupCaptureResources();
-          sendResponse(await setState({
-            recording: false,
-            folderAccessNeeded: needsFolderReconnect(error),
-            lastError: error.message
-          }));
-        }
+            );
+          } catch (error) {
+            await cleanupCaptureResources();
+            return setState({
+              recording: false,
+              folderAccessNeeded: needsFolderReconnect(error),
+              lastError: error.message
+            });
+          }
+        }));
         break;
 
       case 'SAVE_FLOW':
@@ -5462,11 +6160,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               tabId,
               windowId: sender.tab?.windowId,
               actionAt: message.actionAt,
-              opensNewTab: Boolean(message.opensNewTab)
+              opensNewTab: Boolean(message.opensNewTab),
+              dialogGrace: Boolean(message.dialogGrace),
+              pageUrl: typeof message.pageUrl === 'string' && message.pageUrl ? message.pageUrl : sender.url || ''
             })
             : null;
           await adoptActiveTab(tabId);
           if (capture) await capture;
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'CANCEL_ACTION': {
+        const tabId = sender.tab?.id;
+        if (Number.isSafeInteger(tabId)) {
+          const found = cancelPendingAction(tabId, message.actionAt);
+          logLine(
+            `ACTION_CANCEL_REQUEST tabId=${tabId} "${String(message.label || '').slice(0, 80)}" ` +
+              `actionAt=${message.actionAt} pending=${found}`
+          );
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'USER_INPUT_STARTED': {
+        const tabId = sender.tab?.id;
+        if (Number.isSafeInteger(tabId) && (sender.frameId ?? 0) === 0) {
+          interruptTransitionWaitForInput(tabId, String(message.pageUrl || sender.url || ''), String(message.input || 'input'));
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'ACTION_TRACE': {
+        const tabId = sender.tab?.id;
+        if (Number.isSafeInteger(tabId) && (sender.frameId ?? 0) === 0) {
+          interruptTransitionWaitForInput(tabId, String(message.pageUrl || sender.url || ''), 'click');
+        }
+        const state = await getState();
+        if (state.recording && Number.isSafeInteger(tabId) && state.trackedTabIds.includes(tabId)) {
+          logLine(
+            `CONTENT_CLICK tabId=${tabId} decision=${String(message.decision || '').slice(0, 60)} ` +
+              `"${String(message.label || '').slice(0, 80)}" tag=${String(message.tag || '').slice(0, 40)} ` +
+              `url=${shortUrl(String(message.pageUrl || sender.url || ''))}`
+          );
         }
         sendResponse({ ok: true });
         break;
@@ -5507,7 +6246,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       default:
         sendResponse({ error: `Unknown message type: ${message.type}` });
     }
-  })();
+  })().catch((error) => {
+    // An unhandled handler failure would otherwise drop the message silently (this is how API
+    // capture once broke without a trace), so record it and still answer the sender.
+    logLine(`MESSAGE_HANDLER_FAILED type=${String(message?.type || '').slice(0, 40)} error=${String(error?.message || error).slice(0, 200)}`);
+    try {
+      sendResponse({ error: String(error?.message || error) });
+    } catch {}
+  });
 
   return true;
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildDocx } from '../flow-screenshot-extension/docx.js';
-import { buildPdf } from '../flow-screenshot-extension/pdf.js';
+import { buildPdf, textWidth } from '../flow-screenshot-extension/pdf.js';
 
 function readUint16(bytes, offset) {
   return bytes[offset] | (bytes[offset + 1] << 8);
@@ -193,6 +193,36 @@ test('numbers every physical PDF sheet including API continuation pages', () => 
   for (let page = 1; page <= pageCount; page += 1) {
     assert.match(pdfText, new RegExp(`Page ${page} of ${pageCount}`));
   }
+});
+
+test('wraps long PDF headings and metadata inside the right margin instead of truncating', () => {
+  const title = 'Register for your John Hancock retirement account (Step 3 of 5 - Verify identity) [Clicked "Resend security code" after waiting for the original code to expire]';
+  const time = 'Wednesday, 9 October 2026, 10:46:12.345 AM Eastern Daylight Time (UTC-04:00) | Pacific: 7:46:12 AM | India: 8:16:12 PM | London: 3:46:12 PM';
+  const url = 'https://registration-uat.johnhancock.com/?appId=1104&returnUrl=' + 'abcdefghij'.repeat(12);
+  const pdfText = Buffer.from(buildPdf([{
+    title,
+    url,
+    time,
+    width: 1920,
+    height: 1080,
+    jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+    apiRows: []
+  }])).toString('latin1');
+
+  const shown = [...pdfText.matchAll(/\/(F[12]) ([\d.]+) Tf[^\n]*?Tm \(((?:\\.|[^\\)])*)\) Tj/g)];
+  const joined = shown.map((match) => match[3].replace(/\\(.)/g, '$1')).join(' ');
+  assert.ok(joined.includes('Resend security code'), 'end of the long title is kept');
+  assert.ok(joined.includes('London: 3:46:12 PM'), 'end of the long time line is kept');
+  assert.ok(joined.replace(/ /g, '').includes(url.slice(-30)), 'end of the long URL is kept');
+  for (const [, font, size, text] of shown) {
+    const width = textWidth(text.replace(/\\(.)/g, '$1'), Number(size), font === 'F1');
+    assert.ok(width <= 539.01, `"${text}" is ${width}pt wide`);
+  }
+  assert.match(pdfText, /[1-9][\d.]* Tw 1 0 0 1 28/, 'wrapped lines are justified');
+
+  const image = /q ([\d.]+) 0 0 ([\d.]+) [\d.]+ ([\d.]+) cm \/Im0 Do Q/.exec(pdfText);
+  const lowestTextY = Math.min(...[...pdfText.matchAll(/1 0 0 1 28 ([\d.]+) Tm/g)].map((m) => Number(m[1])).filter((y) => y > 100));
+  assert.ok(Number(image[3]) + Number(image[2]) < lowestTextY, 'screenshot sits below the wrapped metadata');
 });
 
 test('places a widescreen screenshot directly below its time metadata in PDF output', () => {

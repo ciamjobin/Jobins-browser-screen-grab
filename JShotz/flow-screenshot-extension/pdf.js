@@ -193,6 +193,98 @@ function apiTableOps(table, bottom, heading) {
 
 const URL_HEADING = 'URL of the page';
 const TIME_HEADING = 'Time of action';
+const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
+const TITLE_LINE = TITLE_SIZE + 3;
+const META_LINE = META_SIZE + 2;
+const MAX_TITLE_LINES = 3;
+const MAX_META_LINES = 4;
+
+// Standard 14 font advance widths (1/1000 em) for ASCII 32..126; text is reduced to ASCII by pdfText.
+const HELVETICA_WIDTHS = [
+  278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556,
+  556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778,
+  722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278,
+  278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+  556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584
+];
+const HELVETICA_BOLD_WIDTHS = [
+  278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556,
+  556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778,
+  722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333,
+  278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+  611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584
+];
+
+function asciiText(value) {
+  return String(value ?? '').replace(/[^\x20-\x7E]/g, '?');
+}
+
+export function textWidth(text, size, bold = false) {
+  const widths = bold ? HELVETICA_BOLD_WIDTHS : HELVETICA_WIDTHS;
+  let total = 0;
+  for (const char of asciiText(text)) total += widths[char.charCodeAt(0) - 32] ?? 556;
+  return (total * size) / 1000;
+}
+
+/**
+ * Word-wraps text to a width using the font's real metrics. Words longer than a line (URLs) are
+ * broken at the last fitting character. The last allowed line is ellipsized if text remains.
+ * Each line records whether it ended at a space so it can be justified.
+ */
+export function wrapText(text, size, bold, width, maxLines = Infinity) {
+  const source = asciiText(text).replace(/\s+/g, ' ').trim();
+  const lines = [];
+  let rest = source;
+  while (rest && lines.length < maxLines) {
+    if (textWidth(rest, size, bold) <= width) {
+      lines.push({ text: rest, wordBreak: false });
+      rest = '';
+      break;
+    }
+    let fit = 0;
+    let used = 0;
+    const widths = bold ? HELVETICA_BOLD_WIDTHS : HELVETICA_WIDTHS;
+    while (fit < rest.length) {
+      const advance = ((widths[rest.charCodeAt(fit) - 32] ?? 556) * size) / 1000;
+      if (used + advance > width) break;
+      used += advance;
+      fit += 1;
+    }
+    fit = Math.max(1, fit);
+    const space = rest.lastIndexOf(' ', fit);
+    // Prefer breaking at a word boundary unless that would leave the line mostly empty (long URLs).
+    if (rest[fit] === ' ' || (space > 0 && space >= fit * 0.5)) {
+      const end = rest[fit] === ' ' ? fit : space;
+      lines.push({ text: rest.slice(0, end), wordBreak: true });
+      rest = rest.slice(end + 1);
+    } else {
+      lines.push({ text: rest.slice(0, fit), wordBreak: false });
+      rest = rest.slice(fit);
+    }
+  }
+  if (rest && lines.length) {
+    const last = lines[lines.length - 1];
+    let clipped = last.text;
+    while (clipped && textWidth(`${clipped}...`, size, bold) > width) clipped = clipped.slice(0, -1);
+    lines[lines.length - 1] = { text: `${clipped.trimEnd()}...`, wordBreak: false };
+  }
+  return lines.length ? lines : [{ text: '', wordBreak: false }];
+}
+
+// Draws wrapped lines top-down from baseline y; word-wrapped lines are justified to the full width.
+function textLines(lines, { font, size, lineHeight, color = '', y, width = CONTENT_WIDTH }) {
+  return lines
+    .map((line, index) => {
+      const spaces = line.wordBreak ? (line.text.match(/ /g) || []).length : 0;
+      const spare = width - textWidth(line.text, size, font === 'F1');
+      const wordSpacing = spaces && spare > 0 && spare / spaces <= size ? (spare / spaces).toFixed(3) : 0;
+      return (
+        `q BT /${font} ${size} Tf ${color ? `${color} rg ` : ''}${wordSpacing} Tw 1 0 0 1 ${MARGIN} ` +
+        `${(y - index * lineHeight).toFixed(2)} Tm ${pdfText(line.text, 2000)} Tj ET Q`
+      );
+    })
+    .join('\n');
+}
 
 function pageHeading(page) {
   const title = String(page.title || 'Untitled page').trim() || 'Untitled page';
@@ -233,33 +325,46 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
       ? pageHeading(page)
       : `${pageHeading(page)} | API calls (continued)`;
     const heading = table?.firstPage ? 'API calls in this step' : 'API calls (continued)';
+    const titleLines = wrapText(title, TITLE_SIZE, true, CONTENT_WIDTH, MAX_TITLE_LINES);
+    const titleBottom = titleY - (titleLines.length - 1) * TITLE_LINE;
     return [
-      `BT /F1 ${TITLE_SIZE} Tf 0 0 0 rg 1 0 0 1 ${MARGIN} ${titleY} Tm ${pdfText(title, 110)} Tj ET`,
-      table ? apiTableOps(table, titleY - 10 - table.height, heading) : '',
+      textLines(titleLines, {
+        font: 'F1',
+        size: TITLE_SIZE,
+        lineHeight: TITLE_LINE,
+        color: '0 0 0',
+        y: titleY
+      }),
+      table ? apiTableOps(table, titleBottom - 10 - table.height, heading) : '',
       pageNumberHeader(pageNumber, pageCount),
       documentFooter()
     ].join('\n');
   }
 
-  const urlHeadingY = titleY - 18;
+  const titleLines = wrapText(pageHeading(page), TITLE_SIZE, true, CONTENT_WIDTH, MAX_TITLE_LINES);
+  const urlLines = wrapText(page.url || '(URL not recorded)', META_SIZE, false, CONTENT_WIDTH, MAX_META_LINES);
+  const timeLines = wrapText(page.time || '(time not recorded)', META_SIZE, false, CONTENT_WIDTH, MAX_META_LINES);
+
+  const urlHeadingY = titleY - (titleLines.length - 1) * TITLE_LINE - 18;
   const urlY = urlHeadingY - 11;
-  const timeHeadingY = urlY - 15;
+  const timeHeadingY = urlY - (urlLines.length - 1) * META_LINE - 15;
   const timeY = timeHeadingY - 11;
+  const metaBottom = timeY - (timeLines.length - 1) * META_LINE;
 
   const imageBottom = MARGIN + (table ? table.height + 10 : 0);
-  const box = layoutImage(page.width, page.height, timeY - IMAGE_META_GAP, imageBottom);
+  const box = layoutImage(page.width, page.height, metaBottom - IMAGE_META_GAP, imageBottom);
 
   return [
-    `BT /F1 ${TITLE_SIZE} Tf 1 0 0 1 ${MARGIN} ${titleY} Tm ${pdfText(pageHeading(page), 95)} Tj ET`,
+    textLines(titleLines, { font: 'F1', size: TITLE_SIZE, lineHeight: TITLE_LINE, color: '0 0 0', y: titleY }),
 
     `BT /F1 ${META_SIZE} Tf 1 0 0 1 ${MARGIN} ${urlHeadingY} Tm ${pdfText(URL_HEADING, 40)} Tj ET`,
     underline(URL_HEADING, urlHeadingY - 2.5),
-    `BT /F2 ${META_SIZE} Tf 0.1 0.25 0.6 rg 1 0 0 1 ${MARGIN} ${urlY} Tm ${pdfText(page.url || '(URL not recorded)', 155)} Tj ET`,
+    textLines(urlLines, { font: 'F2', size: META_SIZE, lineHeight: META_LINE, color: '0.1 0.25 0.6', y: urlY }),
 
     `0 0 0 rg`,
     `BT /F1 ${META_SIZE} Tf 1 0 0 1 ${MARGIN} ${timeHeadingY} Tm ${pdfText(TIME_HEADING, 40)} Tj ET`,
     underline(TIME_HEADING, timeHeadingY - 2.5),
-    `BT /F2 ${META_SIZE} Tf 0.25 0.25 0.25 rg 1 0 0 1 ${MARGIN} ${timeY} Tm ${pdfText(page.time || '(time not recorded)', 155)} Tj ET`,
+    textLines(timeLines, { font: 'F2', size: META_SIZE, lineHeight: META_LINE, color: '0.25 0.25 0.25', y: timeY }),
 
     '0 0 0 rg',
     `q ${box.width} 0 0 ${box.height} ${box.x} ${box.y} cm /Im0 Do Q`,
@@ -289,9 +394,12 @@ export function buildPdf(pages) {
     let remaining = page.apiRows?.length ? wrapApiRows(page.apiRows, columns) : [];
     let drawImage = true;
     let firstApiPage = Boolean(remaining.length);
+    const extraTitleLines =
+      wrapText(`${pageHeading(page)} | API calls (continued)`, TITLE_SIZE, true, CONTENT_WIDTH, MAX_TITLE_LINES).length - 1;
+    const pageContHeight = contPageHeight - extraTitleLines * TITLE_LINE;
 
     do {
-      const budget = drawImage ? API_FIRST_PAGE_HEIGHT : contPageHeight;
+      const budget = drawImage ? API_FIRST_PAGE_HEIGHT : pageContHeight;
       const slice = remaining.length ? takeApiRows(remaining, budget) : { taken: [], remaining: [], height: 0 };
       const table = slice.taken.length ? { columns, rows: slice.taken, height: slice.height, firstPage: firstApiPage } : null;
 

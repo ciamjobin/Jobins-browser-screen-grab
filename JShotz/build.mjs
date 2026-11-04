@@ -8,9 +8,18 @@ import path from 'node:path';
 const run = promisify(execFile);
 
 // Compress-Archive reports failures as non-terminating errors, which still leave PowerShell's exit
-// code at 0, so a missing archive would otherwise look like a successful build.
+// code at 0, so a missing archive would otherwise look like a successful build. Each archive also
+// becomes a source for the next one, and the process that wrote it can still hold the handle.
 async function compressArchive(command, archivePath) {
-  await run('powershell', ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; ${command}`]);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await run('powershell', ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; ${command}`]);
+      break;
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
   await readFile(archivePath).catch(() => {
     throw new Error(`Compress-Archive reported success but did not write ${path.basename(archivePath)}`);
   });

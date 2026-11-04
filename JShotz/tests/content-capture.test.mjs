@@ -245,6 +245,7 @@ function createContentEnvironment({ sendMessageResult = { ok: true }, now = 0 } 
     captures() {
       return sent.filter((message) => message.type === 'CLICK_CAPTURE');
     },
+    sent,
     async flush() {
       await new Promise((resolve) => setImmediate(resolve));
     }
@@ -427,7 +428,14 @@ test('does not capture the underlying click while an asynchronously opened modal
   environment.runTimers();
   await environment.flush();
 
-  assert.deepEqual(environment.captures().map((capture) => capture.reason), ['dialog-opened']);
+  // The click is sent at once (so a navigating click is never lost), then cancelled once the
+  // dialog it opened is seen; the background drops a cancelled click and keeps the dialog frame.
+  const captures = environment.captures();
+  assert.deepEqual(captures.map((capture) => capture.reason), ['click', 'dialog-opened']);
+  assert.equal(captures[0].dialogGrace, true);
+  const cancels = environment.sent.filter((message) => message.type === 'CANCEL_ACTION');
+  assert.equal(cancels.length, 1);
+  assert.equal(cancels[0].actionAt, captures[0].actionAt);
 });
 
 test('captures nested and aria-expanded links immediately before navigation', () => {
@@ -479,6 +487,128 @@ test('captures logout controls immediately before page unload', () => {
   assert.equal(environment.captures().length, 1);
   assert.equal(environment.captures()[0].reason, 'click');
   assert.equal(environment.captures()[0].label, 'Sign out');
+});
+
+test('captures a script-driven link that has no href', async () => {
+  const environment = createContentEnvironment();
+  const panel = new FakeElement('div', { parent: environment.body, text: 'Enter your security code' });
+  const resend = new FakeElement('a', { parent: panel, text: 'Resend security code' });
+  const label = new FakeElement('span', { parent: resend, text: 'Resend security code' });
+
+  environment.window.dispatch('click', { target: label });
+  environment.window.dispatch('click', { target: panel });
+  environment.runTimers();
+  await environment.flush();
+
+  assert.deepEqual(
+    environment.captures().map(({ reason, label: captured }) => ({ reason, label: captured })),
+    [{ reason: 'click', label: 'Resend security code' }]
+  );
+  assert.equal(
+    environment.sent.filter((message) => message.type === 'ACTION_TRACE' && message.decision === 'ignored-not-interactive').length,
+    1
+  );
+});
+
+test('captures an inline message that a click reveals on the same page', async () => {
+  const environment = createContentEnvironment({ now: 1000 });
+  const resend = new FakeElement('button', { parent: environment.body, text: 'Resend security code' });
+  new FakeElement('div', { parent: environment.body, attributes: { role: 'alert' }, text: 'Old banner text' });
+
+  environment.window.dispatch('click', { target: resend });
+  // The confirmation is rendered after the click handler's request completes.
+  new FakeElement('div', {
+    parent: environment.body,
+    attributes: { 'aria-live': 'polite' },
+    text: 'Security code re-sent to XXX-XXX-3359.'
+  });
+  environment.setNow(1600);
+  environment.runTimers();
+  await environment.flush();
+
+  assert.deepEqual(
+    environment.captures().map(({ reason, label }) => ({ reason, label })),
+    [
+      { reason: 'click', label: 'Resend security code' },
+      { reason: 'message-shown', label: 'Security code re-sent to XXX-XXX-3359.' }
+    ]
+  );
+});
+
+test('does not report an unchanged message or a message on a new route', async () => {
+  const environment = createContentEnvironment({ now: 1000 });
+  const button = new FakeElement('button', { parent: environment.body, text: 'Continue' });
+  new FakeElement('div', { parent: environment.body, attributes: { role: 'status' }, text: 'Already shown' });
+
+  environment.window.dispatch('click', { target: button });
+  environment.window.location.href = 'https://example.test/next';
+  new FakeElement('div', { parent: environment.body, attributes: { role: 'alert' }, text: 'Welcome to the next page' });
+  environment.runTimers();
+  await environment.flush();
+
+  assert.deepEqual(environment.captures().map(({ reason }) => reason), ['click']);
+});
+
+test('reports the first trusted user input once per page so a waiting page load is captured', () => {
+  const environment = createContentEnvironment({ now: 1000 });
+  const field = new FakeElement('input', { parent: environment.body });
+  const inputs = () => environment.sent.filter((message) => message.type === 'USER_INPUT_STARTED');
+
+  environment.window.dispatch('pointerdown', { type: 'pointerdown', target: field, isTrusted: false });
+  assert.equal(inputs().length, 0);
+
+  environment.window.dispatch('pointerdown', { type: 'pointerdown', target: field, isTrusted: true });
+  environment.window.dispatch('keydown', { type: 'keydown', key: 'a', target: field, isTrusted: true });
+  assert.deepEqual(inputs().map(({ input, pageUrl }) => [input, pageUrl]), [
+    ['pointerdown', environment.window.location.href]
+  ]);
+
+  environment.window.location.href = 'https://example.test/next';
+  environment.window.dispatch('wheel', { type: 'wheel', target: environment.document, isTrusted: true });
+  assert.equal(inputs().length, 2);
+  assert.equal(inputs()[1].pageUrl, 'https://example.test/next');
+});
+
+test('records each screenful of one continuous scroll, not only where it stops', () => {
+  const environment = createContentEnvironment({ now: 1000 });
+  const { document, window } = environment;
+  const positions = [];
+  for (let offset = 100; offset <= 2200; offset += 100) positions.push(offset);
+  for (const offset of positions) {
+    window.scrollY = offset;
+    document.dispatch('scroll', { target: document });
+  }
+  environment.runTimers();
+
+  const labels = environment.captures().map(({ reason, label }) => `${reason}:${label}`);
+  assert.ok(labels.length >= 3, labels.join(' | '));
+  assert.ok(labels.every((label) => label.startsWith('scrolled:')), labels.join(' | '));
+  assert.equal(labels.at(-1), 'scrolled:end of page');
+  assert.equal(new Set(labels).size, labels.length);
+});
+
+test('records a click before the action that follows it', async () => {
+  const environment = createContentEnvironment({ now: 1000 });
+  const submit = new FakeElement('button', { parent: environment.body, text: 'Continue' });
+  const option = new FakeElement('button', {
+    parent: environment.body,
+    attributes: { role: 'switch', 'aria-checked': 'true' },
+    text: 'Text (SMS) me'
+  });
+
+  environment.window.dispatch('click', { target: submit });
+  environment.runTimers();
+  await environment.flush();
+  environment.setNow(4000);
+  environment.window.dispatch('click', { target: option });
+  environment.runTimers();
+  await environment.flush();
+
+  // The click must not be dated after the toggle, or the document orders the two frames backwards.
+  assert.deepEqual(
+    environment.captures().map(({ reason, actionAt }) => ({ reason, actionAt })),
+    [{ reason: 'click', actionAt: 1000 }, { reason: 'toggle', actionAt: 4000 }]
+  );
 });
 
 test('preserves action time through delayed capture paths', async () => {

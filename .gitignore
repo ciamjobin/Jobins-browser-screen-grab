@@ -1,12 +1,12 @@
 
 # Playwright
 node_modules/
-/test-results/
-/playwright-report/
-/blob-report/
-/playwright/.cache/
-/playwright/.auth/
+/JShotz/test-results/
+/JShotz/playwright-report/
+/JShotz/blob-report/
+/JShotz/playwright/.cache/
+/JShotz/playwright/.auth/
 
 # Extension build staging; the packaged .zip files are committed.
-/dist/chrome-edge/
-/dist/firefox/
+/JShotz/dist/chrome-edge/
+/JShotz/dist/firefox/
