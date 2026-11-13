@@ -198,6 +198,9 @@ const TITLE_LINE = TITLE_SIZE + 3;
 const META_LINE = META_SIZE + 2;
 const MAX_TITLE_LINES = 3;
 const MAX_META_LINES = 4;
+const ACTION_SIZE = 10;
+const ACTION_LINE = 13;
+const ACTION_PAD = 4;
 
 // Standard 14 font advance widths (1/1000 em) for ASCII 32..126; text is reduced to ASCII by pdfText.
 const HELVETICA_WIDTHS = [
@@ -272,14 +275,14 @@ export function wrapText(text, size, bold, width, maxLines = Infinity) {
 }
 
 // Draws wrapped lines top-down from baseline y; word-wrapped lines are justified to the full width.
-function textLines(lines, { font, size, lineHeight, color = '', y, width = CONTENT_WIDTH }) {
+function textLines(lines, { font, size, lineHeight, color = '', y, x = MARGIN, width = CONTENT_WIDTH }) {
   return lines
     .map((line, index) => {
       const spaces = line.wordBreak ? (line.text.match(/ /g) || []).length : 0;
       const spare = width - textWidth(line.text, size, font === 'F1');
       const wordSpacing = spaces && spare > 0 && spare / spaces <= size ? (spare / spaces).toFixed(3) : 0;
       return (
-        `q BT /${font} ${size} Tf ${color ? `${color} rg ` : ''}${wordSpacing} Tw 1 0 0 1 ${MARGIN} ` +
+        `q BT /${font} ${size} Tf ${color ? `${color} rg ` : ''}${wordSpacing} Tw 1 0 0 1 ${x} ` +
         `${(y - index * lineHeight).toFixed(2)} Tm ${pdfText(line.text, 2000)} Tj ET Q`
       );
     })
@@ -349,7 +352,15 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
   const urlY = urlHeadingY - 11;
   const timeHeadingY = urlY - (urlLines.length - 1) * META_LINE - 15;
   const timeY = timeHeadingY - 11;
-  const metaBottom = timeY - (timeLines.length - 1) * META_LINE;
+  const timeBottom = timeY - (timeLines.length - 1) * META_LINE;
+
+  const actionLines = page.action
+    ? wrapText(`Action performed: ${page.action}`, ACTION_SIZE, true, CONTENT_WIDTH - ACTION_PAD * 2, 3)
+    : [];
+  const actionTop = timeBottom - 8;
+  const actionHeight = actionLines.length ? actionLines.length * ACTION_LINE + ACTION_PAD * 2 : 0;
+  const actionBaseline = actionTop - ACTION_PAD - ACTION_SIZE;
+  const metaBottom = actionLines.length ? actionTop - actionHeight : timeBottom;
 
   const imageBottom = MARGIN + (table ? table.height + 10 : 0);
   const box = layoutImage(page.width, page.height, metaBottom - IMAGE_META_GAP, imageBottom);
@@ -365,6 +376,21 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
     `BT /F1 ${META_SIZE} Tf 1 0 0 1 ${MARGIN} ${timeHeadingY} Tm ${pdfText(TIME_HEADING, 40)} Tj ET`,
     underline(TIME_HEADING, timeHeadingY - 2.5),
     textLines(timeLines, { font: 'F2', size: META_SIZE, lineHeight: META_LINE, color: '0.25 0.25 0.25', y: timeY }),
+
+    actionLines.length
+      ? [
+          `q 1 0.92 0.23 rg ${MARGIN} ${(actionTop - actionHeight).toFixed(2)} ${CONTENT_WIDTH} ${actionHeight.toFixed(2)} re f Q`,
+          textLines(actionLines, {
+            font: 'F1',
+            size: ACTION_SIZE,
+            lineHeight: ACTION_LINE,
+            color: '0 0 0',
+            y: actionBaseline,
+            x: MARGIN + ACTION_PAD,
+            width: CONTENT_WIDTH - ACTION_PAD * 2
+          })
+        ].join('\n')
+      : '',
 
     '0 0 0 rg',
     `q ${box.width} 0 0 ${box.height} ${box.x} ${box.y} cm /Im0 Do Q`,

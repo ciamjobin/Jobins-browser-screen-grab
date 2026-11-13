@@ -309,6 +309,197 @@ function drawApiTable(ctx, table, top, width) {
   ctx.stroke();
 }
 
+// Without a way to locate the page inside a shared screen, a wrong marker would mislead more than none.
+const MAX_TOOLBAR_OFFSET_CSS_PX = 160;
+const MAX_HIGHLIGHT_AREA_RATIO = 0.5;
+const LOCATE_FACTOR = 4;
+const LOCATE_MIN_GRADIENT = 24;
+
+function grayFromRgba(rgba) {
+  const gray = new Uint8Array(rgba.length / 4);
+  for (let i = 0, p = 0; i < rgba.length; i += 4, p += 1) {
+    gray[p] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+  }
+  return gray;
+}
+
+function boxDownscale(image, factor) {
+  const width = Math.floor(image.width / factor);
+  const height = Math.floor(image.height / factor);
+  const data = new Uint8Array(width * height);
+  const area = factor * factor;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      let sum = 0;
+      for (let dy = 0; dy < factor; dy += 1) {
+        const row = (y * factor + dy) * image.width + x * factor;
+        for (let dx = 0; dx < factor; dx += 1) sum += image.data[row + dx];
+      }
+      data[y * width + x] = Math.round(sum / area);
+    }
+  }
+  return { data, width, height };
+}
+
+function textureSamples(image, limit) {
+  const points = [];
+  const { data, width, height } = image;
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const index = y * width + x;
+      const gradient = Math.abs(data[index + 1] - data[index - 1]) + Math.abs(data[index + width] - data[index - width]);
+      if (gradient >= LOCATE_MIN_GRADIENT) points.push(index);
+    }
+  }
+  const step = Math.max(1, Math.ceil(points.length / limit));
+  const xs = [];
+  const ys = [];
+  const values = [];
+  for (let i = 0; i < points.length; i += step) {
+    xs.push(points[i] % width);
+    ys.push(Math.floor(points[i] / width));
+    values.push(data[points[i]]);
+  }
+  return { xs, ys, values, count: xs.length };
+}
+
+function scoreOffsets(screen, samples, xRange, yRange) {
+  let best = { score: Infinity, x: 0, y: 0 };
+  let total = 0;
+  let candidates = 0;
+  for (let oy = yRange[0]; oy <= yRange[1]; oy += 1) {
+    for (let ox = xRange[0]; ox <= xRange[1]; ox += 1) {
+      let score = 0;
+      for (let i = 0; i < samples.count; i += 1) {
+        score += Math.abs(screen.data[(oy + samples.ys[i]) * screen.width + ox + samples.xs[i]] - samples.values[i]);
+      }
+      total += score;
+      candidates += 1;
+      if (score < best.score) best = { score, x: ox, y: oy };
+    }
+  }
+  return { ...best, mean: candidates ? total / candidates : Infinity };
+}
+
+// Finds where the tab's own viewport pixels sit inside a larger frame of the shared screen.
+// Returns null when the match is not clearly better than chance (blank or changed page).
+function locateViewportInFrame(screen, reference) {
+  if (!screen?.width || !reference?.width || reference.width > screen.width || reference.height > screen.height) {
+    return null;
+  }
+  const coarseScreen = boxDownscale(screen, LOCATE_FACTOR);
+  const coarseReference = boxDownscale(reference, LOCATE_FACTOR);
+  if (coarseReference.width > coarseScreen.width || coarseReference.height > coarseScreen.height) return null;
+  const coarseSamples = textureSamples(coarseReference, 600);
+  if (coarseSamples.count < 40) return null;
+  const coarse = scoreOffsets(
+    coarseScreen,
+    coarseSamples,
+    [0, coarseScreen.width - coarseReference.width],
+    [0, coarseScreen.height - coarseReference.height]
+  );
+  if (!(coarse.score / coarseSamples.count <= 24) || !(coarse.score <= coarse.mean * 0.5)) return null;
+
+  const fineSamples = textureSamples(reference, 2000);
+  if (fineSamples.count < 40) return null;
+  const centerX = coarse.x * LOCATE_FACTOR;
+  const centerY = coarse.y * LOCATE_FACTOR;
+  const fine = scoreOffsets(
+    screen,
+    fineSamples,
+    [Math.max(0, centerX - LOCATE_FACTOR), Math.min(screen.width - reference.width, centerX + LOCATE_FACTOR)],
+    [Math.max(0, centerY - LOCATE_FACTOR), Math.min(screen.height - reference.height, centerY + LOCATE_FACTOR)]
+  );
+  return fine.score / fineSamples.count <= 24 ? { x: fine.x, y: fine.y } : null;
+}
+
+function grayImageFromBitmap(bitmap) {
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    return { data: grayFromRgba(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data), width: bitmap.width, height: bitmap.height };
+  } finally {
+    canvas.width = 1;
+    canvas.height = 1;
+  }
+}
+
+async function locateViewport(bitmap, referenceDataUrl, highlight) {
+  let referenceBitmap;
+  try {
+    referenceBitmap = await createImageBitmap(await (await fetch(referenceDataUrl)).blob());
+    const offset = locateViewportInFrame(grayImageFromBitmap(bitmap), grayImageFromBitmap(referenceBitmap));
+    if (!offset || !(highlight?.viewportWidth > 0)) return null;
+    return { ...offset, scale: referenceBitmap.width / highlight.viewportWidth };
+  } catch {
+    return null;
+  } finally {
+    referenceBitmap?.close();
+  }
+}
+
+function highlightRectInBitmap(highlight, bitmapWidth, bitmapHeight, surface = 'viewport', located = null) {
+  if (!highlight || !(highlight.width > 0) || !(highlight.height > 0)) return null;
+  let x;
+  let y;
+  let scaleX;
+  let scaleY;
+  if (surface === 'screen' && located) {
+    scaleX = located.scale;
+    scaleY = located.scale;
+    x = located.x + highlight.left * scaleX;
+    y = located.y + highlight.top * scaleY;
+  } else if (surface === 'screen') {
+    const dpr = highlight.dpr || 1;
+    const toolbar = highlight.outerHeight - highlight.viewportHeight;
+    if (!(toolbar >= 0) || toolbar > MAX_TOOLBAR_OFFSET_CSS_PX) return null;
+    const monitorShared =
+      Math.abs(bitmapWidth - highlight.screenWidth * dpr) <= 4 &&
+      Math.abs(bitmapHeight - highlight.screenHeight * dpr) <= 4;
+    const windowShared = Math.abs(bitmapWidth - highlight.outerWidth * dpr) <= 4;
+    if (!monitorShared && !windowShared) return null;
+    const originX = monitorShared ? highlight.screenX : 0;
+    const originY = monitorShared ? highlight.screenY : 0;
+    if (monitorShared && (originX < 0 || originY < 0)) return null;
+    x = (originX + highlight.left) * dpr;
+    y = (originY + toolbar + highlight.top) * dpr;
+    scaleX = dpr;
+    scaleY = dpr;
+  } else {
+    scaleX = bitmapWidth / highlight.viewportWidth;
+    scaleY = bitmapHeight / highlight.viewportHeight;
+    x = highlight.left * scaleX;
+    y = highlight.top * scaleY;
+  }
+  const pad = 3 * Math.max(scaleX, 1);
+  const rect = {
+    x: Math.max(0, x - pad),
+    y: Math.max(0, y - pad),
+    width: highlight.width * scaleX + pad * 2,
+    height: highlight.height * scaleY + pad * 2
+  };
+  rect.width = Math.min(rect.width, bitmapWidth - rect.x);
+  rect.height = Math.min(rect.height, bitmapHeight - rect.y);
+  if (rect.width < 4 || rect.height < 4) return null;
+  if (rect.width * rect.height > bitmapWidth * bitmapHeight * MAX_HIGHLIGHT_AREA_RATIO) return null;
+  return rect;
+}
+
+function drawActionHighlight(ctx, rect, offsetX, offsetY) {
+  const x = rect.x - offsetX;
+  const y = rect.y - offsetY;
+  ctx.save();
+  ctx.fillStyle = 'rgba(255, 235, 59, 0.38)';
+  ctx.fillRect(x, y, rect.width, rect.height);
+  ctx.strokeStyle = 'rgba(255, 214, 0, 0.85)';
+  ctx.lineWidth = Math.max(2, Math.round(Math.min(rect.width, rect.height) / 40));
+  ctx.strokeRect(x, y, rect.width, rect.height);
+  ctx.restore();
+}
+
 async function processCapture({
   dataUrl,
   wantPng,
@@ -317,6 +508,9 @@ async function processCapture({
   titleBar,
   jpegQuality,
   modal,
+  highlight,
+  highlightSurface,
+  highlightReference,
   trimBlankMargins
 }) {
   let bitmap;
@@ -352,6 +546,17 @@ async function processCapture({
       imageCtx.drawImage(bitmap, crop.x, crop.y, crop.width, crop.height, 0, titleHeight, imageWidth, imageHeight);
     } else {
       imageCtx.drawImage(bitmap, 0, titleHeight);
+    }
+    const located =
+      highlight && highlightSurface === 'screen' && highlightReference
+        ? await locateViewport(bitmap, highlightReference, highlight)
+        : null;
+    const highlightRect =
+      highlightSurface === 'screen' && highlightReference && !located
+        ? null
+        : highlightRectInBitmap(highlight, bitmap.width, bitmap.height, highlightSurface, located);
+    if (highlightRect) {
+      drawActionHighlight(imageCtx, highlightRect, crop?.x || 0, (crop?.y || 0) - titleHeight);
     }
 
     if (table) {
@@ -436,4 +641,12 @@ const handlers = {
   OFFSCREEN_PROCESS: (message) => processCapture(message)
 };
 
-export { processCapture, handlers, modalCropRect, fullPageCropRect, paintedContentRatio };
+export {
+  processCapture,
+  handlers,
+  modalCropRect,
+  fullPageCropRect,
+  paintedContentRatio,
+  highlightRectInBitmap,
+  locateViewportInFrame
+};

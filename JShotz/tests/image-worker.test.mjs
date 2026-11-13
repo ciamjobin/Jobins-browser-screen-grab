@@ -2,10 +2,58 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   fullPageCropRect,
+  highlightRectInBitmap,
+  locateViewportInFrame,
   modalCropRect,
   paintedContentRatio,
   processCapture
 } from '../flow-screenshot-extension/image-worker.js';
+
+test('finds the tab viewport inside a shared-screen frame and rejects blank matches', () => {
+  const block = (x, y) => ((Math.imul((x >> 3) + 1, 73856093) ^ Math.imul((y >> 3) + 1, 19349663)) >>> 0) % 256;
+  const screen = { width: 480, height: 320, data: new Uint8Array(480 * 320) };
+  for (let y = 0; y < 320; y += 1) for (let x = 0; x < 480; x += 1) screen.data[y * 480 + x] = block(x, y);
+  const reference = { width: 200, height: 120, data: new Uint8Array(200 * 120) };
+  for (let y = 0; y < 120; y += 1) {
+    for (let x = 0; x < 200; x += 1) reference.data[y * 200 + x] = screen.data[(y + 52) * 480 + x + 37];
+  }
+  assert.deepEqual(locateViewportInFrame(screen, reference), { x: 37, y: 52 });
+
+  const blank = { width: 200, height: 120, data: new Uint8Array(200 * 120).fill(255) };
+  assert.equal(locateViewportInFrame(screen, blank), null);
+  assert.equal(locateViewportInFrame(reference, screen), null);
+
+  const located = { x: 37, y: 52, scale: 2 };
+  const rect = highlightRectInBitmap(
+    { left: 10, top: 5, width: 20, height: 10, viewportWidth: 100, viewportHeight: 60, dpr: 2 },
+    480,
+    320,
+    'screen',
+    located
+  );
+  assert.ok(Math.abs(rect.x - (37 + 20 - 6)) < 0.01);
+  assert.ok(Math.abs(rect.y - (52 + 10 - 6)) < 0.01);
+});
+
+test('maps the acted-on control into viewport and shared-screen pixels', () => {
+  const base = {
+    left: 100, top: 50, width: 200, height: 40,
+    viewportWidth: 1000, viewportHeight: 600, dpr: 1,
+    screenX: 0, screenY: 0, outerWidth: 1920, outerHeight: 700,
+    screenWidth: 1920, screenHeight: 1080
+  };
+  const viewport = highlightRectInBitmap(base, 2000, 1200, 'viewport');
+  assert.ok(viewport.x < 200 && viewport.x > 190);
+  assert.ok(viewport.width > 400 && viewport.width < 420);
+
+  // The helper-less monitor share starts below the browser toolbar (outer minus viewport height).
+  const screen = highlightRectInBitmap(base, 1920, 1080, 'screen');
+  assert.ok(Math.abs(screen.y - (100 + 50 - 3)) < 1);
+
+  assert.equal(highlightRectInBitmap({ ...base, outerHeight: 1000 }, 1920, 1080, 'screen'), null);
+  assert.equal(highlightRectInBitmap({ ...base, width: 1000, height: 600 }, 2000, 1200, 'viewport'), null);
+  assert.equal(highlightRectInBitmap(null, 100, 100), null);
+});
 
 test('reuses one full-size canvas when an API table is not needed', async () => {
   const originalDocument = globalThis.document;

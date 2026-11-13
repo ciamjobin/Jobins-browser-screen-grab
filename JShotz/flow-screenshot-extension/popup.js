@@ -15,6 +15,10 @@ const captureInstantEl = document.getElementById('captureInstant');
 const captureNowEl = document.getElementById('captureNow');
 const captureLaterEl = document.getElementById('captureLater');
 const saveFlowEl = document.getElementById('saveFlow');
+const screenRecoveryEl = document.getElementById('screenRecovery');
+const screenRecoveryMessageEl = document.getElementById('screenRecoveryMessage');
+const reopenScreenShareEl = document.getElementById('reopenScreenShare');
+const resetRecordingSafelyEl = document.getElementById('resetRecordingSafely');
 const captureListEl = document.getElementById('captureList');
 const settingsEl = document.querySelector('.settings');
 const mainActionsEl = document.getElementById('mainActions');
@@ -368,7 +372,7 @@ function captureListKey(captures) {
 }
 
 function captureActionMilliseconds(capture) {
-  const milliseconds = Date.parse(capture?.actionAt || '');
+  const milliseconds = Date.parse(capture?.orderAt || capture?.actionAt || '');
   return Number.isFinite(milliseconds) ? milliseconds : null;
 }
 
@@ -597,6 +601,22 @@ function isFolderReconnectNotice(state) {
   );
 }
 
+function screenRecoveryRequired(state, recording) {
+  return Boolean(
+    recording &&
+      state?.settings?.captureMode === 'screen' &&
+      state?.screenShareStatus !== 'healthy'
+  );
+}
+
+function screenRecoveryMessage(state) {
+  if (state?.screenShareStatus === 'awaiting-share') {
+    return 'The sharing helper is open. Select the screen or window again; it will minimize automatically after a healthy frame is confirmed.';
+  }
+  const reason = String(state?.screenDiagnostics?.reason || '').replace(/[-_]+/g, ' ');
+  return `A newly selected, healthy screen or window is required before more screenshots can be captured.${reason ? ` Last check: ${reason}.` : ''}`;
+}
+
 function updateResumeCaptureButton(state) {
   const reconnecting = canReconnectCaptureFolder(state);
   const folderAttached = selectedCaptureFolderHandle?.kind === 'directory';
@@ -691,7 +711,13 @@ function render(state) {
   };
   const screenOption = controls.captureMode.querySelector('option[value="screen"]');
   const screenAvailable = Boolean(state?.devToolsOpen);
-  if (screenOption) screenOption.disabled = !screenAvailable;
+  if (screenOption) {
+    screenOption.disabled = !screenAvailable;
+    // DevTools opened before JShotz was loaded or reloaded never starts the JShotz DevTools page.
+    screenOption.textContent = screenAvailable
+      ? 'Screen / window (DevTools + taskbar)'
+      : 'Screen / window - close and reopen DevTools (F12) to enable';
+  }
   apply(controls.captureMode, () => {
     const selectedOption = controls.captureMode.selectedOptions[0];
     if (captureModeChosenByUser && controls.captureMode.value && !selectedOption?.disabled) return;
@@ -717,17 +743,25 @@ function render(state) {
   shortcutHintEl.hidden = controls.captureMode.value !== 'screen';
 
   const reconnectingFolder = canReconnectCaptureFolder(state);
+  const busyLabel = {
+    starting: 'Starting a new recording\u2026',
+    resuming: 'Continuing from the capture folder\u2026',
+    preparing: 'Reading the capture folder\u2026',
+    stopping: 'Stopping and saving evidence\u2026',
+    resetting: 'Resetting the recording while preserving screenshots\u2026'
+  }[state?.lifecycleBusy];
+  const screenEvidencePaused = screenRecoveryRequired(state, recording);
+  screenRecoveryEl.hidden = !screenEvidencePaused;
+  if (screenEvidencePaused) {
+    screenRecoveryMessageEl.textContent = screenRecoveryMessage(state);
+    reopenScreenShareEl.disabled = standalonePopup || Boolean(busyLabel) || state?.screenShareStatus === 'awaiting-share';
+    resetRecordingSafelyEl.disabled = standalonePopup || Boolean(busyLabel);
+  }
   const problem = state?.error || state?.interimOutputError || (isFolderReconnectNotice(state) ? null : state?.lastError);
   const interruptedMessage = interruptedRecordingMessage(state);
   const bufferedCount = Math.max(0, Number(state?.pendingCaptureCount) || 0);
   const bufferedStatus = bufferedCount ? ` \u00b7 ${bufferedCount} buffered` : '';
   const captureModeSelectionNeeded = !sessionRecording && !controls.captureMode.value;
-  const busyLabel = {
-    starting: 'Starting a new recording\u2026',
-    resuming: 'Continuing from the capture folder\u2026',
-    preparing: 'Reading the capture folder\u2026',
-    stopping: 'Stopping and saving evidence\u2026'
-  }[state?.lifecycleBusy];
   if (busyLabel) {
     statusEl.textContent = busyLabel;
     statusEl.className = 'status idle';
@@ -769,9 +803,9 @@ function render(state) {
   pauseResumeEl.hidden = !recording;
   pauseResumeEl.disabled = !recording;
   pauseResumeEl.textContent = paused ? 'Continue recording' : 'Pause recording';
-  captureInstantEl.disabled = !recording || paused;
-  captureNowEl.disabled = !recording || paused || Boolean(state?.fullPageProgress?.active);
-  captureLaterEl.disabled = !recording || paused || !state?.screenCaptureAvailable;
+  captureInstantEl.disabled = !recording || paused || screenEvidencePaused;
+  captureNowEl.disabled = !recording || paused || screenEvidencePaused || Boolean(state?.fullPageProgress?.active);
+  captureLaterEl.disabled = !recording || paused || screenEvidencePaused || !state?.screenCaptureAvailable;
   saveFlowEl.disabled = !recording || !state?.captures?.length;
   updateResumeCaptureButton(state);
   updateCompletedEvidenceButton(state);
@@ -831,6 +865,39 @@ toggleEl.addEventListener('click', async () => {
 
 continueRecordingEl.addEventListener('click', () => {
   continueFromAttachedFolder().catch(showRuntimeError);
+});
+
+reopenScreenShareEl.addEventListener('click', async () => {
+  reopenScreenShareEl.disabled = true;
+  try {
+    const state = await send('REOPEN_SCREEN_SHARE');
+    render(state);
+    if (state?.screenShareStatus === 'awaiting-share') {
+      showToast('Choose the screen or window in the sharing helper. It will minimize after a healthy frame is confirmed.');
+    } else if (state?.lastError) {
+      showToast(state.lastError, 'error');
+    }
+  } catch (error) {
+    showActionError('Could not reopen screen sharing', error);
+  } finally {
+    if (!standalonePopup && renderedState?.screenShareStatus !== 'awaiting-share') {
+      reopenScreenShareEl.disabled = false;
+    }
+  }
+});
+
+resetRecordingSafelyEl.addEventListener('click', async () => {
+  resetRecordingSafelyEl.disabled = true;
+  try {
+    const state = await send('RESET_RECORDING');
+    awaitingChoice = false;
+    render(state);
+    showToast(state?.notice || 'Recording reset safely. Existing screenshots were kept.');
+  } catch (error) {
+    showActionError('Could not reset recording', error);
+  } finally {
+    if (!standalonePopup && renderedState?.recording) resetRecordingSafelyEl.disabled = false;
+  }
 });
 
 sessionFolderStartEl.addEventListener('click', async () => {

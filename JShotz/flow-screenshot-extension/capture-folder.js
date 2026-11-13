@@ -127,8 +127,8 @@ function captureRequestOrder(capture) {
 }
 
 function compareCaptureFlow(left, right) {
-  const leftActionAt = Date.parse(left?.actionAt || '');
-  const rightActionAt = Date.parse(right?.actionAt || '');
+  const leftActionAt = Date.parse(left?.orderAt || left?.actionAt || '');
+  const rightActionAt = Date.parse(right?.orderAt || right?.actionAt || '');
   if (Number.isFinite(leftActionAt) && Number.isFinite(rightActionAt) && leftActionAt !== rightActionAt) {
     return leftActionAt - rightActionAt;
   }

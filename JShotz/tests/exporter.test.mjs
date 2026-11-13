@@ -24,6 +24,12 @@ async function runExporter(search, frames = [
     .replace(
       /import \{ buildPdf \} from '\.\/pdf\.js';\s*/,
       "const buildPdf = (pages) => { recordBuiltPages('pdf', pages); return new Uint8Array([0, 1, 2, 3]); };\n"
+    )
+    .replace(
+      /import \{ getFrames \} from '\.\/evidence-store\.js';\s*/,
+      "const getFrames = async () => Object.entries(await chrome.storage.local.get(null))\n" +
+        "  .filter(([key]) => key.startsWith('flowRecorderFrames:'))\n" +
+        "  .map(([, frame]) => frame);\n"
     );
   const stateEl = { textContent: '', className: '' };
   const downloadOptions = [];
@@ -155,6 +161,31 @@ test('overwrites an explicitly designated interim output file', async () => {
   assert.equal(downloadOptions[0].conflictAction, 'overwrite');
   assert.equal(downloadUiOptions.length, 1);
   assert.equal(downloadUiOptions[0].enabled, false);
+});
+
+test('places a settled page-transition frame after the interim frames taken before it rendered', async () => {
+  const frame = (sequence, title, actionAt, orderAt) => ({
+    sequence,
+    requestSequence: sequence,
+    actionAt,
+    ...(orderAt ? { orderAt } : {}),
+    title,
+    url: `https://example.test/${sequence}`,
+    time: title,
+    base64: 'AA==',
+    width: 1,
+    height: 1
+  });
+  const { builtPages } = await runExporter('?filename=flow.pdf&requestId=transition-order', [
+    frame(1, 'Verify click', '2026-11-13T18:01:58.287Z'),
+    frame(2, 'New page settled', '2026-11-13T18:02:01.992Z', '2026-11-13T18:02:04.300Z'),
+    frame(3, 'Interim screen frame', '2026-11-13T18:02:02.870Z')
+  ]);
+
+  assert.deepEqual(
+    Array.from(builtPages[0].pages, (page) => page.title),
+    ['Verify click', 'Interim screen frame', 'New page settled']
+  );
 });
 
 test('exports frames in the order their actions occurred', async () => {

@@ -1,15 +1,48 @@
 const tabId = Number(chrome.devtools?.inspectedWindow?.tabId);
 let port = null;
 let closing = false;
+let heartbeatTimer = 0;
+
+// After the extension is reloaded this page outlives its runtime; retrying would only keep
+// poking a half-registered service worker.
+function extensionAlive() {
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+function stop() {
+  closing = true;
+  clearInterval(heartbeatTimer);
+}
 
 function sendPresence(type) {
   if (!Number.isSafeInteger(tabId)) return;
-  chrome.runtime.sendMessage({ type, tabId, source: 'devtools-page' }).catch(() => {});
+  if (!extensionAlive()) {
+    stop();
+    return;
+  }
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ type, tabId, source: 'devtools-page' })).catch(() => {});
+  } catch {
+    stop();
+  }
 }
 
 function connect() {
   if (closing || !Number.isSafeInteger(tabId)) return;
-  port = chrome.runtime.connect({ name: `jshotz-devtools:${tabId}` });
+  if (!extensionAlive()) {
+    stop();
+    return;
+  }
+  try {
+    port = chrome.runtime.connect({ name: `jshotz-devtools:${tabId}` });
+  } catch {
+    stop();
+    return;
+  }
   port.onDisconnect.addListener(() => {
     port = null;
     if (!closing) setTimeout(connect, 250);
@@ -19,9 +52,9 @@ function connect() {
 
 if (Number.isSafeInteger(tabId)) {
   connect();
-  setInterval(() => sendPresence('DEVTOOLS_HEARTBEAT'), 1000);
+  heartbeatTimer = setInterval(() => sendPresence('DEVTOOLS_HEARTBEAT'), 1000);
   window.addEventListener('pagehide', () => {
-    closing = true;
     sendPresence('DEVTOOLS_CLOSED');
+    stop();
   });
 }

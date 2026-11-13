@@ -18,6 +18,11 @@ let unhealthyScreenNotified = false;
 let captureActive = true;
 let sharedWidth = 0;
 let sharedHeight = 0;
+let displaySurface = 'unknown';
+let shareId = null;
+let shareGeneration = 0;
+let lastSampleHealth = null;
+let lastSampleAt = 0;
 let automaticFramePendingId = null;
 let automaticFrameWatchdog = 0;
 let visualChangePending = false;
@@ -37,6 +42,8 @@ const MIN_CHANGED_PIXEL_RATIO = 0.0008;
 const MIN_AUTOMATIC_CAPTURE_CHANGED_PIXEL_RATIO = 0.006;
 const MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO = 0.006;
 const MAX_DOMINANT_COLOR_RATIO = 0.9;
+// A near-white page with DevTools can exceed the dominant ratio; a header-only blank frame cannot spread its content.
+const MIN_CONTENT_ROW_COVERAGE = 0.35;
 const UNHEALTHY_SAMPLE_LIMIT = 8;
 const FRAME_HEAL_ATTEMPTS = 5;
 const FRAME_HEAL_WAIT_MS = 250;
@@ -85,6 +92,8 @@ function clearBufferedCaptureState() {
   unhealthyScreenNotified = false;
   sharedWidth = 0;
   sharedHeight = 0;
+  lastSampleHealth = null;
+  lastSampleAt = 0;
   bufferedFrames.clear();
   bufferedBytes = 0;
   reportScreenMemoryStatus();
@@ -97,6 +106,8 @@ function stopStream() {
     stream = null;
   }
   video.srcObject = null;
+  displaySurface = 'unknown';
+  shareId = null;
 }
 
 function waitForFreshVideoFrame() {
@@ -241,10 +252,128 @@ function sampleFrame() {
   return sampleSource(video, video.videoWidth, video.videoHeight);
 }
 
-function notifyScreenLoss() {
+function activeVideoTrack() {
+  return stream?.getVideoTracks?.()[0] || null;
+}
+
+function boundedTrackSettings(track) {
+  try {
+    const settings = track?.getSettings?.() || {};
+    return {
+      displaySurface: String(settings.displaySurface || displaySurface || 'unknown'),
+      width: Number(settings.width) || null,
+      height: Number(settings.height) || null,
+      frameRate: Number(settings.frameRate) || null,
+      cursor: String(settings.cursor || '') || null
+    };
+  } catch {
+    return null;
+  }
+}
+
+function screenSampleHealth(sample, reference = null) {
+  const detailRatio = detailedPixelRatio(sample);
+  const dominantRatio = dominantColorRatio(sample);
+  const contentRowCoverage = dominantRatio < MAX_DOMINANT_COLOR_RATIO ? 1 : nonDominantRowCoverage(sample);
+  return {
+    usable: Boolean(
+      sample?.length &&
+      detailRatio >= MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO &&
+      (dominantRatio < MAX_DOMINANT_COLOR_RATIO || contentRowCoverage >= MIN_CONTENT_ROW_COVERAGE)
+    ),
+    detailRatio,
+    dominantColorRatio: dominantRatio,
+    contentRowCoverage,
+    changedPixelRatio: reference ? changedPixelRatio(reference, sample) : null
+  };
+}
+
+function assessScreenSample(sample, reference = null) {
+  const health = screenSampleHealth(sample, reference);
+  lastSampleHealth = health;
+  lastSampleAt = Date.now();
+  return health;
+}
+
+function screenDiagnostics(reason, extra = {}) {
+  const track = activeVideoTrack();
+  return {
+    reason,
+    at: new Date().toISOString(),
+    shareId,
+    displaySurface,
+    video: {
+      width: Number(video.videoWidth) || 0,
+      height: Number(video.videoHeight) || 0,
+      sharedWidth,
+      sharedHeight,
+      stableDimensions: hasStableMonitorDimensions()
+    },
+    track: {
+      readyState: String(track?.readyState || 'unknown'),
+      enabled: track?.enabled !== false,
+      muted: Boolean(track?.muted),
+      settings: boundedTrackSettings(track)
+    },
+    sample: {
+      ...lastSampleHealth,
+      sampledAt: lastSampleAt ? new Date(lastSampleAt).toISOString() : null
+    },
+    monitor: {
+      captureActive,
+      missedSampleCount,
+      unhealthySampleCount,
+      unhealthyScreenNotified
+    },
+    buffer: {
+      frames: bufferedFrames.size,
+      bytes: bufferedBytes
+    },
+    ...extra
+  };
+}
+
+function healthyCurrentScreen() {
+  const track = activeVideoTrack();
+  if (!stream || !track || track.readyState === 'ended' || track.enabled === false || track.muted) {
+    return { healthy: false, diagnostics: screenDiagnostics('track-unavailable') };
+  }
+  if (!hasStableMonitorDimensions()) {
+    return { healthy: false, diagnostics: screenDiagnostics('dimensions-unstable') };
+  }
+  const health = assessScreenSample(sampleFrame(), previousSample);
+  return {
+    healthy: health.usable && !unhealthyScreenNotified,
+    diagnostics: screenDiagnostics(health.usable ? 'healthy' : 'sample-unusable')
+  };
+}
+
+function currentShareHealth() {
+  const track = activeVideoTrack();
+  if (!stream || !track || track.readyState === 'ended' || track.enabled === false || track.muted) {
+    return { healthy: false, diagnostics: screenDiagnostics('track-unavailable') };
+  }
+  if (!hasStableMonitorDimensions()) {
+    return { healthy: false, diagnostics: screenDiagnostics('dimensions-unstable') };
+  }
+  // The visual monitor already requires several bad samples before it declares a source unhealthy.
+  // A ping is only a liveness check; re-sampling here would turn one transient compositor frame
+  // into an unnecessary recovery prompt while the monitor is still validating it.
+  return {
+    healthy: !unhealthyScreenNotified,
+    diagnostics: screenDiagnostics(unhealthyScreenNotified ? 'screen-unhealthy' : 'healthy')
+  };
+}
+
+function notifyScreenLoss(diagnostics = screenDiagnostics('stream-ended')) {
   if (screenLossNotified) return;
   screenLossNotified = true;
-  chrome.runtime.sendMessage({ type: 'SCREEN_ENDED', source: 'screen-window' }).catch(() => {});
+  chrome.runtime.sendMessage({
+    type: 'SCREEN_ENDED',
+    source: 'screen-window',
+    shareId: diagnostics?.shareId || shareId,
+    diagnostics
+  }).catch(() => {});
 }
 
 function changedPixelRatio(previous, current) {
@@ -291,12 +420,34 @@ function dominantColorRatio(sample) {
   return dominant / (sample.length / 4);
 }
 
+function nonDominantRowCoverage(sample) {
+  if (!sample?.length) return 0;
+  const keyAt = (index) => (sample[index] >> 4) * 256 + (sample[index + 1] >> 4) * 16 + (sample[index + 2] >> 4);
+  const buckets = new Map();
+  let dominantKey = -1;
+  let dominantCount = 0;
+  for (let index = 0; index < sample.length; index += 4) {
+    const key = keyAt(index);
+    const count = (buckets.get(key) || 0) + 1;
+    buckets.set(key, count);
+    if (count > dominantCount) {
+      dominantCount = count;
+      dominantKey = key;
+    }
+  }
+  let rowsWithContent = 0;
+  for (let row = 0; row < SAMPLE_HEIGHT; row += 1) {
+    let different = 0;
+    for (let column = 0; column < SAMPLE_WIDTH; column += 1) {
+      if (keyAt((row * SAMPLE_WIDTH + column) * 4) !== dominantKey) different += 1;
+    }
+    if (different >= 2) rowsWithContent += 1;
+  }
+  return rowsWithContent / SAMPLE_HEIGHT;
+}
+
 function isUsableScreenSample(sample) {
-  return Boolean(
-    sample?.length &&
-    detailedPixelRatio(sample) >= MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO &&
-    dominantColorRatio(sample) < MAX_DOMINANT_COLOR_RATIO
-  );
+  return assessScreenSample(sample).usable;
 }
 
 function hasStableMonitorDimensions() {
@@ -310,14 +461,22 @@ function hasStableMonitorDimensions() {
   );
 }
 
-function notifyUnhealthyScreen(message = 'The shared screen is blank or incomplete. Select Entire Screen again.') {
+function notifyUnhealthyScreen(
+  message = 'The shared screen is blank or incomplete. Select Entire Screen again.',
+  reason = 'screen-unhealthy'
+) {
   if (unhealthyScreenNotified) return;
   unhealthyScreenNotified = true;
   clearTimeout(settleTimer);
   settleTimer = 0;
   setState(message, 'error');
   shareButton.textContent = 'Share again';
-  chrome.runtime.sendMessage({ type: 'SCREEN_UNHEALTHY', source: 'screen-window' }).catch(() => {});
+  chrome.runtime.sendMessage({
+    type: 'SCREEN_UNHEALTHY',
+    source: 'screen-window',
+    shareId,
+    diagnostics: screenDiagnostics(reason)
+  }).catch(() => {});
 }
 
 async function notifySettledVisualChange() {
@@ -345,6 +504,7 @@ async function notifySettledVisualChange() {
   const response = await chrome.runtime.sendMessage({
     type: 'SCREEN_FRAME_BUFFERED',
     source: 'screen-window',
+    shareId,
     frameId: buffered.frameId,
     actionAt: lastVisualChangeAt,
     label: 'DevTools panel updated'
@@ -372,24 +532,30 @@ function releaseAutomaticFrame(frameId) {
 function monitorVisualChanges() {
   if (!captureActive) return;
   if (!hasStableMonitorDimensions()) {
-    notifyUnhealthyScreen('The shared source changed size and cannot include DevTools reliably. Select Entire Screen again.');
+    notifyUnhealthyScreen(
+      'The shared source changed size and cannot include DevTools reliably. Select Entire Screen again.',
+      'dimensions-changed'
+    );
     return;
   }
   const current = sampleFrame();
   if (!current) {
     missedSampleCount += 1;
-    if (missedSampleCount >= 8) notifyScreenLoss();
+    if (missedSampleCount >= 8) notifyScreenLoss(screenDiagnostics('sample-missing'));
     return;
   }
   missedSampleCount = 0;
-  if (!isUsableScreenSample(current)) {
+  const health = assessScreenSample(current, previousSample);
+  if (!health.usable) {
     unhealthySampleCount += 1;
-    if (unhealthySampleCount >= UNHEALTHY_SAMPLE_LIMIT) notifyUnhealthyScreen();
+    if (unhealthySampleCount >= UNHEALTHY_SAMPLE_LIMIT) {
+      notifyUnhealthyScreen(undefined, 'unhealthy-sample-limit');
+    }
     return;
   }
   unhealthySampleCount = 0;
   unhealthyScreenNotified = false;
-  const changed = changedPixelRatio(previousSample, current);
+  const changed = health.changedPixelRatio ?? changedPixelRatio(previousSample, current);
   previousSample = current;
   if (Date.now() < suppressMonitorUntil) return;
   if (changed < MIN_CHANGED_PIXEL_RATIO) return;
@@ -425,22 +591,57 @@ function startMemoryMonitor() {
   memoryReportTimer = setInterval(reportScreenMemoryStatus, MEMORY_REPORT_INTERVAL_MS);
 }
 
+function createShareId() {
+  shareGeneration += 1;
+  return `screen-${Date.now().toString(36)}-${shareGeneration.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function waitForHealthyInitialFrame() {
+  for (let attempt = 0; attempt < FRAME_HEAL_ATTEMPTS; attempt += 1) {
+    const health = healthyCurrentScreen();
+    if (health.healthy) return health;
+    if (attempt < FRAME_HEAL_ATTEMPTS - 1) await waitForFreshVideoFrame();
+  }
+  return { healthy: false, diagnostics: screenDiagnostics('initial-frame-unhealthy') };
+}
+
 // getDisplayMedia requires transient user activation, which only a real click provides.
 shareButton.addEventListener('click', async () => {
   shareButton.disabled = true;
   setState('Opening the share picker\u2026', 'idle');
   let nextStream = null;
+  let previousStream = null;
+  let previousShare = null;
+  let shareErrorDiagnostics = null;
+
+  previousStream = stream;
+  previousShare = {
+    displaySurface,
+    shareId,
+    sharedWidth,
+    sharedHeight
+  };
 
   try {
+    // Hints only: Chromium preselects the Entire Screen pane and hides the helper's own tab, but
+    // cannot remove the Chrome Tab pane, so a tab pick is still rejected below and reported.
     nextStream = await navigator.mediaDevices.getDisplayMedia({
       audio: false,
-      video: { cursor: 'never', frameRate: { ideal: 6, max: 8 } }
+      video: { cursor: 'never', displaySurface: 'monitor', frameRate: { ideal: 6, max: 8 } },
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'exclude',
+      monitorTypeSurfaces: 'include',
+      preferCurrentTab: false
     });
 
     const selectedTrack = nextStream.getVideoTracks()[0];
-    const displaySurface = selectedTrack?.getSettings?.().displaySurface;
-    if (displaySurface && displaySurface !== 'monitor' && displaySurface !== 'window') {
-      throw new Error('Select Entire Screen, or select the Chrome window when DevTools is docked.');
+    const selectedDisplaySurface = selectedTrack?.getSettings?.().displaySurface;
+    if (selectedDisplaySurface && selectedDisplaySurface !== 'monitor' && selectedDisplaySurface !== 'window') {
+      throw new Error(
+        selectedDisplaySurface === 'browser'
+          ? 'A Chrome tab cannot show DevTools. Choose the "Entire screen" pane (or the Chrome window when DevTools is docked).'
+          : 'Select Entire Screen, or select the Chrome window when DevTools is docked.'
+      );
     }
 
     video.srcObject = nextStream;
@@ -450,42 +651,98 @@ shareButton.addEventListener('click', async () => {
     }
     if (!video.videoWidth) throw new Error('The shared surface produced no video frames.');
 
-    const previousStream = stream;
     clearBufferedCaptureState();
     stream = nextStream;
     nextStream = null;
+    displaySurface = selectedDisplaySurface || 'unknown';
+    shareId = createShareId();
     sharedWidth = video.videoWidth;
     sharedHeight = video.videoHeight;
+    const initialHealth = await waitForHealthyInitialFrame();
+    if (!initialHealth.healthy) {
+      shareErrorDiagnostics = initialHealth.diagnostics;
+      throw new Error('The selected screen is blank or incomplete. Select Entire Screen again.');
+    }
+
     previousStream?.getTracks().forEach((track) => track.stop());
     const sharedStream = stream;
     stream.getVideoTracks()[0].addEventListener('ended', () => {
       if (stream !== sharedStream) return;
+      const diagnostics = screenDiagnostics('track-ended');
       stopStream();
-      notifyScreenLoss();
-      setState('Sharing stopped. Recording will fall back to tab capture.', 'error');
+      notifyScreenLoss(diagnostics);
+      setState('Sharing stopped. Screen evidence is paused until a healthy screen is selected again.', 'error');
       shareButton.disabled = false;
       shareButton.textContent = 'Share again';
     });
 
-    setState(`Sharing ${video.videoWidth}\u00d7${video.videoHeight}. Recording is live.`, 'recording');
+    setState(`Sharing ${video.videoWidth}\u00d7${video.videoHeight}. The helper will minimize while the screen is healthy.`, 'recording');
     shareButton.textContent = 'Change what is shared';
     shareButton.disabled = false;
     chrome.runtime.sendMessage({
       type: 'SCREEN_READY',
       source: 'screen-window',
-      displaySurface: displaySurface || 'unknown'
-    });
+      healthy: true,
+      shareId,
+      displaySurface,
+      diagnostics: initialHealth.diagnostics
+    }).catch(() => {});
     startVisualMonitor();
     startMemoryMonitor();
   } catch (error) {
     nextStream?.getTracks().forEach((track) => track.stop());
-    if (stream) {
+    const failedNewStream = stream && stream !== previousStream ? stream : null;
+    failedNewStream?.getTracks().forEach((track) => track.stop());
+    const rejectionMessage = String(error?.message || 'Screen sharing was cancelled.');
+    const reportRejected = (diagnostics, rejectedShareId) => {
+      chrome.runtime.sendMessage({
+        type: 'SCREEN_UNHEALTHY',
+        source: 'screen-window',
+        shareId: rejectedShareId,
+        error: rejectionMessage,
+        diagnostics
+      }).catch(() => {});
+    };
+    if (previousStream) {
+      stream = previousStream;
+      displaySurface = previousShare?.displaySurface || 'unknown';
+      shareId = previousShare?.shareId || null;
+      sharedWidth = previousShare?.sharedWidth || 0;
+      sharedHeight = previousShare?.sharedHeight || 0;
       video.srcObject = stream;
       await video.play().catch(() => {});
-      setState(`Sharing ${video.videoWidth}\u00d7${video.videoHeight}. Recording is live.`, 'recording');
+      // The earlier share is kept either way, but the extension is told its real health; otherwise
+      // a reshare request stays "awaiting-share" and silently drops every action.
+      const previousHealth = shareId
+        ? await waitForHealthyInitialFrame()
+        : { healthy: false, diagnostics: screenDiagnostics('share-request-failed', { error: rejectionMessage }) };
+      startVisualMonitor();
+      startMemoryMonitor();
+      if (previousHealth.healthy) {
+        setState(
+          `${rejectionMessage} The previous share (${video.videoWidth}\u00d7${video.videoHeight}) is still recording.`,
+          'recording'
+        );
+        chrome.runtime.sendMessage({
+          type: 'SCREEN_READY',
+          source: 'screen-window',
+          healthy: true,
+          shareId,
+          displaySurface,
+          diagnostics: previousHealth.diagnostics
+        }).catch(() => {});
+      } else {
+        setState(`${rejectionMessage} \u2014 press the button to try again. Screen evidence will remain paused.`, 'error');
+        reportRejected({ ...previousHealth.diagnostics, error: rejectionMessage }, shareId);
+      }
     } else {
+      const diagnostics = shareErrorDiagnostics || screenDiagnostics('share-request-failed', {
+        error: rejectionMessage
+      });
+      const rejectedShareId = diagnostics?.shareId || shareId;
       stopStream();
-      setState(`${error.message} \u2014 press the button to try again.`, 'error');
+      setState(`${rejectionMessage} \u2014 press the button to try again. Screen evidence will remain paused.`, 'error');
+      reportRejected(diagnostics, rejectedShareId);
     }
     shareButton.disabled = false;
   }
@@ -500,22 +757,47 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== 'screen') return false;
 
   switch (message.type) {
-    case 'SCREEN_PING':
-      sendResponse({ ok: Boolean(stream) });
+    case 'SCREEN_PING': {
+      const health = currentShareHealth();
+      sendResponse({
+        ok: Boolean(stream),
+        healthy: health.healthy,
+        shareId,
+        diagnostics: health.diagnostics
+      });
       break;
+    }
     case 'SCREEN_CAPTURE':
-      captureFrame().then(sendResponse, (error) => sendResponse({ error: error.message }));
+      captureFrame().then(
+        (result) => sendResponse({
+          ...result,
+          diagnostics: screenDiagnostics(result.error ? 'capture-frame-unavailable' : 'capture-frame')
+        }),
+        (error) => sendResponse({ error: error.message, diagnostics: screenDiagnostics('capture-frame-error') })
+      );
       break;
     case 'SCREEN_BUFFER_CAPTURE':
       suppressVisualMonitor();
-      bufferFrame().then(sendResponse, (error) => sendResponse({ error: error.message }));
+      bufferFrame().then(
+        (result) => sendResponse({
+          ...result,
+          diagnostics: result.error ? screenDiagnostics('buffer-frame-unavailable') : undefined
+        }),
+        (error) => sendResponse({ error: error.message, diagnostics: screenDiagnostics('buffer-frame-error') })
+      );
       break;
     case 'SCREEN_BUFFER_CAPTURE_DELAYED': {
       const delayMs = Math.max(0, Math.min(1000, Number(message.delayMs) || 0));
       suppressVisualMonitor(delayMs + 1000);
       new Promise((resolve) => setTimeout(resolve, delayMs))
         .then(bufferFrame)
-        .then(sendResponse, (error) => sendResponse({ error: error.message }));
+        .then(
+          (result) => sendResponse({
+            ...result,
+            diagnostics: result.error ? screenDiagnostics('buffer-frame-delayed-unavailable') : undefined
+          }),
+          (error) => sendResponse({ error: error.message, diagnostics: screenDiagnostics('buffer-frame-delayed-error') })
+        );
       break;
     }
     case 'SCREEN_TAKE_BUFFERED':

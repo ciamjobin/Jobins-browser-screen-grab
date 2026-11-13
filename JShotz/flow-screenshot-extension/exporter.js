@@ -1,8 +1,7 @@
 import { buildDocx } from './docx.js';
 import { buildPdf } from './pdf.js';
+import { getFrames } from './evidence-store.js';
 
-const FRAMES_KEY = 'flowRecorderFrames';
-const FRAME_PREFIX = `${FRAMES_KEY}:`;
 const stateEl = document.getElementById('state');
 
 function base64ToBytes(base64) {
@@ -47,6 +46,13 @@ function fieldsFor(frame) {
     url: found ? found[0] : '(URL not recorded)',
     time: time || '(time not recorded)'
   };
+}
+
+// Frames saved before `action` existed carry it inside `time` as `stamp  |  zone  |  action  |  mode`.
+function actionFor(frame) {
+  if (typeof frame.action === 'string' && frame.action.trim()) return frame.action.trim();
+  const parts = String(frame.time || '').split('  |  ');
+  return parts.length >= 4 ? parts[parts.length - 2].trim() : '';
 }
 
 function sequencesFromParams(params, key) {
@@ -99,7 +105,7 @@ function outputMimeType(format) {
 }
 
 function captureActionMilliseconds(capture) {
-  const milliseconds = Date.parse(capture?.actionAt || '');
+  const milliseconds = Date.parse(capture?.orderAt || capture?.actionAt || '');
   return Number.isFinite(milliseconds) ? milliseconds : null;
 }
 
@@ -138,11 +144,7 @@ async function run() {
 
   try {
     if (!outputFiles.length) throw new Error('Choose PDF, Word, or both before saving.');
-    const stored = await chrome.storage.local.get(null);
-    const frames = Object.entries(stored)
-      .filter(([key]) => key.startsWith(FRAME_PREFIX))
-      .map(([, frame]) => frame);
-    if (!frames.length && Array.isArray(stored[FRAMES_KEY])) frames.push(...stored[FRAMES_KEY]);
+    const frames = await getFrames();
     frames.sort(compareCaptureFlow);
     const includedFrames = selectedSequences
       ? frames.filter((frame) => selectedSequences.has(Number(frame.sequence)))
@@ -162,6 +164,7 @@ async function run() {
       const page = {
         title: frame.title,
         note: frame.note,
+        action: actionFor(frame),
         apiRows: frame.apiRows || [],
         ...fieldsFor(frame),
         width: frame.width,

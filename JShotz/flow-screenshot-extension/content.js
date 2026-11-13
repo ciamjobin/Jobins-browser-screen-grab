@@ -136,6 +136,50 @@ function actionTimestamp(value, fallback) {
   return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : fallback;
 }
 
+// Geometry of the control the user just acted on, so the screenshot can mark what changed.
+const HIGHLIGHT_REASONS = new Set([
+  'click', 'link', 'link-action', 'selection', 'toggle', 'field-edited',
+  'modal-click', 'modal-link', 'modal-link-action', 'modal-selection', 'modal-toggle', 'modal-edited'
+]);
+const HIGHLIGHT_MAX_AGE_MS = 3000;
+let lastActionHighlight = null;
+
+function highlightRectOf(element) {
+  try {
+    const rect = element?.getBoundingClientRect?.();
+    if (!rect || rect.width < 2 || rect.height < 2) return undefined;
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      dpr: window.devicePixelRatio || 1,
+      screenX: window.screenX,
+      screenY: window.screenY,
+      outerWidth: window.outerWidth,
+      outerHeight: window.outerHeight,
+      screenWidth: window.screen?.width,
+      screenHeight: window.screen?.height
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberActionElement(element) {
+  const rect = highlightRectOf(element);
+  if (rect) lastActionHighlight = { at: Date.now(), rect };
+}
+
+function recentActionHighlight(reason, sourceActionAt) {
+  if (!HIGHLIGHT_REASONS.has(reason) || !lastActionHighlight) return undefined;
+  return Math.abs(lastActionHighlight.at - sourceActionAt) <= HIGHLIGHT_MAX_AGE_MS
+    ? lastActionHighlight.rect
+    : undefined;
+}
+
 function requestCapture(reason, label, options = {}, actionAt) {
   const key = `${reason}:${label}`;
   const requestedAt = Date.now();
@@ -152,6 +196,7 @@ function requestCapture(reason, label, options = {}, actionAt) {
     reason,
     label,
     pageUrl: String(window.location?.href || ''),
+    highlight: recentActionHighlight(reason, sourceActionAt),
     ...options,
     actionAt: sourceActionAt
   });
@@ -160,6 +205,7 @@ function requestCapture(reason, label, options = {}, actionAt) {
 // Records how each click was classified, so a step missing from the output can be traced to the
 // click that should have produced it.
 function traceClick(decision, label, element) {
+  if (!decision.startsWith('ignored')) rememberActionElement(element);
   sendRuntimeMessage({
     type: 'ACTION_TRACE',
     decision,
@@ -365,6 +411,9 @@ function describeEditedField(element) {
 function requestEditCapture(element, actionAt) {
   const dialog = modalForElement(element);
   if (activeModal() && !dialog) return;
+  rememberActionElement(element);
+  // A later click must not move this edit's marker off the field that was edited.
+  const editHighlight = highlightRectOf(element);
   clearTimeout(editTimer);
   editTimer = setTimeout(() => {
     const currentDialog = activeModal();
@@ -373,7 +422,7 @@ function requestEditCapture(element, actionAt) {
     requestCapture(
       activeDialog ? 'modal-edited' : 'field-edited',
       describeEditedField(element),
-      activeDialog ? modalCaptureOptions(activeDialog) : undefined,
+      { ...(activeDialog ? modalCaptureOptions(activeDialog) : {}), highlight: editHighlight },
       actionAt
     );
   }, 700);
@@ -971,6 +1020,7 @@ window.addEventListener(
     const openDialog = activeModal();
     const dialog = modalForElement(element);
     if (openDialog && !dialog) return;
+    rememberActionElement(element);
     if (element instanceof HTMLSelectElement) {
       const chosen = element.options[element.selectedIndex]?.text ?? element.value;
       requestCapture(

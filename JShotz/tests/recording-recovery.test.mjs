@@ -294,6 +294,9 @@ function createChrome() {
   const badgeTexts = [];
   const existingDownloadFilenames = new Set();
   const downloadSearchQueries = [];
+  let activeScreenShareId = 'screen-fixture-0';
+  let screenShareSequence = 0;
+  let screenPingOverride = null;
   let captureError = null;
   let screenFrameError = null;
   let downloadShowError = null;
@@ -313,6 +316,32 @@ function createChrome() {
     markRenderSettleStarted = resolve;
   });
   let executeScriptHandler = null;
+
+  const screenDiagnostics = (reason = 'healthy') => ({
+    reason,
+    at: new Date().toISOString(),
+    shareId: activeScreenShareId,
+    displaySurface: 'monitor',
+    video: { width: 1920, height: 1080, sharedWidth: 1920, sharedHeight: 1080, stableDimensions: true },
+    track: { readyState: 'live', enabled: true, muted: false },
+    sample: { usable: true, detailRatio: 0.1, dominantColorRatio: 0.2, changedPixelRatio: 0.01 },
+    monitor: { captureActive: true, missedSampleCount: 0, unhealthySampleCount: 0 },
+    buffer: { frames: 0, bytes: 0 }
+  });
+
+  const normalizeScreenState = (patch) => {
+    const state = patch.flowRecorderState;
+    if (!state?.streamActive || state.settings?.captureMode !== 'screen') return patch;
+    if (state.screenShareStatus === 'recovery-required') return patch;
+    return {
+      ...patch,
+      flowRecorderState: {
+        ...state,
+        screenShareStatus: 'healthy',
+        screenShareId: state.screenShareId || activeScreenShareId
+      }
+    };
+  };
 
   const chrome = {
     storage: { local: storage },
@@ -396,14 +425,25 @@ function createChrome() {
             return { frameId: `delayed-frame-${screenMessages.length}` };
           }
           if (message.type === 'SCREEN_CAPTURE') {
-            if (screenFrameError) return { error: screenFrameError };
+            if (screenFrameError) {
+              return { error: screenFrameError, diagnostics: screenDiagnostics('capture-frame-unavailable') };
+            }
             return { dataUrl: `data:image/png;base64,${Buffer.from(`live-${screenMessages.length}`).toString('base64')}` };
           }
           if (message.type === 'SCREEN_PING') {
-            return { ok: Boolean(storage.snapshot().flowRecorderState?.streamActive) };
+            if (screenPingOverride) return screenPingOverride;
+            const state = storage.snapshot().flowRecorderState;
+            return {
+              ok: Boolean(state?.streamActive),
+              healthy: state?.screenShareStatus === 'healthy',
+              shareId: state?.screenShareId || activeScreenShareId,
+              diagnostics: screenDiagnostics(state?.screenShareStatus === 'healthy' ? 'healthy' : 'screen-not-healthy')
+            };
           }
           if (message.type === 'SCREEN_TAKE_BUFFERED') {
-            if (screenFrameError) return { error: screenFrameError };
+            if (screenFrameError) {
+              return { error: screenFrameError, diagnostics: screenDiagnostics('buffered-frame-unavailable') };
+            }
             return { dataUrl: `data:image/png;base64,${Buffer.from(message.frameId).toString('base64')}` };
           }
           if (message.type === 'SCREEN_SUPPRESS_MONITOR') return { ok: true };
@@ -511,10 +551,18 @@ function createChrome() {
         const win = { id: nextExportWindowId++ };
         if (options.url === 'capture-window.html') {
           screenWindowRequests.push({ ...options, id: win.id });
+          activeScreenShareId = `screen-fixture-${++screenShareSequence}`;
           setTimeout(() => {
             for (const listener of chrome.runtime.onMessage.listeners) {
               listener(
-                { type: 'SCREEN_READY', source: 'screen-window', displaySurface: 'monitor' },
+                {
+                  type: 'SCREEN_READY',
+                  source: 'screen-window',
+                  healthy: true,
+                  shareId: activeScreenShareId,
+                  displaySurface: 'monitor',
+                  diagnostics: screenDiagnostics()
+                },
                 {},
                 () => {}
               );
@@ -621,6 +669,9 @@ function createChrome() {
     setScreenFrameError(error) {
       screenFrameError = error;
     },
+    setScreenPingResponse(response) {
+      screenPingOverride = response;
+    },
     setRenderSettlePending(value) {
       renderSettlePending = value;
       if (value) {
@@ -667,7 +718,7 @@ function createChrome() {
       executeScriptHandler = handler;
     },
     setStorage(patch) {
-      return storage.set(patch);
+      return storage.set(normalizeScreenState(patch));
     },
     storageSnapshot: () => storage.snapshot()
   };
@@ -874,7 +925,7 @@ test('captures after every combination of tab, API, and screen mode changes', as
   }
 });
 
-test('uses tab capture while DevTools is closed and restores screen capture when it reopens', async () => {
+test('keeps an explicit screen capture source when DevTools closes and reopens', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   globalThis.chrome = fixture.chrome;
@@ -904,10 +955,11 @@ test('uses tab capture while DevTools is closed and restores screen capture when
 
     fixture.disconnectDevTools();
     await waitForCondition(
-      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'tab',
-      'Capture mode did not return to tab after DevTools closed'
+      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      'DevTools did not report closed'
     );
     state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'screen');
     assert.equal(state.streamActive, true);
     assert.equal(state.settings.devToolsCaptureRequested, true);
     assert.equal(state.devToolsOpen, false);
@@ -924,8 +976,8 @@ test('uses tab capture while DevTools is closed and restores screen capture when
 
     fixture.disconnectDevTools();
     await waitForCondition(
-      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'tab',
-      'Capture mode did not return to tab before opting out'
+      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      'DevTools did not close before opting out'
     );
     state = await sendMessage(messageListener, {
       type: 'SET_SETTINGS',
@@ -955,7 +1007,7 @@ test('uses tab capture while DevTools is closed and restores screen capture when
   }
 });
 
-test('switches to tab after a dropped DevTools lease without popup polling', async () => {
+test('does not silently switch to tab after a dropped DevTools lease', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   globalThis.chrome = fixture.chrome;
@@ -974,11 +1026,12 @@ test('switches to tab after a dropped DevTools lease without popup polling', asy
 
     fixture.dropDevToolsPort();
     await waitForCondition(
-      () => fixture.storageSnapshot().flowRecorderState?.settings?.captureMode === 'tab',
-      'Background did not switch to tab when the DevTools lease expired',
+      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      'DevTools lease did not expire',
       5000
     );
     const state = fixture.storageSnapshot().flowRecorderState;
+    assert.equal(state.settings.captureMode, 'screen');
     assert.equal(state.streamActive, true);
     assert.equal(state.settings.devToolsCaptureRequested, true);
   } finally {
@@ -1022,6 +1075,52 @@ test('persists all live capture-option permutations without reconfiguring captur
     );
     assert.equal(fixture.screenWindowRequests.length, 0);
     assert.equal(fixture.captureCount(), 0);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('writes flow-manifest.json at the start of a Downloads recording and keeps overwriting it', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const initialState = fixture.storageSnapshot().flowRecorderState;
+  await fixture.setStorage({
+    flowRecorderState: { ...initialState, recording: false, sequence: 0, captures: [] }
+  });
+  globalThis.chrome = fixture.chrome;
+  const manifestFrom = (request) => JSON.parse(
+    Buffer.from(request.url.split(',')[1], 'base64').toString('utf8')
+  );
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const started = await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Manifest Early',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    assert.equal(started.recording, true);
+
+    const manifestRequests = () => fixture.downloadRequests.filter(({ filename }) =>
+      filename === 'Jshotz/Manifest_Early/flow-manifest.json'
+    );
+    const first = manifestRequests()[0];
+    assert.ok(first, 'a manifest is downloaded as soon as the recording starts');
+    assert.equal(first.conflictAction, 'overwrite');
+    assert.equal(manifestFrom(first).sessionId, started.sessionId);
+    assert.ok(Array.isArray(manifestFrom(first).debugLog));
+
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const latest = manifestFrom(manifestRequests().at(-1));
+    assert.equal(latest.screenshotCount, started.sequence + 1);
+    assert.ok(latest.screenshots.every((capture) => !('downloadId' in capture)));
+    assert.ok(latest.screenshots.every((capture) => capture.filename.startsWith('Jshotz/Manifest_Early/')));
+
+    await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    const final = manifestRequests().at(-1);
+    assert.equal(final.conflictAction, 'overwrite');
+    assert.notEqual(manifestFrom(final).endedAt, null);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -1510,6 +1609,7 @@ test('queues an automatically buffered DevTools visual update', async () => {
     const result = await sendMessage(messageListener, {
       type: 'SCREEN_FRAME_BUFFERED',
       source: 'screen-window',
+      shareId: 'screen-fixture-0',
       frameId: 'visual-frame-1',
       actionAt: 1234,
       label: 'DevTools panel updated'
@@ -1541,6 +1641,61 @@ test('queues an automatically buffered DevTools visual update', async () => {
     globalThis.chrome = originalChrome;
   }
 });
+
+for (const surface of ['monitor', 'window']) {
+test(`${surface === 'monitor' ? 'labels' : 'does not relabel'} a visual change while the browser is unfocused on a shared ${surface}`, async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  fixture.chrome.windows.getAll = async () => [{ id: 11, focused: false }];
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: true,
+        screenDiagnostics: { reason: 'healthy', displaySurface: surface },
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen',
+          savePng: false
+        }
+      }
+    });
+
+    const result = await sendMessage(messageListener, {
+      type: 'SCREEN_FRAME_BUFFERED',
+      source: 'screen-window',
+      shareId: 'screen-fixture-0',
+      frameId: 'excel-frame',
+      actionAt: 1234,
+      label: 'DevTools panel updated'
+    });
+    assert.deepEqual(result, { ok: true, accepted: true });
+
+    let state;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      state = await sendMessage(messageListener, { type: 'GET_STATE' });
+      if (state.captures.at(-1)?.reason === 'devtools-update') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const otherTitle = 'Other application (browser not in focus)';
+    if (surface === 'monitor') {
+      assert.equal(state.captures.at(-1).title, otherTitle);
+      assert.equal(state.captures.at(-1).url, '(not a browser page)');
+      assert.equal(fixture.offscreenMessages.at(-1).titleBar.title, otherTitle);
+    } else {
+      assert.notEqual(state.captures.at(-1).title, otherTitle);
+      assert.notEqual(state.captures.at(-1).url, '(not a browser page)');
+    }
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+}
 
 test('drops a queued DevTools update after switching to tab mode', async () => {
   const originalChrome = globalThis.chrome;
@@ -1574,6 +1729,7 @@ test('drops a queued DevTools update after switching to tab mode', async () => {
     const buffered = await sendMessage(messageListener, {
       type: 'SCREEN_FRAME_BUFFERED',
       source: 'screen-window',
+      shareId: 'screen-fixture-0',
       frameId: 'stale-visual-frame',
       actionAt: 1234,
       label: 'DevTools panel updated'
@@ -1622,6 +1778,8 @@ test('requires re-sharing instead of saving incomplete tab evidence when the scr
       flowRecorderState: {
         ...fixture.storageSnapshot().flowRecorderState,
         streamActive: true,
+        screenShareStatus: 'healthy',
+        screenShareId: 'screen-fixture-0',
         settings: {
           ...fixture.storageSnapshot().flowRecorderState.settings,
           captureMode: 'screen',
@@ -1638,10 +1796,109 @@ test('requires re-sharing instead of saving incomplete tab evidence when the scr
 
     const state = await sendMessage(messageListener, { type: 'GET_STATE' });
     assert.equal(state.streamActive, false);
+    assert.equal(state.screenShareStatus, 'recovery-required');
+    assert.equal(state.screenShareId, null);
+    assert.equal(state.screenDiagnostics?.reason, 'capture-frame-unavailable');
+    assert.equal(state.screenDiagnostics?.shareId, 'screen-fixture-0');
     assert.match(state.lastError, /remained blank.*action was not saved/i);
     assert.equal(state.sequence, 40);
     assert.equal(fixture.captureCount(), 0);
     assert.equal(fixture.offscreenMessages.length, 0);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog?.some((line) => /SCREEN_RECOVERY_REQUIRED/.test(line)),
+      'expected the recovery transition to be logged'
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('does not bypass screen recovery with a manual whole-page capture', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: false,
+        screenShareStatus: 'recovery-required',
+        screenShareId: null,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen',
+          fullPage: true
+        }
+      }
+    });
+
+    const queued = await sendMessage(messageListener, { type: 'CAPTURE_WHOLE_PAGE' });
+    assert.equal(queued.fullPageProgress?.active, true);
+    await waitForCondition(async () => {
+      const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+      return state.fullPageProgress === null;
+    }, 'The rejected whole-page capture did not clear its progress state');
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.sequence, 40);
+    assert.equal(fixture.captureCount(), 0);
+    assert.equal(fixture.offscreenMessages.length, 0);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog?.some((line) =>
+        /CAPTURE_SKIPPED #\d+ manual-hotkey: screen evidence is paused/.test(line)
+      )
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('does not move a buffered screen frame under the heading of the page it navigated to', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  let pageReads = 0;
+  fixture.setExecuteScriptHandler((details) => {
+    if (!String(details.func).includes('const visible')) return undefined;
+    pageReads += 1;
+    return [{
+      result: {
+        heading: pageReads === 1 ? 'Sign in page' : 'Verify page',
+        title: 'Tab title',
+        url: fixture.liveTab.url
+      }
+    }];
+  });
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: true,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen',
+          savePng: false
+        }
+      }
+    });
+
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'field-edited', label: 'Password edited', pageUrl: fixture.liveTab.url, actionAt: Date.now() },
+      { tab: fixture.liveTab }
+    );
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.captures.at(-1).title, 'Sign in page');
+    assert.equal(fixture.offscreenMessages.at(-1).titleBar.title, 'Sign in page');
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -2573,27 +2830,66 @@ test('marks unhealthy or lost screen streams unavailable and restores them after
 
     const unhealthy = await sendMessage(messageListener, {
       type: 'SCREEN_UNHEALTHY',
-      source: 'screen-window'
+      source: 'screen-window',
+      shareId: 'screen-fixture-0',
+      diagnostics: { reason: 'unhealthy-sample-limit', video: { width: 1920, height: 1080 } }
     });
     assert.deepEqual(unhealthy, { ok: true, accepted: true });
     let state = await sendMessage(messageListener, { type: 'GET_STATE' });
     assert.equal(state.streamActive, false);
+    assert.equal(state.screenShareStatus, 'recovery-required');
+    assert.equal(state.screenDiagnostics.reason, 'unhealthy-sample-limit');
     assert.match(state.lastError, /blank or incomplete/);
     assert.deepEqual(fixture.windowUpdates.at(-1), {
       windowId: 77,
       changes: { state: 'normal', focused: true }
     });
 
-    const readyAfterUnhealthy = await sendMessage(messageListener, {
+    const staleReadyAfterUnhealthy = await sendMessage(messageListener, {
       type: 'SCREEN_READY',
       source: 'screen-window',
       displaySurface: 'monitor'
     });
+    assert.deepEqual(staleReadyAfterUnhealthy, { ok: true, accepted: false });
+
+    const readyAfterUnhealthy = await sendMessage(messageListener, {
+      type: 'SCREEN_READY',
+      source: 'screen-window',
+      healthy: true,
+      shareId: 'fresh-after-unhealthy',
+      displaySurface: 'monitor',
+      diagnostics: { reason: 'healthy', video: { width: 1920, height: 1080 } }
+    });
     assert.deepEqual(readyAfterUnhealthy, { ok: true, accepted: true });
+
+    const staleEnded = await sendMessage(messageListener, {
+      type: 'SCREEN_ENDED',
+      source: 'screen-window',
+      shareId: 'screen-fixture-0',
+      diagnostics: { reason: 'track-ended', shareId: 'screen-fixture-0' }
+    });
+    assert.deepEqual(staleEnded, { ok: true, accepted: false });
+    let healthyState = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(healthyState.streamActive, true);
+    assert.equal(healthyState.screenShareStatus, 'healthy');
+    assert.equal(healthyState.screenShareId, 'fresh-after-unhealthy');
+
+    const staleUnhealthy = await sendMessage(messageListener, {
+      type: 'SCREEN_UNHEALTHY',
+      source: 'screen-window',
+      shareId: 'screen-fixture-0',
+      diagnostics: { reason: 'unhealthy-sample-limit', shareId: 'screen-fixture-0' }
+    });
+    assert.deepEqual(staleUnhealthy, { ok: true, accepted: false });
+    healthyState = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(healthyState.screenShareStatus, 'healthy');
+    assert.equal(healthyState.screenShareId, 'fresh-after-unhealthy');
 
     const ended = await sendMessage(messageListener, {
       type: 'SCREEN_ENDED',
-      source: 'screen-window'
+      source: 'screen-window',
+      shareId: 'fresh-after-unhealthy',
+      diagnostics: { reason: 'track-ended' }
     });
     assert.deepEqual(ended, { ok: true, accepted: true });
     state = await sendMessage(messageListener, { type: 'GET_STATE' });
@@ -2607,7 +2903,10 @@ test('marks unhealthy or lost screen streams unavailable and restores them after
     const ready = await sendMessage(messageListener, {
       type: 'SCREEN_READY',
       source: 'screen-window',
-      displaySurface: 'monitor'
+      healthy: true,
+      shareId: 'fresh-after-ended',
+      displaySurface: 'monitor',
+      diagnostics: { reason: 'healthy', video: { width: 1920, height: 1080 } }
     });
     assert.deepEqual(ready, { ok: true, accepted: true });
     state = await sendMessage(messageListener, { type: 'GET_STATE' });
@@ -2617,6 +2916,224 @@ test('marks unhealthy or lost screen streams unavailable and restores them after
       windowId: 77,
       changes: { state: 'minimized' }
     });
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('alerts when the helper rejects a fresh pick (e.g. a Chrome tab) before any share is confirmed', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const notifications = [];
+  fixture.chrome.notifications = {
+    async create(id, options) {
+      notifications.push({ id, options });
+    },
+    async update() {},
+    async clear() {},
+    onClicked: { addListener() {} },
+    onClosed: { addListener() {} }
+  };
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: false,
+        screenShareStatus: 'awaiting-share',
+        screenShareId: null,
+        screenWindowId: 77,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen'
+        }
+      }
+    });
+
+    const rejected = await sendMessage(messageListener, {
+      type: 'SCREEN_UNHEALTHY',
+      source: 'screen-window',
+      shareId: null,
+      error: 'A Chrome tab cannot show DevTools.',
+      diagnostics: { reason: 'share-request-failed', error: 'A Chrome tab cannot show DevTools.' }
+    });
+    assert.deepEqual(rejected, { ok: true, accepted: true });
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.screenShareStatus, 'recovery-required');
+    assert.match(state.lastError, /selected share was rejected \(A Chrome tab cannot show DevTools\.\)/);
+    assert.deepEqual(fixture.windowUpdates.at(-1), {
+      windowId: 77,
+      changes: { state: 'normal', focused: true }
+    });
+    assert.equal(fixture.badgeTexts.at(-1), '!');
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].id, 'jshotz-screen-share');
+    assert.match(notifications[0].options.message, /Chrome tab cannot show DevTools/);
+
+    const ready = await sendMessage(messageListener, {
+      type: 'SCREEN_READY',
+      source: 'screen-window',
+      healthy: true,
+      shareId: 'fresh-after-rejected-tab',
+      displaySurface: 'monitor',
+      diagnostics: { reason: 'healthy', video: { width: 1920, height: 1080 } }
+    });
+    assert.deepEqual(ready, { ok: true, accepted: true });
+    assert.notEqual(fixture.badgeTexts.at(-1), '!');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('does not let a healthy ping clear required screen recovery', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: false,
+        screenShareStatus: 'recovery-required',
+        screenShareId: null,
+        screenDiagnostics: { reason: 'capture-failed', shareId: 'old-share' },
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen'
+        }
+      }
+    });
+    fixture.setScreenPingResponse({
+      ok: true,
+      healthy: true,
+      shareId: 'ping-cannot-revive',
+      diagnostics: { reason: 'healthy', shareId: 'ping-cannot-revive' }
+    });
+
+    const paused = await sendMessage(messageListener, { type: 'CAPTURE_LATER' });
+    assert.equal(paused.screenCaptureAvailable, false);
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.streamActive, false);
+    assert.equal(state.screenShareStatus, 'recovery-required');
+    assert.equal(state.screenShareId, null);
+    assert.equal(
+      fixture.screenMessages.some(({ type }) => type === 'SCREEN_PING'),
+      false,
+      'a recovery-required state must not be revived from a ping'
+    );
+
+    const freshReady = await sendMessage(messageListener, {
+      type: 'SCREEN_READY',
+      source: 'screen-window',
+      healthy: true,
+      shareId: 'newly-selected-share',
+      displaySurface: 'monitor',
+      diagnostics: { reason: 'healthy', shareId: 'newly-selected-share' }
+    });
+    assert.deepEqual(freshReady, { ok: true, accepted: true });
+    fixture.setScreenPingResponse(null);
+    state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.streamActive, true);
+    assert.equal(state.screenShareStatus, 'healthy');
+    assert.equal(state.screenShareId, 'newly-selected-share');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('requires a fresh share when the screen helper window closes', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: true,
+        screenShareStatus: 'healthy',
+        screenShareId: 'screen-fixture-0',
+        screenWindowId: 77,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen'
+        }
+      }
+    });
+
+    await Promise.all(
+      fixture.chrome.windows.onRemoved.listeners.map((listener) => listener(77))
+    );
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.streamActive, false);
+    assert.equal(state.screenShareStatus, 'recovery-required');
+    assert.equal(state.screenShareId, null);
+    assert.equal(state.screenWindowId, null);
+    assert.equal(state.screenDiagnostics?.reason, 'helper-window-closed');
+    assert.match(state.lastError, /screen sharing helper was closed/i);
+    assert.ok(
+      fixture.storageSnapshot().flowRecorderLog?.some((line) => /SCREEN_RECOVERY_REQUIRED reason=helper-window-closed/.test(line))
+    );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('resets a failed screen recording without deleting its screenshots or diagnostics', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const initial = fixture.storageSnapshot().flowRecorderState;
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...initial,
+        streamActive: false,
+        screenShareStatus: 'recovery-required',
+        screenShareId: null,
+        screenDiagnostics: {
+          reason: 'capture-failed',
+          shareId: 'failed-share',
+          video: { width: 1920, height: 1080 }
+        },
+        settings: {
+          ...initial.settings,
+          captureMode: 'screen'
+        }
+      }
+    });
+
+    const reset = await sendMessage(messageListener, { type: 'RESET_RECORDING' });
+    assert.equal(reset.recording, false);
+    assert.equal(reset.captures.length, initial.captures.length);
+    assert.equal(reset.screenShareStatus, 'not-required');
+    assert.equal(reset.screenShareId, null);
+    assert.equal(reset.screenDiagnostics?.reason, 'capture-failed');
+    assert.match(reset.notice, /screenshots were kept/i);
+    assert.equal(fixture.exportRequests.length, 0, 'reset must not generate a document automatically');
+    assert.equal(fixture.downloadRequests.length, 1);
+    assert.equal(fixture.downloadRequests[0].filename.endsWith('/flow-manifest.json'), true);
+
+    const manifest = JSON.parse(Buffer.from(fixture.downloadRequests[0].url.split(',')[1], 'base64').toString('utf8'));
+    assert.equal(manifest.screenshotCount, initial.captures.length);
+    assert.equal(manifest.screenShareStatus, 'recovery-required');
+    assert.equal(manifest.screenDiagnostics?.reason, 'capture-failed');
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -3734,7 +4251,9 @@ test('removes the interim PDF after a successful final document save', async () 
       }]
     );
     assert.deepEqual(fixture.removedDownloads, [5001]);
-    assert.deepEqual(fixture.erasedDownloads, [{ id: 5001 }]);
+    assert.deepEqual(fixture.erasedDownloads[0], { id: 5001 });
+    assert.match(fixture.erasedDownloads[1].filenameRegex, /Jshotz.*session_before_crash.*png\$$/);
+    assert.equal(fixture.erasedDownloads.length, 2);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -4195,6 +4714,10 @@ test('uses a prepared resume folder once, then starts fresh after stopping', asy
     assert.equal(resumed.outputFolder.name, folder.directoryHandle.name);
     assert.equal(resumed.pendingResumeFolder, null);
     assert.ok([...folder.written.keys()].some((name) => /^001_.*\.png$/.test(name)));
+    const resumedManifest = JSON.parse(folder.written.get('flow-manifest.json'));
+    assert.equal(resumedManifest.sessionId, resumed.sessionId);
+    assert.ok(Array.isArray(resumedManifest.debugLog));
+    assert.ok(resumedManifest.screenshotCount >= 1);
 
     const stopped = await sendMessage(messageListener, {
       type: 'STOP',
@@ -4482,11 +5005,13 @@ test('captures Alt+Shift+D with or without DevTools from a retained screen strea
     assert.equal(unavailableFromPopup.screenCaptureAvailable, false);
     assert.equal(unavailableFromPopup.sequence, recovered.sequence);
 
-    await fixture.storage.set({
+    await fixture.setStorage({
       flowRecorderState: {
         ...fixture.storage.snapshot().flowRecorderState,
         settings: { ...recovered.settings, captureMode: 'tab' },
-        streamActive: true
+        streamActive: true,
+        screenShareStatus: 'healthy',
+        screenShareId: 'retained-screen-1'
       }
     });
     await sendMessage(messageListener, {

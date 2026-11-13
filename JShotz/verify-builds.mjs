@@ -64,6 +64,7 @@ for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]
     manifest.action?.default_popup,
     'capture-folder.js',
     'docx.js',
+    'evidence-store.js',
     'exporter.html',
     'exporter.js',
     'folder-viewer.html',
@@ -98,7 +99,7 @@ for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]
   check(`${name}: output Blob URLs are revoked`, /URL\.revokeObjectURL\(/.test(exporter));
   check(
     `${name}: screen sharing accepts monitor or window sources`,
-    /displaySurface\s*!==\s*['"]monitor['"]\s*&&\s*displaySurface\s*!==\s*['"]window['"]/.test(captureWindow)
+    /(?:displaySurface|selectedDisplaySurface)\s*!==\s*['"]monitor['"]\s*&&\s*(?:displaySurface|selectedDisplaySurface)\s*!==\s*['"]window['"]/.test(captureWindow)
   );
   check(`${name}: screen sharing rejects source dimension changes`, /hasStableMonitorDimensions\(\)/.test(captureWindow));
   check(`${name}: screen helper supports active and standby reuse`, /SCREEN_SET_ACTIVE/.test(captureWindow));

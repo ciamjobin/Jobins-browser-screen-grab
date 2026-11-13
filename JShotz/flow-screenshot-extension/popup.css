@@ -248,6 +248,31 @@ h2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.screen-recovery {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid #e0a72e;
+  border-radius: 4px;
+  background: #fff8e8;
+  color: #7a4d00;
+  font-size: 12px;
+}
+
+.screen-recovery strong {
+  display: block;
+  font-size: 13px;
+}
+
+.screen-recovery p {
+  margin: 5px 0 9px;
+  line-height: 1.35;
+}
+
+.screen-recovery .note {
+  margin-bottom: 0;
+  color: #7a5a20;
+}
+
 #keepNo {
   grid-column: 1 / -1;
 }

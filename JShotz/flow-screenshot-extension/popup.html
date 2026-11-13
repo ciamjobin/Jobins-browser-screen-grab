@@ -105,6 +105,16 @@
       <button id="saveFlow" class="primary" disabled>Save checkpoint (Ctrl+Shift+S)</button>
     </div>
 
+    <section id="screenRecovery" class="screen-recovery" hidden aria-live="polite">
+      <strong>Screen evidence is paused</strong>
+      <p id="screenRecoveryMessage"></p>
+      <div class="actions">
+        <button id="reopenScreenShare" class="primary">Reopen screen sharing</button>
+        <button id="resetRecordingSafely">Reset recording safely</button>
+      </div>
+      <p class="note">Reset keeps existing screenshots. You can start a new capture or resume the attached folder afterward.</p>
+    </section>
+
     <div class="actions completed-evidence-actions" id="completedEvidenceActions" hidden>
       <button id="generateEvidence" class="primary">Generate evidences</button>
     </div>

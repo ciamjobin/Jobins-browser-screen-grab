@@ -189,12 +189,18 @@ function apiParagraphs(rows) {
   return paragraphs.join('');
 }
 
+function actionParagraph(value) {
+  const text = xml(`Action performed: ${value}`);
+  return `<w:p><w:pPr><w:spacing w:before="60" w:after="80"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="000000"/><w:sz w:val="20"/><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+}
+
 function documentXml(pages, headerRelationshipId, footerRelationshipId) {
   const sections = pages.map(({ page, image }, index) => {
     const content = [
       textParagraph(heading(page), { bold: true, size: 30 }),
       textParagraph(`URL: ${page.url || '(URL not recorded)'}`, { size: 18 }),
       textParagraph(`Time of action: ${page.time || '(time not recorded)'}`, { size: 18, after: 20 }),
+      page.action ? actionParagraph(page.action) : '',
       image ? imageParagraph(page, image) : '',
       apiParagraphs(page.apiRows),
       index < pages.length - 1 ? '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' : ''

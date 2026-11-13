@@ -152,6 +152,33 @@ test('renders screenshot notes in PDF headings', () => {
   assert.match(pdfText, /Page 1 of 1/);
 });
 
+test('highlights the action description in yellow with bold black text in PDF and Word', () => {
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]);
+  const page = {
+    title: 'Sign in',
+    url: 'https://example.test/login',
+    time: '2026-09-13 10:00 UTC',
+    action: 'click "Continue"',
+    width: 1,
+    height: 1,
+    jpeg,
+    apiRows: []
+  };
+
+  const pdfText = Buffer.from(buildPdf([page])).toString('latin1');
+  assert.match(pdfText, /q 1 0\.92 0\.23 rg [\d.]+ [\d.]+ [\d.]+ [\d.]+ re f Q/);
+  assert.match(pdfText, /\/F1 10 Tf 0 0 0 rg[^\n]*Action performed: click "Continue"/);
+
+  const documentXml = new TextDecoder().decode(zipEntries(buildDocx([page])).get('word/document.xml'));
+  assert.match(
+    documentXml,
+    /<w:b\/><w:color w:val="000000"\/><w:sz w:val="20"\/><w:highlight w:val="yellow"\/><\/w:rPr><w:t xml:space="preserve">Action performed: click &quot;Continue&quot;/
+  );
+
+  const withoutAction = Buffer.from(buildPdf([{ ...page, action: '' }])).toString('latin1');
+  assert.doesNotMatch(withoutAction, /Action performed/);
+});
+
 test('builds a 300-page PDF without dropping buffered screenshots', () => {
   const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]);
   const pages = Array.from({ length: 300 }, (_, index) => ({

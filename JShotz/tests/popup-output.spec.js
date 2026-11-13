@@ -217,6 +217,34 @@ async function openPopup(
             }
             return completeStop();
           }
+          if (message.type === 'REOPEN_SCREEN_SHARE') {
+            currentState = {
+              ...currentState,
+              streamActive: false,
+              screenShareStatus: 'awaiting-share',
+              screenShareId: null,
+              lastError: 'Select the screen or window again. Screen evidence remains paused until a healthy share is confirmed.'
+            };
+            return copyState();
+          }
+          if (message.type === 'RESET_RECORDING') {
+            currentState = {
+              ...currentState,
+              recording: false,
+              paused: false,
+              streamActive: false,
+              screenShareStatus: 'not-required',
+              screenShareId: null,
+              completedEvidence: {
+                sessionId: currentState.sessionId,
+                captureCount: currentState.captures?.length || 0,
+                outputFolderName: currentState.outputFolder?.name || null,
+                completedAt: new Date().toISOString()
+              },
+              notice: 'Recording reset safely. Existing screenshots were kept; start a new recording or resume the capture folder.'
+            };
+            return copyState();
+          }
           if (message.type === 'START') {
             currentState = {
               ...currentState,
@@ -318,6 +346,8 @@ test('keeps recording controls available on tracked flow tabs', async ({ page })
       ...reconnectedFolderState,
       trackedTabIds: [7, 8],
       streamActive: true,
+      screenShareStatus: 'healthy',
+      screenShareId: 'screen-popup-test',
       devToolsOpen: false,
       screenCaptureAvailable: true,
       settings: { ...reconnectedFolderState.settings, captureMode: 'screen' }
@@ -333,6 +363,41 @@ test('keeps recording controls available on tracked flow tabs', async ({ page })
   await expect(page.getByRole('button', { name: 'Save checkpoint (Ctrl+Shift+S)' })).toBeEnabled();
   await expect(page.locator('#shortcutSummary')).toContainText('Alt+Shift+K Instant screenshot');
   await expect(page.locator('#shortcutSummary')).toContainText('Ctrl+S Save and stop');
+});
+
+test('offers explicit screen recovery and safely resets without deleting screenshots', async ({ page }) => {
+  await openPopup(
+    page,
+    {
+      ...reconnectedFolderState,
+      trackedTabIds: [7],
+      devToolsOpen: true,
+      streamActive: false,
+      screenShareStatus: 'recovery-required',
+      screenDiagnostics: { reason: 'unhealthy-sample-limit' },
+      settings: { ...reconnectedFolderState.settings, captureMode: 'screen' }
+    },
+    7
+  );
+
+  await expect(page.locator('#screenRecovery')).toBeVisible();
+  await expect(page.locator('#screenRecovery')).toContainText('Last check: unhealthy sample limit.');
+  await expect(page.getByRole('button', { name: 'Instant screenshot (Alt+Shift+K)' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Capture whole page (Alt+Shift+J)' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Capture shared screen (Alt+Shift+D)' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save checkpoint (Ctrl+Shift+S)' })).toBeEnabled();
+
+  await page.getByRole('button', { name: 'Reopen screen sharing' }).click();
+  await expect(page.locator('#screenRecoveryMessage')).toContainText('sharing helper is open');
+  await expect(page.getByRole('button', { name: 'Reopen screen sharing' })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Reset recording safely' }).click();
+  await expect(page.locator('#screenRecovery')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Start new recording' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Generate evidences' })).toBeVisible();
+  const messages = await page.evaluate(() => window.__popupMessages.map((message) => message.type));
+  expect(messages).toContain('REOPEN_SCREEN_SHARE');
+  expect(messages).toContain('RESET_RECORDING');
 });
 
 test('captures instantly from the popup without requiring DevTools', async ({ page }) => {

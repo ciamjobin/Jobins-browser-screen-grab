@@ -81,6 +81,12 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
     }
   };
   let sample = new Uint8ClampedArray(128 * 72 * 4);
+  for (let pixel = 0; pixel < 1500; pixel += 1) {
+    const index = pixel * 4;
+    sample[index] = 255;
+    sample[index + 1] = 255;
+    sample[index + 2] = 255;
+  }
   const fullFrame = 'data:image/jpeg;base64,YnVmZmVyZWQtZnJhbWU=';
   let canvasIndex = 0;
   const blobCanvasIds = [];
@@ -205,7 +211,18 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   await share.listener('click')();
   const readyMessage = runtimeMessages.find(({ type }) => type === 'SCREEN_READY');
   assert.equal(readyMessage.type, 'SCREEN_READY');
+  assert.equal(readyMessage.healthy, true);
+  assert.equal(typeof readyMessage.shareId, 'string');
   assert.equal(readyMessage.displaySurface, 'monitor');
+  assert.equal(readyMessage.diagnostics.video.width, 1920);
+  assert.equal(readyMessage.diagnostics.track.readyState, 'unknown');
+  const screenPing = await new Promise((resolveResponse) => {
+    runtimeListeners[0]({ target: 'screen', type: 'SCREEN_PING' }, {}, resolveResponse);
+  });
+  assert.equal(screenPing.ok, true);
+  assert.equal(screenPing.healthy, true);
+  assert.equal(screenPing.shareId, readyMessage.shareId);
+  assert.equal(screenPing.diagnostics.sample.usable, true);
   assert.equal(typeof memoryIntervalCallback, 'function');
   memoryIntervalCallback();
   const periodicMemoryReport = runtimeMessages
@@ -231,10 +248,14 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
     runtimeListeners[0]({ target: 'screen', type: 'SCREEN_BUFFER_CAPTURE' }, {}, resolveResponse);
   });
   assert.match(blankBufferedCapture.error, /blank|unavailable/i);
+  assert.equal(blankBufferedCapture.diagnostics.reason, 'buffer-frame-unavailable');
+  assert.equal(blankBufferedCapture.diagnostics.shareId, readyMessage.shareId);
   const blankDirectCapture = await new Promise((resolveResponse) => {
     runtimeListeners[0]({ target: 'screen', type: 'SCREEN_CAPTURE' }, {}, resolveResponse);
   });
   assert.match(blankDirectCapture.error, /blank|unavailable/i);
+  assert.equal(blankDirectCapture.diagnostics.reason, 'capture-frame-unavailable');
+  assert.equal(blankDirectCapture.diagnostics.shareId, readyMessage.shareId);
 
   sample = new Uint8ClampedArray(sample.length);
   for (let index = 0; index < sample.length; index += 4) {
@@ -253,7 +274,11 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   });
   assert.match(headerOnlyCapture.error, /blank|unavailable/i);
   for (let sampleNumber = 0; sampleNumber < 8; sampleNumber += 1) intervalCallback();
-  assert.equal(runtimeMessages.at(-1).type, 'SCREEN_UNHEALTHY');
+  const firstUnhealthyMessage = runtimeMessages.at(-1);
+  assert.equal(firstUnhealthyMessage.type, 'SCREEN_UNHEALTHY');
+  assert.equal(firstUnhealthyMessage.shareId, readyMessage.shareId);
+  assert.equal(firstUnhealthyMessage.diagnostics.shareId, readyMessage.shareId);
+  assert.equal(firstUnhealthyMessage.diagnostics.reason, 'unhealthy-sample-limit');
   assert.match(state.textContent, /blank or incomplete/i);
 
   let repaintAttempts = 0;
@@ -277,6 +302,21 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   assert.equal(repaintAttempts, 2);
   videoFrameCallback = (callback) => queueMicrotask(callback);
   now += 1000;
+
+  // A near-white page with sparse text on many rows is real content, not a blank frame.
+  sample = new Uint8ClampedArray(sample.length).fill(245);
+  for (let row = 0; row < 72; row += 2) {
+    for (let column = 0; column < 128; column += 8) {
+      const index = (row * 128 + column) * 4;
+      sample[index] = 30;
+      sample[index + 1] = 30;
+      sample[index + 2] = 30;
+    }
+  }
+  const lightPageCapture = await new Promise((resolveResponse) => {
+    runtimeListeners[0]({ target: 'screen', type: 'SCREEN_CAPTURE' }, {}, resolveResponse);
+  });
+  assert.equal(lightPageCapture.dataUrl, fullFrame);
 
   sample = new Uint8ClampedArray(sample.length);
   for (let index = 0; index < 400 * 4; index += 4) {
@@ -305,6 +345,7 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
 
   const notification = runtimeMessages.at(-1);
   assert.equal(notification.type, 'SCREEN_FRAME_BUFFERED');
+  assert.equal(notification.shareId, readyMessage.shareId);
   const memoryReport = runtimeMessages
     .filter(({ type }) => type === 'SCREEN_MEMORY_STATUS')
     .at(-1);
@@ -453,7 +494,10 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   video.videoWidth = 770;
   video.videoHeight = 713;
   intervalCallback();
-  assert.equal(runtimeMessages.at(-1).type, 'SCREEN_UNHEALTHY');
+  const resizedUnhealthyMessage = runtimeMessages.at(-1);
+  assert.equal(resizedUnhealthyMessage.type, 'SCREEN_UNHEALTHY');
+  assert.equal(resizedUnhealthyMessage.shareId, runtimeMessages.filter(({ type }) => type === 'SCREEN_READY').at(-1).shareId);
+  assert.equal(resizedUnhealthyMessage.diagnostics.reason, 'dimensions-changed');
   assert.match(state.textContent, /changed size.*Select Entire Screen/i);
   const resizedCapture = await new Promise((resolveResponse) => {
     runtimeListeners[0]({ target: 'screen', type: 'SCREEN_CAPTURE' }, {}, resolveResponse);
@@ -466,10 +510,33 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   await share.listener('click')();
   assert.equal(secondTrackStops, 0);
   assert.equal(video.srcObject, secondStream);
+  assert.equal(runtimeMessages.at(-1).type, 'SCREEN_UNHEALTHY');
+
+  getDisplayError = null;
+  let tabTrackStops = 0;
+  const tabTrack = {
+    ...eventTarget(),
+    getSettings: () => ({ displaySurface: 'browser' }),
+    stop() { tabTrackStops += 1; }
+  };
+  selectedStream = { getTracks: () => [tabTrack], getVideoTracks: () => [tabTrack] };
+  await share.listener('click')();
+  const tabRejectedMessage = runtimeMessages.at(-1);
+  assert.equal(tabRejectedMessage.type, 'SCREEN_UNHEALTHY');
+  assert.match(tabRejectedMessage.error, /Chrome tab cannot show DevTools/);
+  assert.equal(tabRejectedMessage.shareId, runtimeMessages.filter(({ type }) => type === 'SCREEN_READY').at(-1).shareId);
+  assert.equal(tabTrackStops, 1);
+  assert.equal(secondTrackStops, 0);
+  assert.equal(video.srcObject, secondStream);
+  assert.match(state.textContent, /Chrome tab cannot show DevTools/);
 
   secondTrack.listener('ended')();
-  assert.equal(runtimeMessages.at(-1).type, 'SCREEN_ENDED');
-  assert.equal(runtimeMessages.at(-1).source, 'screen-window');
+  const endedMessage = runtimeMessages.at(-1);
+  assert.equal(endedMessage.type, 'SCREEN_ENDED');
+  assert.equal(endedMessage.source, 'screen-window');
+  assert.equal(endedMessage.shareId, runtimeMessages.filter(({ type }) => type === 'SCREEN_READY').at(-1).shareId);
+  assert.equal(endedMessage.diagnostics.shareId, endedMessage.shareId);
+  assert.equal(endedMessage.diagnostics.reason, 'track-ended');
   assert.equal(secondTrackStops, 1);
   assert.equal(video.srcObject, null);
 
