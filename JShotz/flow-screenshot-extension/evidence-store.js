@@ -142,6 +142,30 @@ export async function getFrames() {
   return [...bySequence.values()];
 }
 
+// Removes specific frames everywhere they may live: IndexedDB, per-frame keys in extension storage
+// from the fallback path, and the single-array format used by the oldest versions.
+export async function deleteFrames(sequences) {
+  const wanted = [...new Set([...sequences].map(Number).filter(Number.isSafeInteger))];
+  if (!wanted.length) return;
+  const db = await openDatabase();
+  if (db) {
+    await transaction(db, FRAME_STORE, 'readwrite', (store) => {
+      let last;
+      for (const sequence of wanted) last = store.delete(sequence);
+      return last;
+    }).catch(() => {});
+  }
+  const local = chrome.storage.local;
+  await local.remove(wanted.map((sequence) => `${FRAME_PREFIX}${sequence}`));
+  const stored = await local.get(FRAMES_KEY);
+  if (Array.isArray(stored[FRAMES_KEY])) {
+    const drop = new Set(wanted);
+    await local.set({
+      [FRAMES_KEY]: stored[FRAMES_KEY].filter((frame) => !drop.has(Number(frame?.sequence)))
+    });
+  }
+}
+
 export async function clearFrames() {
   const db = await openDatabase();
   if (db) {

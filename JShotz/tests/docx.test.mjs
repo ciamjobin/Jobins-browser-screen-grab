@@ -70,8 +70,8 @@ test('builds a Word document with screenshot headings, bracketed notes, and embe
   assert.match(documentXml, /r:embed="rId3"/);
   assert.match(documentXml, /w:headerReference w:type="default" r:id="rId4"/);
   assert.match(documentXml, /w:footerReference w:type="default" r:id="rId5"/);
-  assert.match(documentXml, /Time of action: 2026-09-13 10:00 UTC/);
-  assert.match(documentXml, /w:spacing w:after="20"/);
+  assert.match(documentXml, /<w:b\/>[^>]*<w:color w:val="1A3366"\/><w:sz w:val="18"\/><\/w:rPr><w:t xml:space="preserve">Time of action: <\/w:t><\/w:r><w:r><w:rPr>[^]*?<w:t xml:space="preserve">2026-09-13 10:00 UTC<\/w:t>/);
+  assert.match(documentXml, /<w:t xml:space="preserve">JShotz mode: <\/w:t>/);
   const relationships = new TextDecoder().decode(entries.get('word/_rels/document.xml.rels'));
   assert.match(relationships, /styles\.xml/);
   assert.match(relationships, /settings\.xml/);
@@ -252,6 +252,35 @@ test('wraps long PDF headings and metadata inside the right margin instead of tr
   assert.ok(Number(image[3]) + Number(image[2]) < lowestTextY, 'screenshot sits below the wrapped metadata');
 });
 
+test('prints bold URL / Time of action / JShotz mode rows without repeating the action or mode', () => {
+  const page = {
+    title: 'Sign in',
+    url: 'https://example.test/login',
+    time: '2026-09-13 10:00 UTC',
+    mode: 'Tab (viewport only)',
+    action: 'click "Continue"',
+    width: 1920,
+    height: 1080,
+    jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+    apiRows: []
+  };
+
+  const pdfText = Buffer.from(buildPdf([page])).toString('latin1');
+  for (const label of ['URL:', 'Time of action:', 'JShotz mode:']) {
+    assert.match(pdfText, new RegExp(`BT /F1 9 Tf [^\\n]*Tm \\(${label}\\) Tj ET`), `${label} is bold`);
+  }
+  assert.match(pdfText, /\/F2 9 Tf [^\n]*\(2026-09-13 10:00 UTC\) Tj/);
+  assert.match(pdfText, /\/F2 9 Tf [^\n]*\(Tab \\\(viewport only\\\)\) Tj/);
+  assert.doesNotMatch(pdfText, /URL of the page/);
+  assert.doesNotMatch(pdfText, /10:00 UTC[^\n]*(click|mode)/);
+
+  const documentXml = new TextDecoder().decode(zipEntries(buildDocx([page])).get('word/document.xml'));
+  const bold = (label) => new RegExp(`<w:b/><w:color w:val="1A3366"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">${label} </w:t>`);
+  for (const label of ['URL:', 'Time of action:', 'JShotz mode:']) assert.match(documentXml, bold(label));
+  assert.match(documentXml, /<w:t xml:space="preserve">Tab \(viewport only\)<\/w:t>/);
+  assert.match(documentXml, /<w:t xml:space="preserve">2026-09-13 10:00 UTC<\/w:t>/);
+});
+
 test('places a widescreen screenshot directly below its time metadata in PDF output', () => {
   const pdf = buildPdf([{
     title: 'Lookup',
@@ -265,7 +294,7 @@ test('places a widescreen screenshot directly below its time metadata in PDF out
 
   assert.match(
     Buffer.from(pdf).toString('latin1'),
-    /q 539\.00 0 0 303\.19 28\.00 433\.81 cm \/Im0 Do Q/
+    /q 539\.00 0 0 303\.19 28\.00 426\.81 cm \/Im0 Do Q/
   );
 });
 
@@ -282,7 +311,7 @@ test('places a responsive capture part at a readable width in PDF output', () =>
 
   assert.match(
     Buffer.from(pdf).toString('latin1'),
-    /q 539\.00 0 0 491\.49 28\.00 245\.51 cm \/Im0 Do Q/
+    /q 539\.00 0 0 491\.49 28\.00 238\.51 cm \/Im0 Do Q/
   );
 });
 

@@ -189,6 +189,23 @@ function apiParagraphs(rows) {
   return paragraphs.join('');
 }
 
+// A labelled row of the info block above each screenshot: bold label, regular value. Consecutive
+// rows share the same shading and left accent bar, so Word draws them as one card.
+function metaParagraph(label, value, { color = '262626', last = false } = {}) {
+  const text = xml(value);
+  return [
+    '<w:p><w:pPr>',
+    '<w:pBdr><w:left w:val="single" w:sz="24" w:space="6" w:color="1565C0"/></w:pBdr>',
+    '<w:shd w:val="clear" w:color="auto" w:fill="EEF4FB"/>',
+    `<w:spacing w:before="0" w:after="${last ? 100 : 0}" w:line="276" w:lineRule="auto"/>`,
+    '<w:ind w:left="170"/>',
+    '</w:pPr>',
+    `<w:r><w:rPr><w:b/><w:color w:val="1A3366"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">${xml(label)} </w:t></w:r>`,
+    `<w:r><w:rPr><w:color w:val="${color}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r>`,
+    '</w:p>'
+  ].join('');
+}
+
 function actionParagraph(value) {
   const text = xml(`Action performed: ${value}`);
   return `<w:p><w:pPr><w:spacing w:before="60" w:after="80"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="000000"/><w:sz w:val="20"/><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
@@ -198,8 +215,9 @@ function documentXml(pages, headerRelationshipId, footerRelationshipId) {
   const sections = pages.map(({ page, image }, index) => {
     const content = [
       textParagraph(heading(page), { bold: true, size: 30 }),
-      textParagraph(`URL: ${page.url || '(URL not recorded)'}`, { size: 18 }),
-      textParagraph(`Time of action: ${page.time || '(time not recorded)'}`, { size: 18, after: 20 }),
+      metaParagraph('URL:', page.url || '(URL not recorded)', { color: '0A3F9C' }),
+      metaParagraph('Time of action:', page.time || '(time not recorded)'),
+      metaParagraph('JShotz mode:', page.mode || '(not recorded)', { last: true }),
       page.action ? actionParagraph(page.action) : '',
       image ? imageParagraph(page, image) : '',
       apiParagraphs(page.apiRows),

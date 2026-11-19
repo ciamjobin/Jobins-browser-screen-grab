@@ -1,6 +1,7 @@
 import { buildDocx } from './docx.js';
 import { buildPdf } from './pdf.js';
 import { getFrames } from './evidence-store.js';
+import { pageFieldsFor } from './page-fields.js';
 
 const stateEl = document.getElementById('state');
 
@@ -30,29 +31,6 @@ function waitForDownload(downloadId) {
     };
     chrome.downloads.onChanged.addListener(onChanged);
   });
-}
-
-// Pre-2.3 frames packed the URL into a single `meta` string; pull it back into its own field.
-function fieldsFor(frame) {
-  if (frame.url) {
-    return { url: frame.url, time: frame.time || '(time not recorded)' };
-  }
-
-  const legacy = frame.time || frame.meta || '';
-  const found = legacy.match(/https?:\/\/\S+/);
-  const time = (found ? legacy.replace(found[0], '') : legacy).replace(/[\s|?\u00b7]+$/, '');
-
-  return {
-    url: found ? found[0] : '(URL not recorded)',
-    time: time || '(time not recorded)'
-  };
-}
-
-// Frames saved before `action` existed carry it inside `time` as `stamp  |  zone  |  action  |  mode`.
-function actionFor(frame) {
-  if (typeof frame.action === 'string' && frame.action.trim()) return frame.action.trim();
-  const parts = String(frame.time || '').split('  |  ');
-  return parts.length >= 4 ? parts[parts.length - 2].trim() : '';
 }
 
 function sequencesFromParams(params, key) {
@@ -164,9 +142,8 @@ async function run() {
       const page = {
         title: frame.title,
         note: frame.note,
-        action: actionFor(frame),
         apiRows: frame.apiRows || [],
-        ...fieldsFor(frame),
+        ...pageFieldsFor(frame),
         width: frame.width,
         height: frame.height,
         jpeg: base64ToBytes(frame.base64)

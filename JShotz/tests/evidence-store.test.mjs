@@ -56,6 +56,7 @@ function createFakeIndexedDb({ failWrites = false } = {}) {
         put: (value) => track(() => { state.rows.set(value[options.keyPath], structuredClone(value)); }),
         add: (value) => track(() => { state.rows.set(state.nextKey++, value); }),
         get: (key) => track(() => state.rows.get(key)),
+        delete: (key) => track(() => { state.rows.delete(key); }),
         getAll: () => track(() => sortedKeys().map((key) => state.rows.get(key))),
         clear: () => track(() => { state.rows.clear(); }),
         count: () => track(() => state.rows.size),
@@ -164,6 +165,26 @@ test('reads legacy frames without getKeys by scanning storage', async () => {
   globalThis.indexedDB = createFakeIndexedDb();
 
   assert.deepEqual((await store.getFrames()).map((frame) => frame.base64), ['legacy']);
+});
+
+test('deletes chosen frames from IndexedDB, extension storage and the oldest array format', async () => {
+  const store = await loadStore();
+  const { data, chrome } = createChromeStorage({
+    'flowRecorderFrames:7': { sequence: 7, base64: 'legacy-7' },
+    flowRecorderFrames: [{ sequence: 8, base64: 'array-8' }, { sequence: 9, base64: 'array-9' }]
+  });
+  globalThis.chrome = chrome;
+  globalThis.indexedDB = createFakeIndexedDb();
+
+  await store.putFrame({ sequence: 1, base64: 'a' });
+  await store.putFrame({ sequence: 2, base64: 'b' });
+  await store.deleteFrames(new Set([2, 7, 8]));
+
+  assert.deepEqual(data.flowRecorderFrames.map((frame) => frame.sequence), [9]);
+  assert.equal('flowRecorderFrames:7' in data, false);
+  assert.equal(await store.getFrame(2), null);
+  assert.deepEqual((await store.getFrames()).map((frame) => frame.sequence).sort(), [1, 9]);
+  await store.deleteFrames([]);
 });
 
 test('falls back to chrome.storage.local when IndexedDB is unavailable or rejects a write', async () => {

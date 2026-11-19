@@ -1,6 +1,6 @@
 # JShotz User Guide
 
-**Version 3.14.11**
+**Version 3.14.12**
 
 JShotz is a browser extension for Chrome, Edge, and Firefox that records a browsing flow as clean
 screenshots and exports PDF or Word documents. Each document shows the action time above its image
@@ -26,14 +26,14 @@ happened in a browser session.
 ## 1. Installing the extension
 
 **Chrome / Edge**
-1. Unzip `JShotz-3.14.11-chrome-edge.zip`.
+1. Unzip `JShotz-3.14.12-chrome-edge.zip`.
 2. Go to `chrome://extensions` (or `edge://extensions`).
 3. Turn on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the unzipped folder that contains `manifest.json`.
 5. If updating, remove or disable the old version first so only one JShotz copy is loaded.
 
 **Firefox**
-1. Unzip `JShotz-3.14.11-firefox.zip`.
+1. Unzip `JShotz-3.14.12-firefox.zip`.
 2. Go to `about:debugging#/runtime/this-firefox`.
 3. Click **Load Temporary Add-on** and select the `manifest.json` inside the unzipped folder.
 4. Firefox 128+ is required.
@@ -89,15 +89,43 @@ APIs are unavailable there.
 |---|---|---|
 | **Tab viewport only** | The visible area of the recorded tab | Default mode, works everywhere |
 | **API + Screenshot** | Same as Tab, plus a table of intercepted `fetch`/XHR calls under each screenshot | Shows request URL, origin/referer, payload, and response; failed calls are highlighted |
-| **Screen / window (DevTools + taskbar)** | A shared screen, window, or tab surface via the browser's own share picker | Automatically buffers settled visual changes, including opened API requests, detail tabs, and panel scrolling |
+| **Screen / window (DevTools + taskbar)** | A shared entire screen or browser window via the browser's own share picker | Automatically buffers settled visual changes, including opened API requests, detail tabs, and panel scrolling |
 
 **You can switch modes without stopping the recording.** Pick a different option from the
 dropdown at any time. Switching *to* Screen/window mode opens a small picker window — click
-**Share** in it and choose what to share. The tab being recorded is automatically brought to
-the front first, since the picker needs a real click.
+**Share** in it and choose an entire screen or browser window. The tab being recorded is
+automatically brought to the front first, since the picker needs a real click. Once a healthy
+source is confirmed, the helper minimizes so it never appears in the captured evidence.
+
+**DevTools switches the mode for you.** If DevTools is open when you open the popup, the capture
+source is preselected as **Screen / window (DevTools + taskbar)** unless you pick another mode
+yourself. If you open DevTools while recording in Tab or API mode, JShotz opens the share helper:
+choose Entire Screen (or the Chrome window) and JShotz switches to Screen + DevTools. Until you
+confirm the share it keeps capturing in Tab mode, so no screenshots are lost, and if you close the
+helper without sharing it stays in Tab mode and tells you so. It asks once per time DevTools is
+opened; switch modes manually at any time. DevTools that was already open when you started a
+recording in a mode you chose is left as you chose it.
+
+**Closing DevTools switches back.** If DevTools is closed during a Screen + DevTools recording,
+JShotz switches to Tab viewport mode after about two and a half seconds and keeps capturing, so no
+screenshots are missed. The brief wait means docking or undocking DevTools does not flip the mode.
+A healthy screen share is kept on standby, so reopening DevTools returns to Screen + DevTools
+straight away without asking you to share again. If a share was never confirmed, its picker window
+is closed. Each screenshot's **JShotz mode:** line in the document shows which mode took it.
 
 If Screen/window mode's share source ends (you click "Stop sharing", or close the shared
-window), the recording automatically falls back to Tab-viewport captures rather than failing.
+window), becomes blank, or the helper closes, JShotz pauses screen evidence. It does **not**
+silently replace requested screen evidence with Tab-viewport captures. The popup displays
+**Screen evidence is paused**; choose **Reopen screen sharing** and select a fresh healthy
+source before taking another screen capture. **Reset recording safely** ends the current recording
+without deleting its screenshots, so you can start a new capture or use **Resume capture from
+folder** to continue the saved flow.
+
+Do not choose a **Chrome Tab** in the share picker: a tab share cannot show DevTools, so the
+helper rejects it. Whenever no healthy share is available — a rejected or cancelled pick, a
+stopped/blank share, or an action that was skipped because sharing is paused — JShotz shows a
+desktop notification (with a running count of skipped actions), sets the toolbar badge to **!**,
+and brings the sharing helper to the front. Click the notification to reopen the helper.
 
 While Screen/window mode is active, JShotz watches the shared pixels because browser security does
 not expose the native DevTools DOM to extensions. A screenshot is buffered when an API request opens,
@@ -176,6 +204,16 @@ session.
    - **No, delete all** — asks you to confirm, then removes everything from that session, including
      its interim PDF.
 
+   **Deleting unwanted screenshots.** At any time during a recording, or after a recording stops
+   while **Generate evidences** is available, check the screenshots you want to remove and click
+   **Delete** (left of **Select all**; it is enabled only while at least one screenshot is checked).
+   After you confirm, JShotz removes the image files, the stored frames used for PDF/Word, and the
+   entries in `flow-manifest.json` together, then rebuilds the interim PDF, so a heading can never
+   end up over the wrong screen. The screenshots that remain are checked again so you can save straight away. Numbers are not reused: if you delete screenshot 4, the next
+   capture is still 5 or higher. Documents already saved earlier are not changed; generate them
+   again. Screenshots saved to Downloads after a recording stopped are removed by overwriting and
+   deleting the file; if Chrome blocks that, JShotz tells you which file to delete manually.
+
 After a keep-files stop, the completed screenshot list stays available in the popup. Click **Generate
 evidences** to choose a custom base name, select PDF, Word, or both, and create another document from
 the checked screenshots. JShotz writes evidence documents into the same selected folder or Downloads
@@ -222,6 +260,15 @@ interim PDF remains available if the browser crashes, closes accidentally, or th
 without a document. A successful final PDF/Word save, or a successful post-stop **Generate
 evidences** save, removes the interim PDF.
 
+### Manifest backup from the first moment
+
+`flow-manifest.json` is created the moment a recording (or **Resume capture from folder**) starts
+and refreshed after each screenshot when saving to a capture folder. When saving to Downloads it is
+refreshed with each interim PDF backup, or every 30 seconds at most, so it does not add a download
+per screenshot (one file, overwritten in place). It holds the capture list, time zone, capture mode, and the
+`debugLog`, so a browser crash no longer loses the diagnostic trail or the screenshot list. Stop
+writes a final copy over it.
+
 ### Resume capture from folder
 
 Use this action when a browser or extension crash leaves a prior set of screenshots but the active
@@ -242,6 +289,15 @@ If the selected folder has no previous PNG or JPEG screenshots, Start recording 
 in that folder instead. It displays: **No previous screenshots found in selected folder, JShotz is
 still capturing the current flows to the selected folder.** Without selecting a resume folder, Start
 recording always creates a fresh session and Downloads folder after a stop or browser restart.
+
+**Which folder is attached?** The popup always shows a **Capture folder:** line: the folder being
+recorded to, the folder remembered from an earlier session, or **None**. JShotz remembers the last
+folder you chose, so after a crash **Continue recording** reopens exactly that folder and the line
+tells you which one it is. **Choose a different folder** (or **Resume capture from folder** when
+none is attached) is always available when you are not recording. **Detach folder** forgets the
+remembered folder so nothing is reattached; it is hidden while a finished recording still needs
+its folder for **Generate evidences**. Starting a fresh Downloads recording also forgets any
+remembered folder from an earlier flow, so an old folder is never reattached by surprise.
 
 This workflow needs Chrome or Edge's native File System Access API. Firefox can record normally,
 but cannot resume into an arbitrary existing folder.
@@ -334,6 +390,16 @@ dialog accepts a custom base name and lets you choose PDF, Word, or both:
 When resuming a selected folder, JShotz keeps PNG and document output available so the older and new
 screenshots stay together in that folder.
 
+Under each step's heading, the PDF and Word document show a shaded block with three bold-labelled rows:
+**URL:**, **Time of action:** (the time only), and **JShotz mode:** (Tab, API, or Screen / window). The
+action and mode are no longer repeated on the time line.
+
+The generated PDF and Word document highlight each step's **Action performed** line with a yellow
+background and bold black text. Clicks, selections, toggles, and field edits also mark the control
+that was used with a translucent light-yellow box on the screenshot. In Screen / window mode the box
+is placed from the browser's window geometry, so it is omitted when DevTools is docked at the bottom
+and the page position cannot be determined reliably.
+
 The generated PDF and Word document use the page title as the heading for each captured step. Add
 an optional note of up to 50 characters under a screenshot; it appears after that heading as
 `[note]` in both document formats. The action time appears immediately above the image and
@@ -348,8 +414,19 @@ captured page. API tables appear only on screenshots captured in **API + Screens
   This removes old injected page scripts and avoids an **Extension context invalidated** error.
 - If the popup says JShotz is unavailable, reload the extension in the browser's extension page,
   then close and reopen the popup.
-- If the Screen/window share picker is cancelled or the shared source closes, recording continues
-  with Tab viewport captures. Select Screen/window again when you are ready to share a surface.
+- If the Screen/window share picker is cancelled, or the shared source closes or becomes blank,
+  screen evidence pauses and the popup offers **Reopen screen sharing**. Make a fresh healthy
+  selection; JShotz never silently substitutes Tab viewport pixels for requested screen evidence.
+  The session manifest retains screen-health diagnostics and matching `debugLog` entries for
+  troubleshooting.
+- **Failed to capture tab: image readback failed** is Chrome failing to read the window (it is covered,
+  minimized, or the graphics process is busy). JShotz retries for about three seconds, then takes the
+  screenshot through the browser debugger instead, so the step is normally still saved. If it still
+  cannot, the popup says a screenshot was skipped; keep the Chrome window visible and repeat the step.
+- If Chrome itself crashes during long recordings, especially on a managed computer with security
+  agents, attach a capture folder (**Resume capture from folder** or the folder prompt). JShotz then
+  writes files directly to that folder instead of making one browser download per screenshot, which
+  avoids the browser's download and antivirus scanning path.
 - During a whole-page capture, wait for the progress bar to complete before capturing again.
   **Capture whole page** is temporarily disabled while that work is in progress.
 - If a page does not record clicks or scrolling, confirm that it is an ordinary website rather
@@ -374,7 +451,7 @@ Downloads/
       002_<timestamp>_<label>.png
       ...
       JShotz-interim.pdf        (updated after every fifth screenshot until final save)
-      flow-manifest.json        (list of every capture plus diagnostic debugLog)
+      flow-manifest.json        (created at start, refreshed after each capture; list of every capture plus debugLog)
       <custom-name>.pdf         (when PDF is selected)
       <custom-name>.docx        (when Word is selected)
       <custom-name>_checkpoint.pdf / .docx   (for checkpoint saves)

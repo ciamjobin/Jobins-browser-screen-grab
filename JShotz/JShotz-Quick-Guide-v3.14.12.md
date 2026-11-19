@@ -1,6 +1,6 @@
 # JShotz Quick Guide
 
-**Version 3.14.11**
+**Version 3.14.12**
 
 JShotz records your browsing as a series of screenshots and turns them into a PDF or Word document - handy for
 documenting a process, a support case, or a step-by-step walkthrough.
@@ -15,7 +15,7 @@ documenting a process, a support case, or a step-by-step walkthrough.
    - **Tab viewport only** — screenshots of the page you're on.
    - **API + Screenshot** — same, plus a table of the page's network calls under each shot. JShotz
      observes page network calls only while this source is selected.
-    - **Screen / window** — share your whole screen, a window, or a tab (the only option that
+    - **Screen / window** — share your entire screen or a browser window (the only option that
        can show DevTools or other apps). Visible DevTools changes are buffered immediately and
        processed in order after you open an API request, switch detail tabs, or pause scrolling.
 3. Click **Start recording**. JShotz suggests a timestamped evidence folder name. Keep it or enter
@@ -49,6 +49,17 @@ documenting a process, a support case, or a step-by-step walkthrough.
     JShotz appends its creation timestamp instead of replacing it.
 
 You can change the capture source at any time without stopping the recording.
+
+After a healthy Screen / window selection, JShotz minimizes its sharing helper so it does not
+appear in your evidence. If the shared source becomes blank, ends, or the helper closes, screen
+evidence pauses instead of silently substituting Tab viewport pixels. The popup shows **Screen
+evidence is paused**: choose **Reopen screen sharing** and make a fresh healthy selection before
+capturing more screen evidence. **Reset recording safely** keeps the screenshots already captured;
+you can then start a new capture or use **Resume capture from folder** to continue a folder-backed
+flow. `flow-manifest.json` is created when the recording starts and refreshed regularly (after every
+screenshot in a capture folder; with each interim backup when saving to Downloads),
+so a crash keeps the screenshot list and the debug log. The final copy keeps bounded screen-health
+diagnostics and matching debug-log entries to help investigate a future failure.
 
 While recording, the popup shows an estimated memory pressure and screen-buffer usage. It reports
 JavaScript heap headroom when the browser exposes it and adjusts speculative screen prebuffering
@@ -209,10 +220,19 @@ If a page was open while JShotz was installed, reloaded, or updated, refresh tha
 recording. Browser internal pages and the extension store cannot be recorded because browsers
 protect them from extensions.
 
+When DevTools is open, the popup preselects **Screen / window (DevTools + taskbar)**. Opening DevTools during a recording offers the share helper; once you share the screen JShotz switches to Screen + DevTools, and keeps capturing in Tab mode until then. Closing DevTools switches back to Tab viewport and keeps capturing; a healthy share is kept for when DevTools reopens.
+
 Every screenshot in the **Screenshots** list starts checked. Clear the checkbox beside any frame
 you do not want in output. **Select all** is checked while every frame is included and clears
 when any individual frame is removed. The choice remains for the current recording if the popup
 closes and is reopened.
+
+To remove screenshots for good, check them and click **Delete** (left of **Select all**; enabled
+only while something is checked) and confirm. The images, stored frames, interim PDF and
+`flow-manifest.json` entries are removed together, so documents never show a mismatched heading
+and screen. This works while recording and after a stop, until you start a new recording.
+
+The popup shows a **Capture folder:** line naming the folder in use or remembered from an earlier session. Use **Choose a different folder** to change it, or **Detach folder** to forget it; a fresh Downloads recording also forgets an old folder, so nothing is reattached by surprise.
 
 After resuming a folder, the same selection list contains the earlier and newly captured screenshots.
 Only checked screenshots are included in checkpoint and final documents. Notes entered under a

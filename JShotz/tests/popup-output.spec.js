@@ -153,23 +153,31 @@ async function openPopup(
       Object.defineProperty(window, 'indexedDB', { configurable: true, value: {
         open() {
           const request = {};
+          window.__folderCleared = false;
           request.result = {
             objectStoreNames: { contains: () => true },
             transaction() {
-              return {
+              const transaction = {
                 objectStore() {
                   return {
                     get() {
                       const read = {};
                       queueMicrotask(() => {
-                        read.result = { directoryHandle, name: attachedFolderName };
+                        read.result = window.__folderCleared
+                          ? undefined
+                          : { directoryHandle, name: attachedFolderName };
                         read.onsuccess?.();
                       });
                       return read;
+                    },
+                    delete() {
+                      window.__folderCleared = true;
+                      queueMicrotask(() => transaction.oncomplete?.());
                     }
                   };
                 }
               };
+              return transaction;
             },
             close() {}
           };
@@ -292,6 +300,19 @@ async function openPopup(
                 percent: 0
               }
             };
+            return copyState();
+          }
+          if (message.type === 'DELETE_CAPTURES') {
+            const gone = new Set(message.sequences);
+            currentState = {
+              ...currentState,
+              captures: currentState.captures.filter((capture) => !gone.has(capture.sequence)),
+              lastError: null
+            };
+            return { ...copyState(), deletedCount: gone.size };
+          }
+          if (message.type === 'DETACH_CAPTURE_FOLDER') {
+            currentState = { ...currentState, pendingResumeFolder: null, lastError: null };
             return copyState();
           }
           if (message.type === 'GENERATE_EVIDENCE') {
@@ -580,6 +601,174 @@ test('generates selected evidence documents after a recording stops', async ({ p
   expect(evidenceMessage.excludedSequences).toEqual([]);
 });
 
+test('deletes checked screenshots; Delete sits left of Select all and needs a checked screenshot', async ({ page }) => {
+  await openPopup(page, interruptedEvidenceState);
+  const deleteButton = page.getByRole('button', { name: 'Delete', exact: true });
+  const selectAll = page.getByLabel('Select all');
+
+  const deleteBox = await deleteButton.boundingBox();
+  const selectAllBox = await selectAll.boundingBox();
+  expect(deleteBox.x + deleteBox.width).toBeLessThanOrEqual(selectAllBox.x);
+
+  await expect(deleteButton).toBeEnabled();
+  await selectAll.uncheck();
+  await expect(deleteButton).toBeDisabled();
+  await page.getByLabel('Include screenshot 2 in output').check();
+  await expect(deleteButton).toBeEnabled();
+
+  await deleteButton.click();
+  await expect(page.locator('#deleteCapturesMessage')).toContainText('Delete 1 selected screenshot?');
+  await page.getByRole('button', { name: 'No, keep them' }).click();
+  await expect(page.locator('#deleteCapturesConfirm')).toBeHidden();
+  expect(await page.evaluate(() =>
+    window.__popupMessages.filter((message) => message.type === 'DELETE_CAPTURES').length
+  )).toBe(0);
+
+  await deleteButton.click();
+  await page.getByRole('button', { name: 'Yes, delete' }).click();
+  await expect(page.locator('#toast')).toHaveText('Deleted 1 screenshot.');
+  const deleteMessage = await page.evaluate(() =>
+    window.__popupMessages.find((message) => message.type === 'DELETE_CAPTURES')
+  );
+  expect(deleteMessage).toMatchObject({ sessionId: 'session_reconnected', sequences: [2] });
+  await expect(page.getByLabel('Include screenshot 2 in output')).toHaveCount(0);
+  await expect(page.getByLabel('Include screenshot 1 in output')).toHaveCount(1);
+  // What is left is selected again, so Save is not blocked by an empty selection.
+  await expect(page.getByLabel('Include screenshot 1 in output')).toBeChecked();
+  await expect(page.locator('#captureSelectionSummary')).toHaveText('1 of 1 selected for output.');
+  await expect(selectAll).toBeChecked();
+});
+
+test('names the attached folder, lets you pick a different one, and detaches it', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    completedEvidence: null,
+    pendingResumeFolder: { name: 'Old flow folder' }
+  }, null, [], 'Old flow folder');
+
+  await expect(page.locator('#captureFolderName')).toHaveText('Old flow folder');
+  await expect(page.locator('#captureFolderHint')).toContainText('Continue recording resumes this folder');
+  const choose = page.getByRole('button', { name: 'Choose a different folder' });
+  await expect(choose).toBeEnabled();
+
+  // Picking another folder opens the picker even though one is remembered.
+  await page.evaluate(() => {
+    window.__folderPickerOpened = false;
+    window.showDirectoryPicker = async () => {
+      window.__folderPickerOpened = true;
+      throw new DOMException('Folder selection cancelled.', 'AbortError');
+    };
+  });
+  await choose.click();
+  await expect.poll(() => page.evaluate(() => window.__folderPickerOpened)).toBe(true);
+  await expect(page.locator('#captureFolderName')).toHaveText('Old flow folder');
+
+  await page.getByRole('button', { name: 'Detach folder' }).click();
+  await expect(page.locator('#toast')).toContainText('Capture folder detached');
+  await expect(page.locator('#captureFolderName')).toHaveText('None');
+  await expect(page.getByRole('button', { name: 'Detach folder' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Resume capture from folder' })).toBeVisible();
+  expect(await page.evaluate(() => window.__folderCleared)).toBe(true);
+  expect(await page.evaluate(() =>
+    window.__popupMessages.filter((message) => message.type === 'DETACH_CAPTURE_FOLDER').length
+  )).toBe(1);
+});
+
+test('starting a fresh Downloads recording forgets a remembered folder from an earlier flow', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    completedEvidence: null,
+    pendingResumeFolder: null
+  }, null, [], 'Old flow folder');
+  await expect(page.locator('#captureFolderName')).toHaveText('Old flow folder');
+
+  await page.getByRole('button', { name: 'Start new recording' }).click();
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
+
+  expect(await page.evaluate(() => window.__folderCleared)).toBe(true);
+  await expect(page.locator('#captureFolderName')).toContainText('None');
+  await expect(page.locator('#captureFolderHint')).toContainText('Saving to Downloads');
+});
+
+test('keeps the folder a finished recording still needs and says which folder to choose', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    pendingResumeFolder: null,
+    completedEvidence: { ...completedEvidenceState.completedEvidence, outputFolderName: 'Finished folder' }
+  }, null, [], 'Some other folder');
+
+  await expect(page.locator('#captureFolderName')).toHaveText('Some other folder');
+  await expect(page.locator('#captureFolderHint')).toContainText('The finished recording used "Finished folder"');
+  await expect(page.getByRole('button', { name: 'Detach folder' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Choose a different folder' })).toBeEnabled();
+});
+
+test('shows the folder being recorded to and disables choosing another one mid-recording', async ({ page }) => {
+  await openPopup(page, reconnectedFolderState);
+
+  await expect(page.locator('#captureFolderName')).toHaveText('Recovered captures');
+  await expect(page.locator('#captureFolderHint')).toContainText('New screenshots are being saved in this folder');
+  await expect(page.getByRole('button', { name: 'Detach folder' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Resume capture from folder' })).toBeDisabled();
+});
+
+test('preselects Screen + DevTools when DevTools is open, unless the user picks another mode', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    completedEvidence: null,
+    devToolsOpen: true,
+    settings: { ...completedEvidenceState.settings, captureMode: 'tab' }
+  });
+  const captureMode = page.locator('#captureMode');
+  await expect(captureMode).toHaveValue('screen');
+
+  // A deliberate choice sticks through the popup's refresh cycle.
+  await captureMode.selectOption('tab');
+  await page.waitForTimeout(1500);
+  await expect(captureMode).toHaveValue('tab');
+
+  // With DevTools closed, Screen is unavailable and nothing is forced.
+  await page.evaluate(() => window.__updatePopupState({ devToolsOpen: false }));
+  await page.waitForTimeout(1500);
+  await expect(captureMode).toHaveValue('tab');
+  await expect(page.locator('#captureMode option[value="screen"]')).toHaveAttribute('disabled', '');
+});
+
+test('moves a Tab selection to Screen + DevTools when DevTools opens while the popup is idle', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    completedEvidence: null,
+    devToolsOpen: false,
+    settings: { ...completedEvidenceState.settings, captureMode: 'tab' }
+  });
+  const captureMode = page.locator('#captureMode');
+  await expect(captureMode).toHaveValue('tab');
+
+  await page.evaluate(() => window.__updatePopupState({ devToolsOpen: true }));
+  await expect(captureMode).toHaveValue('screen', { timeout: 5000 });
+});
+
+test('falls back to Tab viewport in the idle popup when DevTools closes', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState,
+    outputFolder: null,
+    completedEvidence: null,
+    devToolsOpen: true,
+    settings: { ...completedEvidenceState.settings, captureMode: 'tab' }
+  });
+  const captureMode = page.locator('#captureMode');
+  await expect(captureMode).toHaveValue('screen');
+
+  await page.evaluate(() => window.__updatePopupState({ devToolsOpen: false }));
+  await expect(captureMode).toHaveValue('tab', { timeout: 5000 });
+});
+
 test('shows evidence generation for a populated folder reattached after a stop', async ({ page }) => {
   await openPopup(page, {
     ...completedEvidenceState,
@@ -750,7 +939,11 @@ test('continues with an attached folder and restores the normal stop choices', a
 
   const continueButton = page.getByRole('button', { name: 'Continue recording' });
   await expect(continueButton).toBeEnabled();
-  await expect(page.getByRole('button', { name: 'Resume capture from folder' })).toBeHidden();
+  // The attached folder is named, and choosing another one stays available.
+  await expect(page.locator('#captureFolderName')).toHaveText('Recovered captures');
+  await expect(page.getByRole('button', { name: 'Choose a different folder' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Choose a different folder' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Resume capture from folder' })).toHaveCount(0);
   await continueButton.click();
 
   const resumeMessage = await page.evaluate(() =>

@@ -191,13 +191,17 @@ function apiTableOps(table, bottom, heading) {
   return ops.join('\n');
 }
 
-const URL_HEADING = 'URL of the page';
-const TIME_HEADING = 'Time of action';
+const META_ROWS = [
+  { label: 'URL:', field: 'url', missing: '(URL not recorded)', color: '0.1 0.25 0.6', maxLines: 4 },
+  { label: 'Time of action:', field: 'time', missing: '(time not recorded)', color: '0.2 0.2 0.2', maxLines: 2 },
+  { label: 'JShotz mode:', field: 'mode', missing: '(not recorded)', color: '0.2 0.2 0.2', maxLines: 2 }
+];
+const CARD_PAD = 7;
+const META_ROW_GAP = 3;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
 const TITLE_LINE = TITLE_SIZE + 3;
 const META_LINE = META_SIZE + 2;
 const MAX_TITLE_LINES = 3;
-const MAX_META_LINES = 4;
 const ACTION_SIZE = 10;
 const ACTION_LINE = 13;
 const ACTION_PAD = 4;
@@ -295,12 +299,6 @@ function pageHeading(page) {
   return note ? `${title} [${note}]` : title;
 }
 
-// Helvetica metrics are unavailable here, so approximate the rule width from the glyph count.
-function underline(text, y) {
-  const width = text.length * META_SIZE * 0.55;
-  return `0.5 w ${MARGIN} ${y.toFixed(2)} m ${(MARGIN + width).toFixed(2)} ${y.toFixed(2)} l S`;
-}
-
 function documentFooter() {
   const width = FOOTER_TEXT.length * FOOTER_SIZE * 0.52;
   const x = PAGE_WIDTH - MARGIN - width;
@@ -345,22 +343,48 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
   }
 
   const titleLines = wrapText(pageHeading(page), TITLE_SIZE, true, CONTENT_WIDTH, MAX_TITLE_LINES);
-  const urlLines = wrapText(page.url || '(URL not recorded)', META_SIZE, false, CONTENT_WIDTH, MAX_META_LINES);
-  const timeLines = wrapText(page.time || '(time not recorded)', META_SIZE, false, CONTENT_WIDTH, MAX_META_LINES);
 
-  const urlHeadingY = titleY - (titleLines.length - 1) * TITLE_LINE - 18;
-  const urlY = urlHeadingY - 11;
-  const timeHeadingY = urlY - (urlLines.length - 1) * META_LINE - 15;
-  const timeY = timeHeadingY - 11;
-  const timeBottom = timeY - (timeLines.length - 1) * META_LINE;
+  // URL / Time / mode sit in one tinted card: bold labels in a column, values aligned beside them.
+  const labelWidth = Math.max(...META_ROWS.map(({ label }) => textWidth(label, META_SIZE, true))) + 8;
+  const valueX = MARGIN + CARD_PAD + labelWidth;
+  const valueWidth = CONTENT_WIDTH - CARD_PAD * 2 - labelWidth;
+  const rows = META_ROWS.map(({ label, field, missing, color, maxLines }) => ({
+    label,
+    color,
+    lines: wrapText(page[field] || missing, META_SIZE, false, valueWidth, maxLines)
+      .map((line) => ({ ...line, wordBreak: false }))
+  }));
+  const rowsAdvance = rows.reduce((sum, row) => sum + row.lines.length * META_LINE, 0) +
+    (rows.length - 1) * META_ROW_GAP;
+  const cardHeight = rowsAdvance - META_LINE + META_SIZE + 2 + CARD_PAD * 2;
+  const cardTop = titleY - (titleLines.length - 1) * TITLE_LINE - 9;
+  const cardBottom = cardTop - cardHeight;
+  let rowBaseline = cardTop - CARD_PAD - META_SIZE;
+  const rowOps = rows.map((row) => {
+    const ops = [
+      `BT /F1 ${META_SIZE} Tf 0.1 0.2 0.4 rg 1 0 0 1 ${MARGIN + CARD_PAD} ${rowBaseline.toFixed(2)} Tm ` +
+        `${pdfText(row.label, 40)} Tj ET`,
+      textLines(row.lines, {
+        font: 'F2',
+        size: META_SIZE,
+        lineHeight: META_LINE,
+        color: row.color,
+        y: rowBaseline,
+        x: valueX,
+        width: valueWidth
+      })
+    ].join('\n');
+    rowBaseline -= row.lines.length * META_LINE + META_ROW_GAP;
+    return ops;
+  });
 
   const actionLines = page.action
     ? wrapText(`Action performed: ${page.action}`, ACTION_SIZE, true, CONTENT_WIDTH - ACTION_PAD * 2, 3)
     : [];
-  const actionTop = timeBottom - 8;
+  const actionTop = cardBottom - 8;
   const actionHeight = actionLines.length ? actionLines.length * ACTION_LINE + ACTION_PAD * 2 : 0;
   const actionBaseline = actionTop - ACTION_PAD - ACTION_SIZE;
-  const metaBottom = actionLines.length ? actionTop - actionHeight : timeBottom;
+  const metaBottom = actionLines.length ? actionTop - actionHeight : cardBottom;
 
   const imageBottom = MARGIN + (table ? table.height + 10 : 0);
   const box = layoutImage(page.width, page.height, metaBottom - IMAGE_META_GAP, imageBottom);
@@ -368,14 +392,10 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
   return [
     textLines(titleLines, { font: 'F1', size: TITLE_SIZE, lineHeight: TITLE_LINE, color: '0 0 0', y: titleY }),
 
-    `BT /F1 ${META_SIZE} Tf 1 0 0 1 ${MARGIN} ${urlHeadingY} Tm ${pdfText(URL_HEADING, 40)} Tj ET`,
-    underline(URL_HEADING, urlHeadingY - 2.5),
-    textLines(urlLines, { font: 'F2', size: META_SIZE, lineHeight: META_LINE, color: '0.1 0.25 0.6', y: urlY }),
-
-    `0 0 0 rg`,
-    `BT /F1 ${META_SIZE} Tf 1 0 0 1 ${MARGIN} ${timeHeadingY} Tm ${pdfText(TIME_HEADING, 40)} Tj ET`,
-    underline(TIME_HEADING, timeHeadingY - 2.5),
-    textLines(timeLines, { font: 'F2', size: META_SIZE, lineHeight: META_LINE, color: '0.25 0.25 0.25', y: timeY }),
+    `q 0.94 0.96 0.99 rg ${MARGIN} ${cardBottom.toFixed(2)} ${CONTENT_WIDTH} ${cardHeight.toFixed(2)} re f Q`,
+    `q 0.08 0.4 0.75 rg ${MARGIN} ${cardBottom.toFixed(2)} 3 ${cardHeight.toFixed(2)} re f Q`,
+    ...rowOps,
+    '0 0 0 rg',
 
     actionLines.length
       ? [

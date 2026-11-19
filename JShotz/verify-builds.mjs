@@ -70,6 +70,7 @@ for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]
     'folder-viewer.html',
     'folder-viewer.js',
     'folder-viewer.css',
+    'page-fields.js',
     'output-dialog.html',
     'output-dialog.js',
     'pdf.js',

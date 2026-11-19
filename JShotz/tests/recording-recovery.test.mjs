@@ -168,6 +168,7 @@ function createResumeFolder({ withPreviousCapture = true } = {}) {
       return {
         async write(contents) {
           written.set(name, contents);
+          files.set(name, { contents, type: files.get(name)?.type || 'application/octet-stream' });
         },
         async close() {},
         async abort() {}
@@ -925,10 +926,277 @@ test('captures after every combination of tab, API, and screen mode changes', as
   }
 });
 
-test('keeps an explicit screen capture source when DevTools closes and reopens', async () => {
+function holdScreenReady(fixture) {
+  const originalCreate = fixture.chrome.windows.create;
+  const held = { release: null, windowId: null };
+  fixture.chrome.windows.create = (options) => {
+    if (options.url !== 'capture-window.html') return originalCreate(options);
+    // The fixture confirms the share on a 0ms timer; capture that callback so the test decides when.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback) => {
+      held.release = callback;
+      return 0;
+    };
+    const created = originalCreate(options);
+    globalThis.setTimeout = realSetTimeout;
+    return created.then((win) => {
+      held.windowId = win.id;
+      return win;
+    });
+  };
+  return held;
+}
+
+test('switches to Screen + DevTools when DevTools opens mid-recording, only once the share is confirmed', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   globalThis.chrome = fixture.chrome;
+  const held = holdScreenReady(fixture);
+  await fixture.setStorage({
+    flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+  });
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    fixture.disconnectDevTools();
+    await waitForCondition(
+      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      'DevTools did not report closed'
+    );
+    const started = await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Auto Screen',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    assert.equal(started.recording, true);
+    assert.equal(started.settings.captureMode, 'tab');
+    assert.equal(fixture.screenWindowRequests.length, 0);
+
+    fixture.connectDevTools();
+    await waitForCondition(() => held.release !== null, 'DevTools opening did not open the share helper');
+    assert.equal(fixture.screenWindowRequests.length, 1);
+
+    // Until a healthy share exists nothing changes: still Tab mode, and captures keep working.
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'tab');
+    assert.equal(state.settings.devToolsCaptureRequested, false);
+    const before = state.sequence;
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.sequence, before + 1, 'Tab capture continues while the share is pending');
+
+    held.release();
+    await waitForCondition(
+      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'screen',
+      'The mode did not switch to Screen once the share was confirmed'
+    );
+    state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.devToolsCaptureRequested, true);
+    assert.equal(state.screenShareStatus, 'healthy');
+    assert.equal(state.streamActive, true);
+    assert.equal(state.recording, true);
+    assert.equal(fixture.screenWindowRequests.length, 1, 'one share request, not one per heartbeat');
+
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    assert.ok(log.some((line) => line.includes('DEVTOOLS_AUTO_SCREEN started from=tab')));
+    assert.ok(log.some((line) => line.includes('DEVTOOLS_AUTO_SCREEN switched to=screen')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('keeps capturing in Tab mode after DevTools closes during Screen recording', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'screen' } });
+    await waitForCondition(
+      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).streamActive,
+      'Screen sharing did not become active'
+    );
+
+    fixture.disconnectDevTools();
+    await waitForCondition(
+      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'tab',
+      'Closing DevTools did not switch back to Tab mode',
+      5000
+    );
+    const before = await sendMessage(messageListener, { type: 'GET_STATE' });
+    const tabCapturesBefore = fixture.captureCount();
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const after = await sendMessage(messageListener, { type: 'GET_STATE' });
+
+    assert.equal(after.sequence, before.sequence + 1, 'the next screenshot is still taken');
+    assert.equal(fixture.captureCount(), tabCapturesBefore + 1, 'it is a tab viewport capture');
+    assert.equal(after.captures.at(-1).mode, 'tab');
+    assert.equal(after.lastError, null);
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    assert.ok(log.some((line) => line.includes('DEVTOOLS_AUTO_TAB closed shareConfirmed=true')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('does not leave Screen mode for a brief DevTools reconnect', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'screen' } });
+    await waitForCondition(
+      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).streamActive,
+      'Screen sharing did not become active'
+    );
+
+    // Docking or undocking DevTools closes and reopens it within moments.
+    fixture.disconnectDevTools();
+    fixture.connectDevTools();
+    await new Promise((resolveWait) => setTimeout(resolveWait, 3200));
+
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'screen');
+    assert.equal(state.devToolsOpen, true);
+    assert.equal(state.screenShareStatus, 'healthy');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('closes a share helper that was never confirmed when DevTools closes, and resumes Tab capture', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const held = holdScreenReady(fixture);
+  const removedWindows = [];
+  const originalRemove = fixture.chrome.windows.remove;
+  fixture.chrome.windows.remove = (windowId) => {
+    removedWindows.push(windowId);
+    return originalRemove(windowId);
+  };
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'screen' } });
+    await waitForCondition(() => held.windowId !== null, 'The share helper did not open');
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'screen');
+    assert.equal(state.screenShareStatus, 'awaiting-share');
+
+    fixture.disconnectDevTools();
+    await waitForCondition(
+      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'tab',
+      'Closing DevTools did not switch back to Tab mode',
+      5000
+    );
+    state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.ok(removedWindows.includes(held.windowId), 'the unconfirmed picker window is closed');
+    assert.equal(state.screenShareStatus, 'not-required');
+    assert.equal(state.streamActive, false);
+
+    const before = state.sequence;
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    assert.equal((await sendMessage(messageListener, { type: 'GET_STATE' })).sequence, before + 1);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('stays in Tab mode when the share is not started after DevTools opens mid-recording', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const held = holdScreenReady(fixture);
+  await fixture.setStorage({
+    flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+  });
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    fixture.disconnectDevTools();
+    await waitForCondition(
+      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      'DevTools did not report closed'
+    );
+    await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Auto Screen Declined',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+
+    fixture.connectDevTools();
+    await waitForCondition(() => held.windowId !== null, 'DevTools opening did not open the share helper');
+    // The user closes the helper without choosing a screen.
+    await fixture.chrome.windows.remove(held.windowId);
+    await waitForCondition(
+      async () => /still capturing in Tab mode/.test(
+        (await sendMessage(messageListener, { type: 'GET_STATE' })).lastError || ''
+      ),
+      'The popup was not told that Tab mode continues'
+    );
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'tab');
+    assert.equal(state.recording, true);
+    const before = state.sequence;
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    assert.equal((await sendMessage(messageListener, { type: 'GET_STATE' })).sequence, before + 1);
+    assert.equal(fixture.screenWindowRequests.length, 1, 'it does not ask again until DevTools is reopened');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('does not override Tab mode chosen while DevTools was already open at the start', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const held = holdScreenReady(fixture);
+  await fixture.setStorage({
+    flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+  });
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const state0 = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state0.recording, false);
+    assert.equal(state0.devToolsOpen, true);
+
+    const started = await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Explicit Tab',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    assert.equal(started.recording, true);
+    fixture.heartbeatDevTools();
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'tab');
+    assert.equal(held.release, null);
+    assert.equal(fixture.screenWindowRequests.length, 0);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('returns to Tab mode when DevTools closes and back to Screen when it reopens, reusing the share', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const stateOf = (listener) => sendMessage(listener, { type: 'GET_STATE' });
+  // The revert waits out a short grace period, so these waits are longer than the default.
+  const REVERT_WAIT_MS = 5000;
 
   try {
     await loadBackground();
@@ -938,62 +1206,55 @@ test('keeps an explicit screen capture source when DevTools closes and reopens',
       settings: { captureMode: 'screen' }
     });
     await waitForCondition(
-      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).streamActive,
+      async () => (await stateOf(messageListener)).streamActive,
       'Screen sharing did not become active'
     );
     const screenWindowCount = fixture.screenWindowRequests.length;
 
+    // A dropped port that the heartbeat restores is not a close.
     fixture.dropDevToolsPort();
-    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    let state = await stateOf(messageListener);
     assert.equal(state.devToolsOpen, true);
     assert.equal(state.settings.captureMode, 'screen');
     fixture.heartbeatDevTools();
     await waitForCondition(
-      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
+      async () => (await stateOf(messageListener)).devToolsOpen,
       'DevTools heartbeat did not restore presence after its port dropped'
     );
 
+    // Closing DevTools switches to Tab mode, keeping the healthy share on standby.
     fixture.disconnectDevTools();
     await waitForCondition(
-      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
-      'DevTools did not report closed'
+      async () => (await stateOf(messageListener)).settings.captureMode === 'tab',
+      'Closing DevTools did not switch back to Tab mode',
+      REVERT_WAIT_MS
     );
-    state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(state.settings.captureMode, 'screen');
-    assert.equal(state.streamActive, true);
-    assert.equal(state.settings.devToolsCaptureRequested, true);
+    state = await stateOf(messageListener);
+    assert.equal(state.recording, true);
     assert.equal(state.devToolsOpen, false);
-
-    fixture.connectDevTools();
-    await waitForCondition(
-      async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'screen',
-      'Capture mode did not return to screen after DevTools reopened'
-    );
-    state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(state.streamActive, true);
-    assert.equal(state.devToolsOpen, true);
-    assert.equal(fixture.screenWindowRequests.length, screenWindowCount);
-
-    fixture.disconnectDevTools();
-    await waitForCondition(
-      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
-      'DevTools did not close before opting out'
-    );
-    state = await sendMessage(messageListener, {
-      type: 'SET_SETTINGS',
-      settings: { captureMode: 'tab' }
-    });
-    assert.equal(state.streamActive, true);
     assert.equal(state.settings.devToolsCaptureRequested, false);
-    fixture.connectDevTools();
-    await new Promise((resolveWait) => setTimeout(resolveWait, 25));
-    state = await sendMessage(messageListener, { type: 'GET_STATE' });
-    assert.equal(state.settings.captureMode, 'tab');
+    assert.equal(state.streamActive, true, 'the share stays on standby');
+    assert.equal(state.screenShareStatus, 'healthy');
 
+    // Reopening DevTools returns to Screen mode on the same share, without asking again.
+    fixture.connectDevTools();
+    await waitForCondition(
+      async () => (await stateOf(messageListener)).settings.captureMode === 'screen',
+      'Reopening DevTools did not return to Screen + DevTools',
+      REVERT_WAIT_MS
+    );
+    state = await stateOf(messageListener);
+    assert.equal(state.settings.devToolsCaptureRequested, true);
+    assert.equal(state.screenShareStatus, 'healthy');
+    assert.equal(state.devToolsOpen, true);
+    assert.equal(fixture.screenWindowRequests.length, screenWindowCount, 'no new share request');
+
+    // With DevTools closed, choosing Screen is still refused.
     fixture.disconnectDevTools();
     await waitForCondition(
-      async () => !(await sendMessage(messageListener, { type: 'GET_STATE' })).devToolsOpen,
-      'DevTools did not close before testing a rejected screen request'
+      async () => (await stateOf(messageListener)).settings.captureMode === 'tab',
+      'Closing DevTools again did not switch back to Tab mode',
+      REVERT_WAIT_MS
     );
     state = await sendMessage(messageListener, {
       type: 'SET_SETTINGS',
@@ -1091,6 +1352,9 @@ test('writes flow-manifest.json at the start of a Downloads recording and keeps 
   const manifestFrom = (request) => JSON.parse(
     Buffer.from(request.url.split(',')[1], 'base64').toString('utf8')
   );
+  const realDateNow = Date.now;
+  let clockOffsetMs = 0;
+  Date.now = () => realDateNow() + clockOffsetMs;
 
   try {
     await loadBackground();
@@ -1112,8 +1376,14 @@ test('writes flow-manifest.json at the start of a Downloads recording and keeps 
     assert.ok(Array.isArray(manifestFrom(first).debugLog));
 
     await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    assert.equal(manifestRequests().length, 1, 'a capture soon after the start does not add another download');
+
+    // Past the 30 second gap the next capture refreshes the manifest (and only then).
+    clockOffsetMs = 31000;
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    assert.equal(manifestRequests().length, 2);
     const latest = manifestFrom(manifestRequests().at(-1));
-    assert.equal(latest.screenshotCount, started.sequence + 1);
+    assert.equal(latest.screenshotCount, started.sequence + 2);
     assert.ok(latest.screenshots.every((capture) => !('downloadId' in capture)));
     assert.ok(latest.screenshots.every((capture) => capture.filename.startsWith('Jshotz/Manifest_Early/')));
 
@@ -1121,7 +1391,9 @@ test('writes flow-manifest.json at the start of a Downloads recording and keeps 
     const final = manifestRequests().at(-1);
     assert.equal(final.conflictAction, 'overwrite');
     assert.notEqual(manifestFrom(final).endedAt, null);
+    assert.equal(manifestFrom(final).screenshotCount, started.sequence + 2);
   } finally {
+    Date.now = realDateNow;
     globalThis.chrome = originalChrome;
   }
 });
@@ -3277,6 +3549,82 @@ test('uses one visible frame when a manual responsive capture cannot use CDP', a
   }
 });
 
+test('falls back to a debugger screenshot when Chrome keeps failing the tab image readback', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const commands = [];
+  let detached = 0;
+  fixture.chrome.debugger = {
+    onDetach: createEvent(),
+    async attach() {},
+    async detach() { detached += 1; },
+    async sendCommand(source, method, options) {
+      commands.push({ method, options });
+      return { data: Buffer.from('debugger-frame').toString('base64') };
+    }
+  };
+  fixture.chrome.tabs.captureVisibleTab = async () => {
+    throw new Error('Failed to capture tab: image readback failed');
+  };
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const before = (await sendMessage(messageListener, { type: 'GET_STATE' })).sequence;
+
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const after = await sendMessage(messageListener, { type: 'GET_STATE' });
+
+    assert.equal(after.sequence, before + 1, 'the screenshot was still saved');
+    assert.equal(after.lastError, null);
+    assert.deepEqual(commands, [{ method: 'Page.captureScreenshot', options: { format: 'png' } }]);
+    assert.equal(detached, 1, 'the debugger is released so no infobar lingers');
+    assert.ok(fixture.offscreenMessages.some(({ dataUrl }) =>
+      dataUrl === `data:image/png;base64,${Buffer.from('debugger-frame').toString('base64')}`
+    ));
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    assert.ok(log.some((line) => line.includes('source=debugger-fallback')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('reports a skipped screenshot without an extension error when readback fails and nothing can recover it', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalConsoleError = console.error;
+  const originalConsoleWarn = console.warn;
+  const fixture = createChrome();
+  const errors = [];
+  const warnings = [];
+  fixture.chrome.tabs.captureVisibleTab = async () => {
+    throw new Error('Failed to capture tab: image readback failed');
+  };
+  globalThis.chrome = fixture.chrome;
+  console.error = (...args) => errors.push(args.join(' '));
+  console.warn = (...args) => warnings.push(args.join(' '));
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const before = (await sendMessage(messageListener, { type: 'GET_STATE' })).sequence;
+
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const after = await sendMessage(messageListener, { type: 'GET_STATE' });
+
+    assert.equal(after.sequence, before);
+    assert.match(after.lastError, /screenshot was skipped.*image readback failed/);
+    assert.deepEqual(errors.filter((line) => line.includes('Capture failed')), []);
+    assert.ok(warnings.some((line) => line.includes('Screenshot skipped')));
+  } finally {
+    console.error = originalConsoleError;
+    console.warn = originalConsoleWarn;
+    globalThis.chrome = originalChrome;
+  }
+});
+
 test('does not create headless full-page parts below the last meaningful content', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
@@ -4740,6 +5088,49 @@ test('uses a prepared resume folder once, then starts fresh after stopping', asy
   }
 });
 
+test('detaching the capture folder clears a pending selection but never a folder that is in use', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const base = {
+    ...fixture.storageSnapshot().flowRecorderState,
+    sessionId: fixture.sessionId,
+    captures: [{ sequence: 1 }]
+  };
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+
+    await fixture.setStorage({
+      flowRecorderState: { ...base, recording: false, pendingResumeFolder: { name: 'Old flow' }, completedEvidence: null }
+    });
+    const detached = await sendMessage(messageListener, { type: 'DETACH_CAPTURE_FOLDER' });
+    assert.equal(detached.pendingResumeFolder, null);
+
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...base,
+        recording: false,
+        pendingResumeFolder: { name: 'Finished' },
+        completedEvidence: { sessionId: fixture.sessionId, captureCount: 1, outputFolderName: 'Finished' }
+      }
+    });
+    const keptForEvidence = await sendMessage(messageListener, { type: 'DETACH_CAPTURE_FOLDER' });
+    assert.deepEqual(keptForEvidence.pendingResumeFolder, { name: 'Finished' });
+
+    await fixture.setStorage({
+      flowRecorderState: { ...base, recording: true, pendingResumeFolder: { name: 'In use' }, outputFolder: { name: 'In use' } }
+    });
+    const keptWhileRecording = await sendMessage(messageListener, { type: 'DETACH_CAPTURE_FOLDER' });
+    assert.deepEqual(keptWhileRecording.outputFolder, { name: 'In use' });
+    assert.deepEqual(keptWhileRecording.pendingResumeFolder, { name: 'In use' });
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
 test('starts fresh instead of consuming a pending resume folder', async () => {
   const originalChrome = globalThis.chrome;
   const originalIndexedDb = globalThis.indexedDB;
@@ -5195,6 +5586,197 @@ test('writes the folder manifest once a capture burst has caught up', async () =
     await Promise.allSettled(queued);
     globalThis.chrome = originalChrome;
     globalThis.indexedDB = originalIndexedDb;
+  }
+});
+
+test('deletes selected screenshots from a folder recording and keeps frames, manifest and selection in step', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalIndexedDb = globalThis.indexedDB;
+  const fixture = createChrome();
+  const folder = createResumeFolder({ withPreviousCapture: false });
+  globalThis.chrome = fixture.chrome;
+  globalThis.indexedDB = createIndexedDb();
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true,
+        tabId: fixture.liveTab.id,
+        windowId: fixture.liveTab.windowId,
+        sessionId: fixture.sessionId,
+        sequence: 0,
+        captures: [],
+        trackedTabIds: [fixture.liveTab.id],
+        outputFolder: { name: folder.directoryHandle.name },
+        settings: {
+          captureMode: 'tab', captureOnClick: true, captureOnScroll: true, captureApi: false,
+          fullPage: false, savePng: true, savePdf: false
+        }
+      },
+      flowRecorderSessionTracking: {
+        sessionId: fixture.sessionId,
+        tabIds: [fixture.liveTab.id],
+        windowIds: [fixture.liveTab.windowId]
+      }
+    });
+    await saveCaptureFolder(folder.directoryHandle);
+    await loadBackground();
+
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    for (let index = 1; index <= 3; index += 1) {
+      await sendMessage(
+        messageListener,
+        { type: 'CLICK_CAPTURE', reason: 'click', label: `Step ${index}`, actionAt: index * 1000 },
+        { tab: fixture.liveTab }
+      );
+    }
+    const before = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.deepEqual(before.captures.map(({ sequence }) => sequence), [1, 2, 3]);
+    const deletedName = before.captures[1].filename;
+    await sendMessage(messageListener, { type: 'SET_PDF_EXCLUSIONS', sessionId: fixture.sessionId, excludedSequences: [2, 3] });
+
+    const after = await sendMessage(messageListener, {
+      type: 'DELETE_CAPTURES',
+      sessionId: fixture.sessionId,
+      sequences: [2]
+    });
+    assert.equal(after.lastError, null);
+    assert.equal(after.deletedCount, 1);
+    assert.deepEqual(after.captures.map(({ sequence }) => sequence), [1, 3]);
+    assert.equal(after.sequence, 3, 'numbering keeps counting so a deleted number is never reused');
+    assert.deepEqual(after.pdfExcludedSequences, [], 'remaining screenshots are included again');
+    assert.equal(folder.written.has(deletedName), false);
+    assert.equal(folder.written.has(before.captures[0].filename), true);
+
+    const stored = fixture.storageSnapshot();
+    assert.equal(stored['flowRecorderFrames:2'], undefined);
+    assert.ok(stored['flowRecorderFrames:1'] && stored['flowRecorderFrames:3']);
+
+    const manifest = JSON.parse(folder.written.get('flow-manifest.json'));
+    assert.equal(manifest.screenshotCount, 2);
+    assert.deepEqual(manifest.screenshots.map(({ sequence }) => sequence), [1, 3]);
+    assert.ok(manifest.screenshots.every(({ filename }) => filename !== deletedName));
+    assert.ok(manifest.debugLog.some((line) => line.includes('CAPTURES_DELETED count=1 sequences=2')));
+
+    const stale = await sendMessage(messageListener, {
+      type: 'DELETE_CAPTURES',
+      sessionId: 'another-session',
+      sequences: [1]
+    });
+    assert.deepEqual(stale.captures.map(({ sequence }) => sequence), [1, 3]);
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.indexedDB = originalIndexedDb;
+  }
+});
+
+test('deletes Downloads screenshots by download id and rewrites the Downloads manifest', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const initialState = fixture.storageSnapshot().flowRecorderState;
+  await fixture.setStorage({
+    flowRecorderState: { ...initialState, recording: false, sequence: 0, captures: [] }
+  });
+  globalThis.chrome = fixture.chrome;
+  const manifestFrom = (request) => JSON.parse(
+    Buffer.from(request.url.split(',')[1], 'base64').toString('utf8')
+  );
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const started = await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Delete Me',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const before = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.ok(before.captures.length >= 2);
+    const doomed = before.captures[0];
+    assert.ok(Number.isSafeInteger(doomed.downloadId));
+
+    const after = await sendMessage(messageListener, {
+      type: 'DELETE_CAPTURES',
+      sessionId: started.sessionId,
+      sequences: [doomed.sequence]
+    });
+    assert.equal(after.lastError, null);
+    assert.ok(fixture.removedDownloads.includes(doomed.downloadId));
+    assert.ok(!after.downloadIds.includes(doomed.downloadId));
+    assert.ok(after.captures.every(({ sequence }) => sequence !== doomed.sequence));
+
+    const manifestRequests = fixture.downloadRequests.filter(({ filename }) =>
+      filename === 'Jshotz/Delete_Me/flow-manifest.json'
+    );
+    const latest = manifestFrom(manifestRequests.at(-1));
+    assert.equal(latest.screenshotCount, before.captures.length - 1);
+    assert.ok(latest.screenshots.every(({ filename }) => filename !== doomed.filename));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('deletes screenshots after a recording stopped, recreating the record Chrome erased', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const initialState = fixture.storageSnapshot().flowRecorderState;
+  await fixture.setStorage({
+    flowRecorderState: { ...initialState, recording: false, sequence: 0, captures: [] }
+  });
+  globalThis.chrome = fixture.chrome;
+  const manifestFrom = (request) => JSON.parse(
+    Buffer.from(request.url.split(',')[1], 'base64').toString('utf8')
+  );
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const started = await sendMessage(messageListener, {
+      type: 'START',
+      sessionFolderName: 'Finished Flow',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const stopped = await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    assert.equal(stopped.recording, false);
+    assert.ok(stopped.completedEvidence);
+    const doomed = stopped.captures[0];
+    const doomedPath = doomed.filename;
+    const staleId = doomed.downloadId;
+    fixture.removedDownloads.length = 0;
+    const requestsBefore = fixture.downloadRequests.length;
+    // Chrome no longer has the record for this id once the screenshot history is erased.
+    const realRemoveFile = fixture.chrome.downloads.removeFile;
+    fixture.chrome.downloads.removeFile = async (id) => {
+      if (id === staleId) throw new Error('Download file already deleted');
+      return realRemoveFile(id);
+    };
+
+    const after = await sendMessage(messageListener, {
+      type: 'DELETE_CAPTURES',
+      sessionId: started.sessionId,
+      sequences: [doomed.sequence]
+    });
+    assert.equal(after.lastError, null);
+    assert.ok(after.captures.every(({ sequence }) => sequence !== doomed.sequence));
+    assert.equal(after.completedEvidence.captureCount, stopped.captures.length - 1);
+
+    const newRequests = fixture.downloadRequests.slice(requestsBefore);
+    const overwrite = newRequests.find(({ filename }) => filename === doomedPath);
+    assert.ok(overwrite, 'the screenshot path was overwritten so its new record could be removed');
+    assert.equal(overwrite.conflictAction, 'overwrite');
+    assert.equal(fixture.removedDownloads.length, 1);
+
+    const manifestRequest = newRequests.find(({ filename }) => filename === 'Jshotz/Finished_Flow/flow-manifest.json');
+    assert.ok(manifestRequest);
+    const manifest = manifestFrom(manifestRequest);
+    assert.equal(manifest.screenshotCount, stopped.captures.length - 1);
+    assert.ok(manifest.screenshots.every(({ filename }) => filename !== doomedPath));
+    assert.notEqual(manifest.endedAt, null);
+  } finally {
+    globalThis.chrome = originalChrome;
   }
 });
 

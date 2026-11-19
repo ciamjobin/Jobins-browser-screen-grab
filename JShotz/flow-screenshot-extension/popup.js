@@ -1,4 +1,5 @@
 import {
+  clearSavedCaptureFolder,
   getSavedCaptureFolder,
   requestReadWritePermissionFromUserGesture,
   saveCaptureFolder
@@ -39,6 +40,11 @@ const outputPdfEl = document.getElementById('outputPdf');
 const outputDocxEl = document.getElementById('outputDocx');
 const shortcutHintEl = document.getElementById('shortcutHint');
 const selectAllCapturesEl = document.getElementById('selectAllCaptures');
+const deleteCapturesEl = document.getElementById('deleteCaptures');
+const deleteCapturesConfirmEl = document.getElementById('deleteCapturesConfirm');
+const deleteCapturesMessageEl = document.getElementById('deleteCapturesMessage');
+const deleteCapturesYesEl = document.getElementById('deleteCapturesYes');
+const deleteCapturesNoEl = document.getElementById('deleteCapturesNo');
 const captureSelectionSummaryEl = document.getElementById('captureSelectionSummary');
 const saveWithNameEl = document.getElementById('saveWithName');
 const saveWithNameAndOpenEl = document.getElementById('saveWithNameAndOpen');
@@ -48,6 +54,9 @@ const fullPageProgressPercentEl = document.getElementById('fullPageProgressPerce
 const fullPageProgressBarEl = document.getElementById('fullPageProgressBar');
 const fullPageProgressTrackEl = fullPageProgressBarEl.parentElement;
 const resumeCaptureFromFolderEl = document.getElementById('resumeCaptureFromFolder');
+const detachCaptureFolderEl = document.getElementById('detachCaptureFolder');
+const captureFolderNameEl = document.getElementById('captureFolderName');
+const captureFolderHintEl = document.getElementById('captureFolderHint');
 const completedEvidenceActionsEl = document.getElementById('completedEvidenceActions');
 const generateEvidenceEl = document.getElementById('generateEvidence');
 const extensionOnlyButtons = [...document.querySelectorAll('button')];
@@ -66,6 +75,7 @@ let captureSelectionSessionId = null;
 let currentCaptures = [];
 let currentSettings = {};
 let selectionUpdateChain = Promise.resolve();
+let deleteCapturesInFlight = false;
 let noteUpdateChain = Promise.resolve();
 let captureListLimit = CAPTURE_LIST_PAGE_SIZE;
 let renderedCaptureListKey = null;
@@ -176,6 +186,7 @@ function showStandalonePopup() {
   for (const button of extensionOnlyButtons) button.disabled = true;
   for (const control of Object.values(controls)) control.disabled = true;
   selectAllCapturesEl.disabled = true;
+  deleteCapturesEl.disabled = true;
   showRuntimeError();
 }
 
@@ -216,6 +227,19 @@ function folderPermissionError() {
 
 function rememberSelectedCaptureFolder(directoryHandle) {
   selectedCaptureFolderHandle = directoryHandle?.kind === 'directory' ? directoryHandle : null;
+}
+
+// A fresh Downloads recording abandons any remembered folder. Otherwise a folder chosen for some
+// earlier flow would sit saved forever and "Continue recording" could reopen it, unasked, after a
+// later crash or restart.
+async function forgetRememberedCaptureFolder() {
+  try {
+    if (selectedCaptureFolderHandleLoad) await selectedCaptureFolderHandleLoad;
+    await clearSavedCaptureFolder();
+    rememberSelectedCaptureFolder(null);
+  } catch {
+    // Forgetting is best effort; the folder is still shown, so it is never silent.
+  }
 }
 
 function preloadSelectedCaptureFolder() {
@@ -320,6 +344,7 @@ async function beginRecording(sessionFolderName) {
   captureSelectionSessionId = null;
   knownCaptureSequences = new Set();
   selectedCaptureSequences = new Set();
+  if (started.recording && !started.outputFolder?.name) await forgetRememberedCaptureFolder();
   render(started);
   if (started.notice) showToast(started.notice);
   else if (started.lastError) showToast(started.lastError, 'error');
@@ -459,6 +484,24 @@ function persistCaptureNote(sequence, note) {
   return noteUpdateChain;
 }
 
+// Screenshots can be deleted while recording and from a finished recording that is still available
+// for evidence generation; both are the same session as the list being shown.
+function canDeleteCaptures() {
+  const state = renderedState;
+  if (!state || standalonePopup || state.lifecycleBusy || deleteCapturesInFlight) return false;
+  return Boolean(state.recording) || state.completedEvidence?.sessionId === state.sessionId;
+}
+
+function updateDeleteCapturesControls(selected) {
+  deleteCapturesEl.disabled = selected === 0 || !canDeleteCaptures();
+  if (selected === 0 || !canDeleteCaptures()) deleteCapturesConfirmEl.hidden = true;
+  if (!deleteCapturesConfirmEl.hidden) {
+    deleteCapturesMessageEl.textContent =
+      `Delete ${selected} selected screenshot${selected === 1 ? '' : 's'}? The image files are removed ` +
+      'and they will no longer appear in the documents or flow-manifest.json. This cannot be undone.';
+  }
+}
+
 function updateCaptureSelectionControls() {
   const total = captureSequences().length;
   const selected = selectedCaptureSequenceList().length;
@@ -466,6 +509,7 @@ function updateCaptureSelectionControls() {
   selectAllCapturesEl.checked = total > 0 && selected === total;
   selectAllCapturesEl.indeterminate = false;
   captureSelectionSummaryEl.textContent = total ? `${selected} of ${total} selected for output.` : '';
+  updateDeleteCapturesControls(selected);
 
   const needsSelection = Boolean(pendingOutputAction);
   const saveDisabled =
@@ -617,12 +661,68 @@ function screenRecoveryMessage(state) {
   return `A newly selected, healthy screen or window is required before more screenshots can be captured.${reason ? ` Last check: ${reason}.` : ''}`;
 }
 
+// What the "Capture folder" line shows. The saved handle is remembered across browser restarts, so
+// it is always spelled out instead of being attached silently.
+function describeCaptureFolder(state) {
+  const savedName = selectedCaptureFolderHandle?.kind === 'directory' ? selectedCaptureFolderHandle.name : null;
+  if (state?.recording) {
+    if (state.outputFolder?.name) {
+      return {
+        name: state.outputFolder.name,
+        hint: state.folderAccessNeeded
+          ? 'Permission is needed again. New screenshots are saved in Downloads until you reconnect.'
+          : 'New screenshots are being saved in this folder.'
+      };
+    }
+    return {
+      name: 'None (browser downloads)',
+      hint: `Saving to Downloads/Jshotz/${state.sessionFolderName || state.sessionId || ''}`.trim()
+    };
+  }
+
+  const finishedFolder = state?.completedEvidence?.outputFolderName || null;
+  const attachedName = savedName || state?.pendingResumeFolder?.name || null;
+  if (finishedFolder && attachedName !== finishedFolder) {
+    return {
+      name: attachedName || finishedFolder,
+      hint: `The finished recording used "${finishedFolder}". Choose that folder again before generating evidences.`
+    };
+  }
+  if (attachedName) {
+    return {
+      name: attachedName,
+      hint: finishedFolder
+        ? 'Holds the finished screenshots; Generate evidences writes here.'
+        : 'Continue recording resumes this folder. Choose a different folder or detach it to stop using it.'
+    };
+  }
+  return {
+    name: 'None',
+    hint: 'Choose a folder to record straight into it with no browser downloads, or start a new recording to save in Downloads.'
+  };
+}
+
 function updateResumeCaptureButton(state) {
   const reconnecting = canReconnectCaptureFolder(state);
-  const folderAttached = selectedCaptureFolderHandle?.kind === 'directory';
-  resumeCaptureFromFolderEl.hidden = !reconnecting && folderAttached;
-  resumeCaptureFromFolderEl.textContent = reconnecting ? 'Reconnect capture folder' : 'Resume capture from folder';
+  const attachedName = state?.recording
+    ? null
+    : (selectedCaptureFolderHandle?.kind === 'directory' ? selectedCaptureFolderHandle.name : null) ||
+      state?.pendingResumeFolder?.name ||
+      null;
+  const folderInfo = describeCaptureFolder(state);
+  captureFolderNameEl.textContent = folderInfo.name;
+  captureFolderNameEl.title = folderInfo.name;
+  captureFolderHintEl.textContent = folderInfo.hint;
+  // Choosing a folder is always possible when not recording; it must never be hidden behind a
+  // folder that happens to be remembered.
+  resumeCaptureFromFolderEl.hidden = false;
+  resumeCaptureFromFolderEl.textContent = reconnecting
+    ? 'Reconnect capture folder'
+    : attachedName ? 'Choose a different folder' : 'Resume capture from folder';
   resumeCaptureFromFolderEl.disabled = Boolean(state?.recording) && !reconnecting;
+  // A folder the finished recording still needs for "Generate evidences" cannot be detached.
+  detachCaptureFolderEl.hidden = !attachedName || Boolean(state?.completedEvidence?.outputFolderName);
+  detachCaptureFolderEl.disabled = standalonePopup || Boolean(state?.lifecycleBusy);
   continueRecordingEl.hidden = Boolean(state?.recording || state?.recordingElsewhere);
   continueRecordingEl.disabled =
     standalonePopup || Boolean(state?.recording || state?.recordingElsewhere || state?.lifecycleBusy);
@@ -721,7 +821,11 @@ function render(state) {
   apply(controls.captureMode, () => {
     const selectedOption = controls.captureMode.selectedOptions[0];
     if (captureModeChosenByUser && controls.captureMode.value && !selectedOption?.disabled) return;
-    const preferredMode = settings.devToolsCaptureRequested ? 'screen' : settings.captureMode ?? 'tab';
+    // With DevTools open, Screen + DevTools is the right source, so it is preselected for a new
+    // recording unless the user has deliberately picked another mode in this popup.
+    const preferredMode = !sessionRecording && screenAvailable
+      ? 'screen'
+      : settings.devToolsCaptureRequested ? 'screen' : settings.captureMode ?? 'tab';
     const preferredOption = controls.captureMode.querySelector(`option[value="${preferredMode}"]`);
     if (!sessionRecording && preferredOption?.disabled) {
       controls.captureMode.value = '';
@@ -1322,6 +1426,25 @@ resumeCaptureFromFolderEl.addEventListener('click', () => {
   selectResumeCaptureFolder().catch(showRuntimeError);
 });
 
+detachCaptureFolderEl.addEventListener('click', async () => {
+  detachCaptureFolderEl.disabled = true;
+  try {
+    // A load that started when the popup opened must not put the folder back after it is cleared.
+    if (selectedCaptureFolderHandleLoad) await selectedCaptureFolderHandleLoad;
+    await clearSavedCaptureFolder();
+    rememberSelectedCaptureFolder(null);
+    await send('DETACH_CAPTURE_FOLDER');
+    const state = await getPopupState();
+    renderedState = state;
+    render(state);
+    showToast('Capture folder detached. Continue recording will ask you to choose a folder.');
+  } catch (error) {
+    showActionError('Could not detach the capture folder', error);
+  } finally {
+    updateResumeCaptureButton(renderedState);
+  }
+});
+
 captureInstantEl.addEventListener('click', async () => {
   captureInstantEl.disabled = true;
   try {
@@ -1354,6 +1477,41 @@ selectAllCapturesEl.addEventListener('change', () => {
 
 outputPdfEl.addEventListener('change', updateCaptureSelectionControls);
 outputDocxEl.addEventListener('change', updateCaptureSelectionControls);
+
+deleteCapturesEl.addEventListener('click', () => {
+  deleteCapturesConfirmEl.hidden = false;
+  updateCaptureSelectionControls();
+});
+
+deleteCapturesNoEl.addEventListener('click', () => {
+  deleteCapturesConfirmEl.hidden = true;
+});
+
+deleteCapturesYesEl.addEventListener('click', async () => {
+  const sequences = selectedCaptureSequenceList();
+  deleteCapturesConfirmEl.hidden = true;
+  if (!sequences.length || !canDeleteCaptures()) return;
+  deleteCapturesInFlight = true;
+  updateCaptureSelectionControls();
+  try {
+    await Promise.all([noteUpdateChain, selectionUpdateChain]).catch(() => {});
+    const state = await send('DELETE_CAPTURES', { sessionId: captureSelectionSessionId, sequences });
+    deleteCapturesInFlight = false;
+    selectedCaptureSequences = new Set((state?.captures ?? []).map(({ sequence }) => sequence));
+    render(state);
+    if (state?.lastError) {
+      showToast(state.lastError, 'error');
+    } else {
+      const count = state?.deletedCount ?? sequences.length;
+      showToast(`Deleted ${count} screenshot${count === 1 ? '' : 's'}.`);
+    }
+  } catch (error) {
+    showActionError('Could not delete screenshots', error);
+  } finally {
+    deleteCapturesInFlight = false;
+    updateCaptureSelectionControls();
+  }
+});
 
 captureLaterEl.addEventListener('click', async () => {
   send('CAPTURE_LATER').catch(() => {});

@@ -59,6 +59,23 @@ export async function getSavedCaptureFolder() {
   return (await readFolderRecord())?.directoryHandle || null;
 }
 
+// The saved handle is what "Continue recording" and "Generate evidences" reopen, so it must be
+// possible to forget it explicitly rather than have an old folder linger forever.
+export async function clearSavedCaptureFolder() {
+  const database = await openFolderDatabase();
+  try {
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, 'readwrite');
+      transaction.objectStore(STORE_NAME).delete(ACTIVE_FOLDER_KEY);
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error('Could not clear the capture folder.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Could not clear the capture folder.'));
+    });
+  } finally {
+    database.close();
+  }
+}
+
 export async function requestReadWritePermission(directoryHandle) {
   if (!directoryHandle) return false;
   const options = { mode: 'readwrite' };
@@ -259,6 +276,24 @@ export async function writeCaptureFolderManifest(directoryHandle, sessionId, cap
     sessionId: sessionId || existing?.sessionId || null,
     screenshotCount: orderedScreenshots.length,
     screenshots: orderedScreenshots
+  };
+  await writeCaptureFolderFile(directoryHandle, 'flow-manifest.json', JSON.stringify(manifest, null, 2));
+  return manifest;
+}
+
+export async function removeCaptureFolderManifestEntries(directoryHandle, filenames, metadata = {}) {
+  const existing = await readSessionManifest(directoryHandle);
+  if (!existing) return null;
+  const removed = new Set([...filenames].map(filenameTail).filter(Boolean));
+  const screenshots = (Array.isArray(existing.screenshots) ? existing.screenshots : [])
+    .filter((entry) => !removed.has(filenameTail(entry?.filename)))
+    .sort(compareCaptureFlow);
+  const manifest = {
+    ...existing,
+    ...metadata,
+    startedAt: screenshots[0]?.actionAt ?? screenshots[0]?.capturedAt ?? existing.startedAt ?? null,
+    screenshotCount: screenshots.length,
+    screenshots
   };
   await writeCaptureFolderFile(directoryHandle, 'flow-manifest.json', JSON.stringify(manifest, null, 2));
   return manifest;

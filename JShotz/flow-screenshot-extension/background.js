@@ -2,6 +2,7 @@ import {
   getSavedCaptureFolder,
   imageFileToDataUrl,
   removeCaptureFolderFiles,
+  removeCaptureFolderManifestEntries,
   scanCaptureFolder,
   writeCaptureFolderManifest,
   writeCaptureFolderFile
@@ -9,11 +10,13 @@ import {
 import { handlers as localImageWorkerHandlers } from './image-worker.js';
 import { buildDocx } from './docx.js';
 import { buildPdf } from './pdf.js';
+import { pageFieldsFor } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
   appendLogLine,
   clearFrames,
   clearLog,
+  deleteFrames,
   getFrame,
   getFrames,
   putFrame,
@@ -47,6 +50,7 @@ let queuedInterimOutputRequest = null;
 let captureRequestSequence = 0;
 let lastRawCaptureHash = '';
 let lastManifestCheckpointAt = 0;
+let lastDownloadsManifestAt = 0;
 let lastTabTitles = new Map();
 const pendingNavigationTabIds = new Set();
 const captureCancellationSignals = new Map();
@@ -223,7 +227,17 @@ async function getState() {
   };
 }
 
-async function setState(patch) {
+// setState reads, merges and writes. Without ordering, two overlapping calls can both read the same
+// old state and the later write silently discards the earlier one's changes, so writes run in turn.
+let stateWriteChain = Promise.resolve();
+
+function setState(patch) {
+  const run = stateWriteChain.catch(() => {}).then(() => writeStatePatch(patch));
+  stateWriteChain = run.catch(() => {});
+  return run;
+}
+
+async function writeStatePatch(patch) {
   const current = await getState();
   const next = { ...current, ...patch, settings: { ...current.settings, ...patch.settings } };
   const storedState = { ...next };
@@ -1494,12 +1508,22 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
           `${errorStack ? ` stack=${errorStack}` : ''}`
       );
       await flushLog();
-      console.error('Capture failed:', errorName, errorMessage, errorStack || error);
+      // A readback failure is Chrome failing to read the window, not a JShotz fault; it must not
+      // pile up in the extension's Errors page, but the user does need to know a step is missing.
+      const readbackFailure = isCaptureReadbackFailure(error);
+      if (readbackFailure) {
+        console.warn('Screenshot skipped:', errorMessage);
+      } else {
+        console.error('Capture failed:', errorName, errorMessage, errorStack || error);
+      }
       const state = await getState();
       await clearFullPageProgress(captureTarget.tabId ?? state.tabId);
       await setState({
         folderAccessNeeded: needsFolderReconnect(error),
-        lastError: `Capture failed: ${errorMessage}`
+        lastError: readbackFailure
+          ? 'A screenshot was skipped because Chrome could not read the tab image ("image readback failed"). ' +
+            'Keep the Chrome window visible (not minimized or covered), then repeat the step.'
+          : `Capture failed: ${errorMessage}`
       });
     })
     .finally(() => {
@@ -1561,7 +1585,28 @@ async function captureDevToolsAfterPopupCloses(state) {
 // "Failed to capture tab: image readback failed" is a transient compositor/GPU error - the frame
 // simply was not readable at that instant (mid-paint, tab backgrounded, GPU process recycling).
 // A short retry recovers it; without one, an otherwise valid screenshot is lost.
-const CAPTURE_RETRY_DELAYS_MS = [150, 400, 900];
+const CAPTURE_RETRY_DELAYS_MS = [150, 400, 900, 1500];
+
+function isCaptureReadbackFailure(error) {
+  return /image readback failed|failed to capture tab/i.test(String(error?.message || error || ''));
+}
+
+// captureVisibleTab reads the window's composited output, which fails while the window is covered,
+// minimized or the GPU is busy. The debugger screenshot renders the page itself, so it still works.
+async function captureTabViaDebugger(tabId) {
+  if (!HAS_DEBUGGER || !Number.isSafeInteger(tabId)) return null;
+  if (debuggerTabId !== null && debuggerTabId !== tabId) return null;
+  const wasAttached = debuggerTabId === tabId;
+  if (!(await attachDebugger(tabId))) return null;
+  try {
+    const result = await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', { format: 'png' });
+    return result?.data ? screenshotDataUrl(result.data, 'png') : null;
+  } catch {
+    return null;
+  } finally {
+    if (!wasAttached) await detachDebugger();
+  }
+}
 
 function isTabAccessDenied(error) {
   const message = String(error?.message || error || '');
@@ -1664,7 +1709,16 @@ async function grabPngDataUrl(captureRequest, tab) {
     );
   }
   logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-tab-capture`);
-  return captureVisibleTabWithRetry(tab.windowId);
+  try {
+    return await captureVisibleTabWithRetry(tab.windowId);
+  } catch (error) {
+    if (!isCaptureReadbackFailure(error)) throw error;
+    logLine(`CAPTURE_READBACK_FALLBACK #${captureRequest.requestSequence} error=${error.message}`);
+    const dataUrl = await captureTabViaDebugger(tab.id);
+    if (!dataUrl) throw error;
+    logLine(`GRAB_PNG #${captureRequest.requestSequence} source=debugger-fallback`);
+    return dataUrl;
+  }
 }
 
 async function markScreenUnavailable(message, diagnostics = null, reason = 'screen-unavailable') {
@@ -1677,7 +1731,9 @@ async function markScreenUnavailable(message, diagnostics = null, reason = 'scre
     screenShareStatus: activeScreenMode ? 'recovery-required' : state.screenShareStatus,
     screenShareId: null,
     screenDiagnostics,
-    lastError: activeScreenMode ? message : state.lastError
+    // Outside Screen mode there is nothing to report, and writing back the value read above could
+    // overwrite a message set by something else in the meantime.
+    ...(activeScreenMode ? { lastError: message } : {})
   });
   screenDiagnosticLog(reason, screenDiagnostics);
   logLine(`SCREEN_RECOVERY_REQUIRED reason=${reason} message=${message}`);
@@ -2061,16 +2117,120 @@ async function markDevToolsPresence(tabId, open) {
 }
 
 const devToolsAppliedByTab = new Map();
+// DevTools sessions (one per open) already considered for an automatic switch to Screen mode, so
+// a user who deliberately goes back to another mode is not switched again until DevTools reopens.
+const devToolsEvaluatedByTab = new Set();
+let autoScreenSwitchInFlight = false;
+
+// Screen evidence cannot fall back to tab pixels, and the share picker needs a real click. So the
+// switch is share-first: Tab capture continues untouched until a healthy share exists, then the
+// mode changes. Nothing is lost if the picker is ignored or cancelled.
+async function autoSwitchToScreenForDevTools(tabId) {
+  if (devToolsEvaluatedByTab.has(tabId) || autoScreenSwitchInFlight || !isDevToolsOpenForTab(tabId)) return;
+  const state = await getState();
+  // A tab that is not being recorded yet is considered once it becomes the recording tab.
+  if (!state.recording || state.tabId !== tabId) return;
+  devToolsEvaluatedByTab.add(tabId);
+  if (state.settings.captureMode === 'screen') return;
+
+  autoScreenSwitchInFlight = true;
+  const { sessionId } = state;
+  const generation = modeSwitchGeneration;
+  logLine(`DEVTOOLS_AUTO_SCREEN started from=${state.settings.captureMode}`);
+  void (async () => {
+    try {
+      // A healthy share kept from earlier (Screen mode, then DevTools closed) is reused as is, so
+      // closing and reopening DevTools does not ask for the screen again each time.
+      const current = await getState();
+      if (hasConfirmedScreenShare(current) && Number.isSafeInteger(current.screenWindowId)) {
+        settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('screen'));
+        await settingsUpdateChain;
+        logLine('DEVTOOLS_AUTO_SCREEN switched to=screen reusedShare=true');
+        return;
+      }
+      await ensureOffscreen();
+      const result = await openScreenWindow();
+      const latest = await getState();
+      const stale =
+        !latest.recording ||
+        latest.sessionId !== sessionId ||
+        generation !== modeSwitchGeneration ||
+        !isDevToolsOpenForTab(tabId);
+      if (result.ok && isHealthyScreenReady(result.screen) && !stale) {
+        const accepted = await acceptHealthyScreenShare(result.screen);
+        if (accepted.accepted) {
+          settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('screen'));
+          await settingsUpdateChain;
+          logLine('DEVTOOLS_AUTO_SCREEN switched to=screen');
+          return;
+        }
+      }
+      // Never close a helper that another path (e.g. the user picking Screen) now depends on.
+      if (latest.settings.captureMode !== 'screen') await closeScreenWindow();
+      if (latest.recording && latest.sessionId === sessionId && latest.settings.captureMode !== 'screen') {
+        logLine(`DEVTOOLS_AUTO_SCREEN not-switched reason=${result.error || (stale ? 'state-changed' : 'share-rejected')}`);
+        await setState({
+          lastError: 'DevTools was opened but screen sharing was not started, so JShotz is still ' +
+            'capturing in Tab mode. Choose Screen / window to switch.'
+        });
+      }
+    } catch (error) {
+      logLine(`DEVTOOLS_AUTO_SCREEN failed error=${error?.message || error}`);
+    } finally {
+      autoScreenSwitchInFlight = false;
+    }
+  })();
+}
+
+// DevTools closing ends Screen + DevTools capture, so recording continues in Tab mode instead of
+// leaving captures paused. The wait lets a brief reconnect (or a restarted service worker that has
+// not yet heard the next DevTools heartbeat) pass without flipping the mode.
+const DEVTOOLS_CLOSE_REVERT_GRACE_MS = 2500;
+const devToolsRevertTimersByTab = new Map();
+
+function cancelRevertToTab(tabId) {
+  clearTimeout(devToolsRevertTimersByTab.get(tabId));
+  devToolsRevertTimersByTab.delete(tabId);
+}
+
+function scheduleRevertToTab(tabId) {
+  if (devToolsRevertTimersByTab.has(tabId)) return;
+  devToolsRevertTimersByTab.set(tabId, setTimeout(() => {
+    devToolsRevertTimersByTab.delete(tabId);
+    revertToTabWhenDevToolsClosed(tabId).catch(console.error);
+  }, DEVTOOLS_CLOSE_REVERT_GRACE_MS));
+}
+
+async function revertToTabWhenDevToolsClosed(tabId) {
+  if (isDevToolsOpenForTab(tabId)) return;
+  const state = await getState();
+  if (!state.recording || state.tabId !== tabId || state.settings.captureMode !== 'screen') return;
+  logLine(`DEVTOOLS_AUTO_TAB closed shareConfirmed=${hasConfirmedScreenShare(state)}`);
+  // A confirmed share is kept (standby) for when DevTools reopens; one that was never confirmed has
+  // nothing worth keeping, and its picker window would only be in the way.
+  if (!hasConfirmedScreenShare(state)) await closeScreenWindow();
+  settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('tab'));
+  await settingsUpdateChain;
+}
 
 async function applyDevToolsPresence(tabId, open) {
+  if (open) {
+    cancelRevertToTab(tabId);
+    await autoSwitchToScreenForDevTools(tabId);
+  } else {
+    devToolsEvaluatedByTab.delete(tabId);
+  }
   const state = await getState();
+  if (!open && state.recording && state.tabId === tabId && state.settings.captureMode === 'screen') {
+    scheduleRevertToTab(tabId);
+  }
   if (!state.recording || state.tabId !== tabId || !state.settings.devToolsCaptureRequested) return;
   // Heartbeats arrive every second; only a real change may touch the helper, the log, or storage.
   const signature = `${open}:${state.settings.captureMode}:${state.screenShareStatus}:${state.sessionId}`;
   if (devToolsAppliedByTab.get(tabId) === signature) return;
   devToolsAppliedByTab.set(tabId, signature);
-  // The chosen capture source is explicit. DevTools opening or closing must never turn Screen
-  // mode into tab mode (or revive a failed share); doing so creates silent, incomplete evidence.
+  // A failed share is never revived by DevTools opening or closing. Closing DevTools ends Screen
+  // mode through revertToTabWhenDevToolsClosed once the grace period has passed.
   if (hasConfirmedScreenShare(state)) {
     await askScreen('SCREEN_SET_ACTIVE', { active: state.settings.captureMode === 'screen' });
   }
@@ -4009,11 +4169,17 @@ async function persistFullPageParts({
 // as a session grows. Write it once the queue has caught up, or periodically during a long burst,
 // rather than making every screenshot wait for it. Stop always writes a final one.
 const MANIFEST_CHECKPOINT_MAX_GAP_MS = 5000;
+const DOWNLOADS_MANIFEST_MAX_GAP_MS = 30000;
 const MANIFEST_FILENAME = 'flow-manifest.json';
 
 function shouldCheckpointManifest() {
   return pendingCaptureCount <= 1 ||
     Date.now() - lastManifestCheckpointAt >= MANIFEST_CHECKPOINT_MAX_GAP_MS;
+}
+
+function shouldCheckpointDownloadsManifest(sequence) {
+  return shouldQueueInterimOutput(sequence) ||
+    Date.now() - lastDownloadsManifestAt >= DOWNLOADS_MANIFEST_MAX_GAP_MS;
 }
 
 async function checkpointManifestMetadata(state, entries) {
@@ -4058,6 +4224,13 @@ async function writeDownloadsManifestFile(state, manifest, { keepDownloadRecord 
   return { downloadId, downloadState };
 }
 
+// A finished recording that was saved to Downloads keeps its manifest there too.
+function manifestLivesInDownloads(state) {
+  if (state.recording) return !hasSelectedCaptureFolder(state);
+  const evidence = completedEvidenceFor(state);
+  return Boolean(evidence) && !evidence.outputFolderName;
+}
+
 function queueDownloadsManifestCheckpoint() {
   if (downloadsManifestQueued) return manifestWriteChain;
   downloadsManifestQueued = true;
@@ -4066,14 +4239,16 @@ function queueDownloadsManifestCheckpoint() {
     .then(async () => {
       downloadsManifestQueued = false;
       const state = await getState();
-      if (!state.recording || hasSelectedCaptureFolder(state)) return;
+      if (!manifestLivesInDownloads(state)) return;
       const screenshots = state.captures
         .filter((capture) => capture.filename)
         .map(manifestEntry)
         .sort(compareCaptureFlow);
+      const evidence = completedEvidenceFor(state);
       await writeDownloadsManifestFile(state, {
         sessionId: state.sessionId,
         ...(await checkpointManifestMetadata(state, screenshots)),
+        ...(state.recording ? {} : { endedAt: evidence?.completedAt || new Date().toISOString() }),
         screenshotCount: screenshots.length,
         screenshots
       });
@@ -4096,6 +4271,7 @@ async function writeInitialManifest(state, entries = []) {
         await checkpointManifestMetadata(state, entries)
       );
     } else {
+      lastDownloadsManifestAt = Date.now();
       await queueDownloadsManifestCheckpoint();
     }
     logLine(`MANIFEST_INITIAL session=${state.sessionId}`);
@@ -4235,6 +4411,7 @@ async function persistCapture({
       url,
       time: `${stampText(actionOccurredAt)}  |  ${reason}${label ? ` "${label}"` : ''}  |  ${mode} mode`,
       action: `${reason}${label ? ` "${label}"` : ''}`,
+      mode,
       actionAt: actionOccurredAt.toISOString(),
       ...(orderAt ? { orderAt: new Date(orderAt).toISOString() } : {}),
       requestSequence,
@@ -4262,17 +4439,20 @@ async function persistCapture({
     ...(Number.isSafeInteger(pngDownloadId) ? { downloadId: pngDownloadId } : {})
   };
 
+  // Re-read the list: a screenshot deleted while this capture was being processed must stay deleted.
+  const baseCaptures = (await getState()).captures;
+
   if (entry.filename && savesToSelectedFolder(state) && shouldCheckpointManifest()) {
     try {
       lastManifestCheckpointAt = Date.now();
-      const checkpointEntries = [...state.captures, entry];
+      const checkpointEntries = [...baseCaptures, entry];
       await writeCaptureFolderManifest(
         await writableSelectedCaptureFolder(state),
         state.sessionId,
         checkpointEntries,
         {
           ...(await checkpointManifestMetadata(state, checkpointEntries)),
-          startedAt: state.captures[0]?.actionAt || entry.actionAt
+          startedAt: checkpointEntries[0]?.actionAt || entry.actionAt
         }
       );
     } catch (error) {
@@ -4282,16 +4462,15 @@ async function persistCapture({
 
   const next = await setState({
     sequence,
-    captures: [...state.captures, entry].slice(-300),
+    captures: [...(await getState()).captures, entry].slice(-300),
     lastError: null
   });
-  if (entry.filename && !hasSelectedCaptureFolder(state)) {
-    const checkpoint = queueDownloadsManifestCheckpoint();
-    // Same pacing as folder mode: wait for it once the queue has caught up, not during a burst.
-    if (shouldCheckpointManifest()) {
-      lastManifestCheckpointAt = Date.now();
-      await checkpoint;
-    }
+  // Every Downloads-mode checkpoint is a real browser download, and on a managed machine each one
+  // goes through the OS download/antivirus pipeline. Folder mode writes files directly and stays
+  // per-capture; here the manifest follows the interim-PDF cadence, or every 30 seconds at most.
+  if (entry.filename && !hasSelectedCaptureFolder(state) && shouldCheckpointDownloadsManifest(sequence)) {
+    lastDownloadsManifestAt = Date.now();
+    await queueDownloadsManifestCheckpoint();
   }
   await updateBadge(next);
   logLine(
@@ -4567,6 +4746,178 @@ async function setCaptureNote(sessionId, sequence, value) {
   return setState({ captures, lastError: null });
 }
 
+/* ------------------------------------------------------ deleting screenshots */
+
+// A capture saved to a selected folder has a bare filename; one saved to Downloads (or that fell
+// back to it) carries the Jshotz/<session>/ path.
+const isFolderCapture = (capture) => Boolean(capture?.filename) && !/[\\/]/.test(capture.filename);
+
+async function removeFolderFileStrict(directoryHandle, name) {
+  try {
+    await directoryHandle.removeEntry(name);
+  } catch (error) {
+    if (!missingFolderFile(error)) throw normalizeFolderAccessError(error);
+  }
+}
+
+// Chrome erases screenshot download records when a recording stops, and removeFile needs a record.
+// Without one, the same path is overwritten with an empty download, whose record can then be used
+// to delete the file.
+async function removeScreenshotDownload(capture) {
+  if (Number.isSafeInteger(capture.downloadId)) {
+    try {
+      await chrome.downloads.removeFile(capture.downloadId);
+      await chrome.downloads.erase({ id: capture.downloadId }).catch(() => {});
+      return true;
+    } catch {}
+  }
+  try {
+    const downloadId = await downloadWithHiddenUi({
+      url: 'data:application/octet-stream;base64,AA==',
+      filename: capture.filename,
+      saveAs: false,
+      conflictAction: 'overwrite'
+    });
+    await waitForDownloadCompletion(downloadId);
+    await chrome.downloads.removeFile(downloadId);
+    await chrome.downloads.erase({ id: downloadId }).catch(() => {});
+    return true;
+  } catch (error) {
+    logLine(`DELETE_CAPTURE_FILE_FAILED file=${capture.filename} error=${error?.message || error}`);
+    return false;
+  }
+}
+
+let captureDeleteChain = Promise.resolve();
+
+function deleteCaptures(sessionId, sequences) {
+  const run = captureDeleteChain.catch(() => {}).then(() => deleteCapturesNow(sessionId, sequences));
+  captureDeleteChain = run.catch(() => {});
+  return run;
+}
+
+// Removes screenshots from the capture list, the stored frames (which feed every PDF/Word output),
+// the saved image files, the interim PDF and flow-manifest.json together, so the final output can
+// never pair a heading with the wrong screen or list a screenshot that no longer exists.
+async function deleteCapturesNow(sessionId, sequences) {
+  const state = await getState();
+  const evidence = completedEvidenceFor(state);
+  if ((!state.recording && !evidence) || sessionId !== state.sessionId) return state;
+
+  const wanted = new Set(normalizeSequenceList(sequences));
+  const targets = state.captures.filter((capture) => wanted.has(capture.sequence));
+  if (!targets.length) return setState({ lastError: 'The selected screenshots are no longer available.' });
+
+  const folderName = state.recording ? state.outputFolder?.name || null : evidence.outputFolderName || null;
+  let directory = null;
+  if (folderName) {
+    try {
+      directory = state.recording
+        ? await writableSelectedCaptureFolder(state)
+        : await writableCompletedEvidenceFolder(evidence);
+    } catch (error) {
+      return setState({ lastError: `Could not delete screenshots: ${normalizeFolderAccessError(error).message}` });
+    }
+  }
+
+  const removed = [];
+  const leftoverFiles = [];
+  let failure = null;
+  const needsDownloads = targets.some((capture) => capture.filename && !isFolderCapture(capture));
+  if (needsDownloads) await setDownloadUi(false);
+  try {
+    for (const capture of targets) {
+      if (!capture.filename) {
+        removed.push(capture);
+      } else if (isFolderCapture(capture)) {
+        if (!directory) {
+          failure = new Error('The capture folder is not available. Reconnect it and try again.');
+          break;
+        }
+        try {
+          await removeFolderFileStrict(directory, capture.filename);
+          removed.push(capture);
+        } catch (error) {
+          failure = error;
+          break;
+        }
+      } else {
+        if (!(await removeScreenshotDownload(capture))) leftoverFiles.push(capture.filename);
+        removed.push(capture);
+      }
+    }
+
+    if (!removed.length) {
+      return setState({ lastError: `Could not delete screenshots: ${failure?.message || 'unknown error'}` });
+    }
+
+    const removedSequences = new Set(removed.map((capture) => capture.sequence));
+    const removedFilenames = removed.map((capture) => capture.filename).filter(Boolean);
+    const removedDownloadIds = new Set(removed.map((capture) => capture.downloadId).filter(Number.isSafeInteger));
+    await deleteFrames(removedSequences);
+
+    const latest = await getState();
+    const remaining = latest.captures.filter((capture) => !removedSequences.has(capture.sequence));
+    // The checkboxes were only used to choose what to delete, so everything left is included again;
+    // otherwise Save would stay blocked with nothing selected.
+    const excluded = [];
+    await chrome.storage.local.set({
+      [PDF_EXCLUSIONS_KEY]: { sessionId: latest.sessionId, sequences: excluded }
+    });
+    lastRawCaptureHash = '';
+    let next = await setState({
+      captures: remaining,
+      downloadIds: latest.downloadIds.filter((id) => !removedDownloadIds.has(id)),
+      folderWrittenFiles: latest.folderWrittenFiles.filter((name) => !removedFilenames.includes(name)),
+      ...(evidence
+        ? { completedEvidence: remaining.length ? { ...evidence, captureCount: remaining.length } : null }
+        : {}),
+      lastError: null
+    });
+    logLine(
+      `CAPTURES_DELETED count=${removed.length} sequences=${[...removedSequences].join(',')} remaining=${remaining.length}`
+    );
+
+    let manifestError = null;
+    try {
+      if (directory) {
+        await removeCaptureFolderManifestEntries(directory, removedFilenames, { debugLog: await readDebugLog() });
+      } else if (manifestLivesInDownloads(next)) {
+        await queueDownloadsManifestCheckpoint();
+      }
+    } catch (error) {
+      manifestError = error;
+      logLine(`DELETE_MANIFEST_FAILED error=${error?.message || error}`);
+    }
+
+    // The interim PDF still shows the deleted pages; rebuild it, or drop it if nothing is left.
+    const interim = next.interimOutput;
+    if (interim) {
+      try {
+        if (next.recording && remaining.length) {
+          next = await setState({ interimOutput: { ...interim, captureSequence: 0 } });
+          void queueInterimOutput(next.sessionId, next.sequence);
+        } else if (await removeInterimOutput(next, interim, directory)) {
+          next = await setState({ interimOutput: null, interimOutputError: null });
+        }
+      } catch (error) {
+        next = await setState({ interimOutputError: `Could not update the interim PDF: ${error.message}` });
+      }
+    }
+
+    const problems = [
+      failure && `Stopped early: ${failure.message}`,
+      manifestError && `The manifest could not be updated: ${manifestError.message}`,
+      leftoverFiles.length &&
+        `${leftoverFiles.length} image file(s) could not be removed from Downloads and must be deleted manually.`
+    ].filter(Boolean);
+    next = await setState({ lastError: problems.length ? problems.join(' ') : null });
+    return { ...next, deletedCount: removed.length };
+  } finally {
+    if (needsDownloads && !state.recording) await setDownloadUi(true);
+  }
+}
+
 function outputPages(frames) {
   return frames.map((frame) => {
     const jpeg = base64ToBytes(frame.base64);
@@ -4574,9 +4925,8 @@ function outputPages(frames) {
     return {
       title: frame.title,
       note: frame.note,
-      url: frame.url || '(URL not recorded)',
-      time: frame.time || '(time not recorded)',
       apiRows: frame.apiRows || [],
+      ...pageFieldsFor(frame),
       width: frame.width,
       height: frame.height,
       jpeg
@@ -5015,6 +5365,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   apiQueue = [];
   lastRawCaptureHash = '';
   lastManifestCheckpointAt = 0;
+  lastDownloadsManifestAt = 0;
   lastTabTitles.clear();
   pendingUserActionCaptures.clear();
   pendingNavigationTabIds.clear();
@@ -5022,6 +5373,9 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
 
   const merged = { ...defaultState.settings, ...(await getState()).settings, ...settings };
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  // DevTools already open when recording starts was weighed in the mode the user chose (the popup
+  // preselects Screen); only a DevTools that opens later should trigger an automatic switch.
+  if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
   merged.captureApi = merged.captureMode === 'api';
   let screenShare = null;
 
@@ -5128,12 +5482,15 @@ async function restoreFolderFrames(captures) {
       dataUrl = null;
     }
 
+    const restoredAt = new Date(entry.actionAt || entry.capturedAt);
     await storeFrame({
       sequence: entry.sequence,
       title: entry.title,
       note: entry.note || '',
       url: entry.url,
-      time: `${entry.actionAt || entry.capturedAt}  |  ${entry.reason}  |  resumed folder`,
+      time: `${stampText(Number.isNaN(restoredAt.getTime()) ? new Date() : restoredAt)}  |  ${entry.reason}  |  folder mode`,
+      action: entry.reason,
+      mode: 'folder',
       actionAt: entry.actionAt || entry.capturedAt,
       requestSequence: entry.requestSequence || entry.sequence,
       apiRows: [],
@@ -5258,6 +5615,7 @@ async function resumeRecordingFromFolder(tab, settings) {
     savePdf: true
   };
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
   merged.captureApi = merged.captureMode === 'api';
   let screenShare = null;
   let restoredFrames;
@@ -6104,6 +6462,9 @@ async function adoptActiveTab(tabId) {
   const next = await setState({ tabId, windowId: tab.windowId });
   if (next.settings.devToolsCaptureRequested) {
     await applyDevToolsPresence(tabId, isDevToolsOpenForTab(tabId));
+  } else {
+    // DevTools may already be open on the tab being switched to.
+    await autoSwitchToScreenForDevTools(tabId);
   }
 }
 
@@ -6514,6 +6875,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
       }
 
+      case 'DETACH_CAPTURE_FOLDER': {
+        const state = await getState();
+        // A folder in use, or one the finished recording still needs for "Generate evidences",
+        // must stay attached; the popup only forgets a folder that nothing depends on.
+        if (state.recording || completedEvidenceFor(state)?.outputFolderName) {
+          sendResponse(state);
+          break;
+        }
+        logLine('CAPTURE_FOLDER_DETACHED');
+        sendResponse(await setState({ pendingResumeFolder: null, lastError: null }));
+        break;
+      }
+
       case 'RECONNECT_CAPTURE_FOLDER':
         try {
           sendResponse(await reconnectCaptureFolder());
@@ -6587,6 +6961,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(await setCaptureNote(message.sessionId, message.sequence, message.note));
         } catch (error) {
           sendResponse(await setState({ lastError: error.message }));
+        }
+        break;
+
+      case 'DELETE_CAPTURES':
+        try {
+          sendResponse(await deleteCaptures(message.sessionId, message.sequences));
+        } catch (error) {
+          sendResponse(await setState({ lastError: `Could not delete screenshots: ${error.message}` }));
         }
         break;
 

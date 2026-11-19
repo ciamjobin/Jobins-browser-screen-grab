@@ -16,6 +16,7 @@ async function runExporter(search, frames = [
 ]) {
   const sourcePath = new URL('../flow-screenshot-extension/exporter.js', import.meta.url);
   const source = await readFile(sourcePath, 'utf8');
+  const pageFieldsSource = await readFile(new URL('../flow-screenshot-extension/page-fields.js', import.meta.url), 'utf8');
   const executable = source
     .replace(
       /import \{ buildDocx \} from '\.\/docx\.js';\s*/,
@@ -24,6 +25,10 @@ async function runExporter(search, frames = [
     .replace(
       /import \{ buildPdf \} from '\.\/pdf\.js';\s*/,
       "const buildPdf = (pages) => { recordBuiltPages('pdf', pages); return new Uint8Array([0, 1, 2, 3]); };\n"
+    )
+    .replace(
+      /import \{ pageFieldsFor \} from '\.\/page-fields\.js';\s*/,
+      () => pageFieldsSource.replace(/^export /gm, '') + '\n'
     )
     .replace(
       /import \{ getFrames \} from '\.\/evidence-store\.js';\s*/,

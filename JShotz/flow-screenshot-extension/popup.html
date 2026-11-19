@@ -145,16 +145,35 @@
       </div>
     </div>
 
+    <div class="capture-folder" id="captureFolder">
+      <p class="capture-folder-line">
+        <span class="capture-folder-label">Capture folder:</span>
+        <strong id="captureFolderName">None</strong>
+      </p>
+      <p id="captureFolderHint" class="note"></p>
+    </div>
     <div class="actions later-pdf">
       <button id="resumeCaptureFromFolder">Resume capture from folder</button>
+      <button id="detachCaptureFolder" hidden>Detach folder</button>
     </div>
 
     <div class="selection-heading">
       <h2>Screenshots</h2>
-      <label class="select-all">
-        <input id="selectAllCaptures" type="checkbox" checked />
-        <span>Select all</span>
-      </label>
+      <div class="selection-actions">
+        <button id="deleteCaptures" type="button" class="danger small" disabled
+          title="Delete the checked screenshots">Delete</button>
+        <label class="select-all">
+          <input id="selectAllCaptures" type="checkbox" checked />
+          <span>Select all</span>
+        </label>
+      </div>
+    </div>
+    <div class="confirm" id="deleteCapturesConfirm" hidden>
+      <p id="deleteCapturesMessage"></p>
+      <div class="actions">
+        <button id="deleteCapturesYes" class="danger">Yes, delete</button>
+        <button id="deleteCapturesNo">No, keep them</button>
+      </div>
     </div>
     <p id="captureSelectionSummary" class="selection-summary"></p>
     <ul id="captureList" class="captures">
