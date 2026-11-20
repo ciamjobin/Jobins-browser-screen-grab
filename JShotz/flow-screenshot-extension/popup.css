@@ -289,7 +289,8 @@ button.small {
   color: #7a5a20;
 }
 
-#keepNo {
+#keepNo,
+#stopCancel {
   grid-column: 1 / -1;
 }
 
@@ -586,12 +587,15 @@ button.danger:hover:not(:disabled) {
   color: #52606d;
 }
 
+.capture-folder-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .capture-folder-line strong {
   min-width: 0;
-  overflow: hidden;
   color: #1f2933;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .capture-folder .note {

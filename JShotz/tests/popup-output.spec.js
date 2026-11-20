@@ -196,6 +196,12 @@ async function openPopup(
         getManifest: () => ({ version: '3.14.3' }),
         sendMessage: async (message) => {
           window.__popupMessages.push(message);
+          if (message.type === 'EXPORT_SESSION_LOGS') {
+            return {
+              ok: true, sessionCount: 2, filename: 'Jshotz/diagnostics/JShotz-session-logs.json',
+              warning: currentState.diagnosticLogError || null
+            };
+          }
           if (message.type === 'CHECK_SESSION_FOLDER') {
             const folderName = sanitizeFolderName(message.sessionFolderName);
             return {
@@ -685,12 +691,101 @@ test('starting a fresh Downloads recording forgets a remembered folder from an e
   await expect(page.locator('#captureFolderName')).toHaveText('Old flow folder');
 
   await page.getByRole('button', { name: 'Start new recording' }).click();
+  await page.locator('#sessionFolderName').fill('Regadmin Deactivation');
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
 
   expect(await page.evaluate(() => window.__folderCleared)).toBe(true);
-  await expect(page.locator('#captureFolderName')).toContainText('None');
-  await expect(page.locator('#captureFolderHint')).toContainText('Saving to Downloads');
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
+  await expect(page.locator('#captureFolderName')).toHaveAttribute('title', 'Downloads/Jshotz/Regadmin_Deactivation');
+  await expect(page.locator('#captureFolderHint')).toContainText('retained for crash recovery');
+
+  await page.getByRole('button', { name: 'Pause recording', exact: true }).click();
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
+});
+
+test('refreshes the Downloads destination when a recording is reopened or its session changes', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState,
+    outputFolder: null,
+    sessionFolderName: 'Regadmin_Deactivation'
+  }, null, [], 'Stale folder');
+
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
+  await page.evaluate(() => window.__updatePopupState({
+    sessionId: 'session_next', sessionFolderName: 'Next_custom_flow'
+  }));
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Next_custom_flow');
+
+  await page.evaluate(() => window.__updatePopupState({ sessionFolderName: null }));
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/session_next');
+});
+
+test('wraps the full capture folder path without clipping long folder names', async ({ page }) => {
+  const folderName = 'Regadmin_Deactivation_'.repeat(5).slice(0, 100);
+  await openPopup(page, {
+    ...reconnectedFolderState, outputFolder: null, sessionFolderName: folderName
+  });
+  const name = page.locator('#captureFolderName');
+  await expect(name).toHaveText(`Downloads/Jshotz/${folderName}`);
+  const layout = await name.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const parent = element.parentElement;
+    const label = parent.querySelector('.capture-folder-label');
+    const labelRange = document.createRange();
+    labelRange.selectNodeContents(label);
+    return {
+      lines: range.getClientRects().length,
+      labelLines: labelRange.getClientRects().length,
+      width: element.clientWidth,
+      fullWidth: element.scrollWidth,
+      height: element.clientHeight,
+      fullHeight: element.scrollHeight,
+      right: element.getBoundingClientRect().right,
+      containerRight: parent.getBoundingClientRect().right
+    };
+  });
+  expect(layout.lines).toBeGreaterThan(1);
+  expect(layout.labelLines).toBe(1);
+  expect(layout.fullWidth).toBeLessThanOrEqual(layout.width + 1);
+  expect(layout.fullHeight).toBeLessThanOrEqual(layout.height + 1);
+  expect(layout.right).toBeLessThanOrEqual(layout.containerRight + 1);
+});
+
+test('keeps the saved Downloads destination visible after recording stops', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState,
+    outputFolder: null,
+    sessionFolderName: 'Regadmin_Deactivation'
+  });
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
+
+  await page.evaluate(() => window.__updatePopupState({
+    recording: false,
+    completedEvidence: {
+      sessionId: 'session_reconnected',
+      captureCount: 1,
+      outputFolderName: null,
+      downloadDirectory: 'Jshotz/Regadmin_Deactivation'
+    }
+  }));
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
+  await expect(page.locator('#captureFolderHint')).toContainText('Generate evidences writes here');
+
+  await page.evaluate(() => window.__updatePopupState({ sessionId: 'session_unrelated' }));
+  await expect(page.locator('#captureFolderName')).toHaveText('None');
+});
+
+test('names the temporary Downloads destination when the selected capture folder needs reconnecting', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState,
+    sessionFolderName: 'Regadmin_Deactivation',
+    folderAccessNeeded: true
+  });
+  await expect(page.locator('#captureFolderName')).toHaveText('Recovered captures');
+  await expect(page.locator('#captureFolderHint')).toContainText('Downloads/Jshotz/Regadmin_Deactivation');
+  await expect(page.getByRole('button', { name: 'Reconnect capture folder' })).toBeEnabled();
 });
 
 test('keeps the folder a finished recording still needs and says which folder to choose', async ({ page }) => {
@@ -783,6 +878,19 @@ test('shows evidence generation for a populated folder reattached after a stop',
   await expect(page.getByRole('button', { name: 'Generate evidences' })).toBeEnabled();
 });
 
+test('exports session diagnostics and displays persistence warnings', async ({ page }) => {
+  await openPopup(page, {
+    ...completedEvidenceState, diagnosticLogError: 'Diagnostic logging failed: storage quota exceeded'
+  });
+  await expect(page.locator('#diagnosticLogWarning')).toHaveText('Diagnostic logging failed: storage quota exceeded');
+  await page.getByRole('button', { name: 'Export diagnostic logs' }).click();
+  await expect.poll(() => page.evaluate(() =>
+    window.__popupMessages.some(({ type }) => type === 'EXPORT_SESSION_LOGS')
+  )).toBe(true);
+  await expect(page.locator('#toast')).toContainText('Diagnostic logging failed');
+  await expect(page.getByRole('button', { name: 'Export diagnostic logs' })).toBeEnabled();
+});
+
 test('shows browser-restart interruption status with retained evidence', async ({ page }) => {
   await openPopup(page, interruptedEvidenceState);
 
@@ -792,6 +900,42 @@ test('shows browser-restart interruption status with retained evidence', async (
   await expect(page.getByRole('button', { name: 'Start new recording' })).toBeEnabled();
   await expect(page.locator('#pauseResume')).toBeHidden();
   await expect(page.getByRole('button', { name: 'Generate evidences' })).toBeVisible();
+});
+
+test('continues a crash-interrupted Downloads recording in its original folder without a picker', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.showDirectoryPicker = async () => {
+      window.__pickerOpened = true;
+      throw new DOMException('Picker should not open', 'AbortError');
+    };
+  });
+  await openPopup(page, {
+    ...interruptedEvidenceState,
+    outputFolder: null,
+    interimOutput: null,
+    completedEvidence: { ...interruptedEvidenceState.completedEvidence, outputFolderName: null },
+    interruptedRecording: {
+      ...interruptedEvidenceState.interruptedRecording,
+      resumeTarget: {
+        sessionId: 'session_reconnected',
+        destination: 'downloads',
+        outputFolderName: null,
+        downloadDirectory: 'Jshotz/Auth_flow_life'
+      }
+    }
+  });
+
+  await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Auth_flow_life');
+  await expect(page.locator('#status')).toContainText('click Continue recording to resume in the same folder');
+  await page.getByRole('button', { name: 'Continue recording' }).click();
+
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
+  const { resumeMessage, pickerOpened } = await page.evaluate(() => ({
+    resumeMessage: window.__popupMessages.find((message) => message.type === 'RESUME_FROM_FOLDER'),
+    pickerOpened: Boolean(window.__pickerOpened)
+  }));
+  expect(resumeMessage).toBeTruthy();
+  expect(pickerOpened).toBe(false);
 });
 
 test('requires an available mode when the saved Screen preference is unavailable', async ({ page }) => {
@@ -928,6 +1072,28 @@ test('refreshes the buffered screenshot count while stop drains pending captures
   await expect(page.locator('#status')).toHaveText('The document is being created. Please wait...');
   await page.evaluate(() => window.__resolveStop());
   await expect(page.getByRole('button', { name: 'Start new recording' })).toBeVisible();
+});
+
+test('cancel on the stop prompt keeps recording without stopping', async ({ page }) => {
+  await openPopup(page, { ...reconnectedFolderState, outputFolder: null });
+
+  await page.getByRole('button', { name: 'Stop recording' }).click();
+  await expect(page.getByRole('button', { name: 'Yes, keep' })).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel – continue recording' }).click();
+
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Pause recording' })).toBeVisible();
+  const stopMessage = await page.evaluate(() =>
+    window.__popupMessages.find((message) => message.type === 'STOP')
+  );
+  expect(stopMessage).toBeFalsy();
+
+  await page.getByRole('button', { name: 'Stop recording' }).click();
+  await expect(page.getByRole('button', { name: 'Yes, keep' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeEnabled();
 });
 
 test('continues with an attached folder and restores the normal stop choices', async ({ page }) => {

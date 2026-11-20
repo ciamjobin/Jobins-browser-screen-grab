@@ -96,6 +96,7 @@
           <button id="keepYes" class="primary">Yes, keep</button>
           <button id="keepWithoutPdf">Stop without document</button>
           <button id="keepNo" class="danger">No, delete all</button>
+          <button id="stopCancel">Cancel – continue recording</button>
         </div>
       </div>
       <button id="pauseResume" hidden>Pause recording</button>
@@ -156,6 +157,11 @@
       <button id="resumeCaptureFromFolder">Resume capture from folder</button>
       <button id="detachCaptureFolder" hidden>Detach folder</button>
     </div>
+    <div class="actions later-pdf">
+      <button id="exportSessionLogs">Export diagnostic logs</button>
+    </div>
+    <p class="note">Logs retain the latest 20 sessions. Warning/error messages may contain application data; review before sharing.</p>
+    <p id="diagnosticLogWarning" class="note" role="alert" hidden></p>
 
     <div class="selection-heading">
       <h2>Screenshots</h2>

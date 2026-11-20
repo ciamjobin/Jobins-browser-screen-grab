@@ -59,6 +59,8 @@ const captureFolderNameEl = document.getElementById('captureFolderName');
 const captureFolderHintEl = document.getElementById('captureFolderHint');
 const completedEvidenceActionsEl = document.getElementById('completedEvidenceActions');
 const generateEvidenceEl = document.getElementById('generateEvidence');
+const exportSessionLogsEl = document.getElementById('exportSessionLogs');
+const diagnosticLogWarningEl = document.getElementById('diagnosticLogWarning');
 const extensionOnlyButtons = [...document.querySelectorAll('button')];
 const CAPTURE_LIST_PAGE_SIZE = 50;
 
@@ -351,22 +353,50 @@ async function beginRecording(sessionFolderName) {
   return Boolean(started.recording);
 }
 
+// The recording a browser crash or restart ended, if Continue recording can resume it in place.
+function interruptedResumeTarget(state) {
+  const interrupted = state?.interruptedRecording;
+  if (state?.recording || !state?.sessionId || interrupted?.sessionId !== state.sessionId) return null;
+  return interrupted.resumeTarget || null;
+}
+
 async function continueFromAttachedFolder() {
   if (!requireAvailableCaptureMode()) return false;
+  const interruptedTarget = interruptedResumeTarget(renderedState);
+  const originalFolderName = interruptedTarget?.destination === 'selected-folder'
+    ? interruptedTarget.outputFolderName
+    : null;
+  if (interruptedTarget && !originalFolderName) {
+    // A Downloads session continues in its own Downloads/Jshotz folder; no folder is chosen.
+    return sendContinueRecording(null);
+  }
   // The saved folder handle loads asynchronously when the popup opens; a quick click must wait for
   // it rather than asking the user to pick the folder again.
   if (selectedCaptureFolderHandle?.kind !== 'directory') await preloadSelectedCaptureFolder();
   const directoryHandle = selectedCaptureFolderHandle;
+  if (originalFolderName && directoryHandle?.name !== originalFolderName) {
+    showToast(`Choose the original "${originalFolderName}" folder to continue the interrupted recording.`);
+    const selectedFolder = await selectResumeCaptureFolder();
+    if (!selectedFolder) return false;
+    if (selectedFolder.name !== originalFolderName) {
+      showToast(`That is not "${originalFolderName}". Choose the original capture folder to continue.`, 'error');
+      return false;
+    }
+    return continueFromAttachedFolder();
+  }
   if (directoryHandle?.kind !== 'directory') {
     showToast('Choose the folder containing earlier screenshots to continue.');
     const selectedFolder = await selectResumeCaptureFolder();
     if (!selectedFolder) return false;
     return continueFromAttachedFolder();
   }
+  return sendContinueRecording(directoryHandle);
+}
 
+async function sendContinueRecording(directoryHandle) {
   continueRecordingEl.disabled = true;
   try {
-    await renewSelectedCaptureFolderWritePermission(directoryHandle.name);
+    if (directoryHandle) await renewSelectedCaptureFolderWritePermission(directoryHandle.name);
     const resumed = await send('RESUME_FROM_FOLDER', { settings: readSettings() });
     awaitingChoice = false;
     captureSelectionSessionId = null;
@@ -665,18 +695,35 @@ function screenRecoveryMessage(state) {
 // it is always spelled out instead of being attached silently.
 function describeCaptureFolder(state) {
   const savedName = selectedCaptureFolderHandle?.kind === 'directory' ? selectedCaptureFolderHandle.name : null;
+  const downloadsFolder = `Downloads/Jshotz/${state?.sessionFolderName || state?.sessionId || ''}`;
   if (state?.recording) {
     if (state.outputFolder?.name) {
       return {
         name: state.outputFolder.name,
         hint: state.folderAccessNeeded
-          ? 'Permission is needed again. New screenshots are saved in Downloads until you reconnect.'
+          ? `Permission is needed again. New screenshots are saved in ${downloadsFolder} until you reconnect.`
           : 'New screenshots are being saved in this folder.'
       };
     }
     return {
-      name: 'None (browser downloads)',
-      hint: `Saving to Downloads/Jshotz/${state.sessionFolderName || state.sessionId || ''}`.trim()
+      name: downloadsFolder,
+      hint: 'Browser download destination for this session; retained for crash recovery.'
+    };
+  }
+
+  const interruptedTarget = interruptedResumeTarget(state);
+  if (interruptedTarget?.destination === 'downloads') {
+    return {
+      name: `Downloads/${interruptedTarget.downloadDirectory || `Jshotz/${state.sessionFolderName || state.sessionId}`}`,
+      hint: 'Interrupted recording. Continue recording resumes it in this folder with the next screenshot number.'
+    };
+  }
+  if (interruptedTarget?.outputFolderName) {
+    return {
+      name: interruptedTarget.outputFolderName,
+      hint: savedName === interruptedTarget.outputFolderName
+        ? 'Interrupted recording. Continue recording resumes it in this folder with the next screenshot number.'
+        : `Interrupted recording. Continue recording asks you to choose "${interruptedTarget.outputFolderName}" again, then resumes there.`
     };
   }
 
@@ -694,6 +741,12 @@ function describeCaptureFolder(state) {
       hint: finishedFolder
         ? 'Holds the finished screenshots; Generate evidences writes here.'
         : 'Continue recording resumes this folder. Choose a different folder or detach it to stop using it.'
+    };
+  }
+  if (hasCompletedEvidence(state) && state.completedEvidence.downloadDirectory) {
+    return {
+      name: `Downloads/${state.completedEvidence.downloadDirectory}`,
+      hint: 'Holds the finished screenshots; Generate evidences writes here.'
     };
   }
   return {
@@ -753,7 +806,7 @@ function interruptedRecordingMessage(state) {
     return `Recording ended after the browser restarted. Interim backup includes ${interimCount} screenshot(s).`;
   }
   return captureCount
-    ? `Recording ended after the browser restarted. ${captureCount} screenshot(s) remain available for evidence.`
+    ? `Recording ended after the browser restarted. ${captureCount} screenshot(s) are kept; click Continue recording to resume in the same folder.`
     : 'Recording ended after the browser restarted.';
 }
 
@@ -795,6 +848,8 @@ function renderMemoryStatus(state) {
 
 function render(state) {
   renderedState = state ?? null;
+  diagnosticLogWarningEl.hidden = !state?.diagnosticLogError;
+  diagnosticLogWarningEl.textContent = state?.diagnosticLogError || '';
   const sessionRecording = Boolean(state?.recording);
   const recordingElsewhere = sessionRecording && Boolean(state?.recordingElsewhere);
   const recording = sessionRecording && !recordingElsewhere;
@@ -969,6 +1024,20 @@ toggleEl.addEventListener('click', async () => {
 
 continueRecordingEl.addEventListener('click', () => {
   continueFromAttachedFolder().catch(showRuntimeError);
+});
+
+exportSessionLogsEl.addEventListener('click', async () => {
+  exportSessionLogsEl.disabled = true;
+  try {
+    const result = await send('EXPORT_SESSION_LOGS');
+    if (result.error) throw new Error(result.error);
+    showToast(result.warning || `Exported logs for ${result.sessionCount} session(s) to Downloads/${result.filename}.`,
+      result.warning ? 'error' : undefined);
+  } catch (error) {
+    showActionError('Could not export diagnostic logs', error);
+  } finally {
+    exportSessionLogsEl.disabled = standalonePopup;
+  }
 });
 
 reopenScreenShareEl.addEventListener('click', async () => {
@@ -1304,6 +1373,25 @@ document.getElementById('keepYes').addEventListener('click', async () => {
 document.getElementById('keepNo').addEventListener('click', () => {
   confirmEl.hidden = true;
   deleteConfirmEl.hidden = false;
+});
+
+function cancelStopChoice() {
+  confirmEl.hidden = true;
+  deleteConfirmEl.hidden = true;
+  awaitingChoice = false;
+  mainActionsEl.classList.remove('awaiting-stop-choice');
+  toggleEl.disabled = false;
+  send('RECORDER_ACTIVITY', { activity: 'stop-cancelled' }).catch(showRuntimeError);
+  refresh();
+  toggleEl.focus();
+}
+
+document.getElementById('stopCancel').addEventListener('click', cancelStopChoice);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !confirmEl.hidden && !stoppingRecording) {
+    event.preventDefault();
+    cancelStopChoice();
+  }
 });
 document.getElementById('filenameCancel').addEventListener('click', () => {
   filenamePromptEl.hidden = true;

@@ -8,15 +8,21 @@ export const FRAMES_KEY = 'flowRecorderFrames';
 export const FRAME_PREFIX = `${FRAMES_KEY}:`;
 export const LOG_KEY = 'flowRecorderLog';
 export const MAX_LOG_LINES = 2000;
+export const MAX_DIAGNOSTIC_SESSIONS = 20;
 
 const DB_NAME = 'jshotz-evidence';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const FRAME_STORE = 'frames';
 const LOG_STORE = 'log';
+const SESSION_STORE = 'diagnosticSessions';
+const SESSION_LOG_STORE = 'diagnosticLines';
+const SESSION_PREFIX = 'flowRecorderDiagnosticSession:';
+const SESSION_LINE_PREFIX = 'flowRecorderDiagnosticLine:';
 const LOG_TRIM_EVERY = 100;
 
 let databasePromise = null;
 let logAppendsSinceTrim = 0;
+let diagnosticLineSequence = 0;
 
 function openDatabase() {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -35,6 +41,13 @@ function openDatabase() {
           }
           if (!db.objectStoreNames.contains(LOG_STORE)) {
             db.createObjectStore(LOG_STORE, { autoIncrement: true });
+          }
+          if (!db.objectStoreNames.contains(SESSION_STORE)) {
+            db.createObjectStore(SESSION_STORE, { keyPath: 'sessionId' });
+          }
+          if (!db.objectStoreNames.contains(SESSION_LOG_STORE)) {
+            const store = db.createObjectStore(SESSION_LOG_STORE, { keyPath: 'id' });
+            store.createIndex('sessionId', 'sessionId');
           }
         };
         request.onsuccess = () => {
@@ -244,4 +257,111 @@ export async function clearLog() {
     await transaction(db, LOG_STORE, 'readwrite', (store) => store.clear()).catch(() => {});
   }
   await chrome.storage.local.remove(LOG_KEY);
+}
+
+/* ------------------------------------------------------- session diagnostics */
+
+function diagnosticStorageFallback(error) {
+  console.warn('JShotz diagnostic database unavailable; using extension storage:', error);
+}
+
+async function readDiagnosticRecords(storeName, fallbackPrefix, sessionId) {
+  const db = await openDatabase();
+  let indexed = [];
+  if (db) {
+    try {
+      indexed = await transaction(db, storeName, 'readonly', (store) =>
+        sessionId ? store.index('sessionId').getAll(sessionId) : store.getAll()
+      ) || [];
+    } catch (error) {
+      throw new Error(`Could not read stored session diagnostics: ${error?.message || error}`);
+    }
+  }
+  const prefix = sessionId ? `${fallbackPrefix}${encodeURIComponent(sessionId)}:` : fallbackPrefix;
+  const keys = await legacyStorageKeys((key) => key.startsWith(prefix));
+  const stored = keys.length ? await chrome.storage.local.get(keys) : {};
+  const keyField = storeName === SESSION_STORE ? 'sessionId' : 'id';
+  const merged = new Map(Object.values(stored).map((record) => [record[keyField], record]));
+  for (const record of indexed) {
+    const fallback = merged.get(record[keyField]);
+    if (storeName === SESSION_STORE && fallback?.lastOpenedOrder > record.lastOpenedOrder) continue;
+    merged.set(record[keyField], record);
+  }
+  return [...merged.values()];
+}
+
+async function writeDiagnosticRecord(storeName, fallbackKey, record) {
+  const db = await openDatabase();
+  if (db) {
+    try {
+      await transaction(db, storeName, 'readwrite', (store) => store.put(record));
+      if (storeName === SESSION_STORE) await chrome.storage.local.remove(fallbackKey);
+      return;
+    } catch (error) {
+      diagnosticStorageFallback(error);
+    }
+  }
+  await chrome.storage.local.set({ [fallbackKey]: record });
+}
+
+export async function listSessionLogs() {
+  const sessions = await readDiagnosticRecords(SESSION_STORE, SESSION_PREFIX);
+  return sessions.sort((a, b) => b.lastOpenedOrder - a.lastOpenedOrder);
+}
+
+async function deleteSessionLog(sessionId) {
+  const db = await openDatabase();
+  if (db) {
+    const ids = await transaction(db, SESSION_LOG_STORE, 'readonly', (store) =>
+      store.index('sessionId').getAllKeys(sessionId)
+    );
+    if (ids?.length) {
+      await transaction(db, SESSION_LOG_STORE, 'readwrite', (store) => {
+        let request;
+        for (const id of ids) request = store.delete(id);
+        return request;
+      });
+    }
+    await transaction(db, SESSION_STORE, 'readwrite', (store) => store.delete(sessionId));
+  }
+  const linePrefix = `${SESSION_LINE_PREFIX}${encodeURIComponent(sessionId)}:`;
+  const keys = await legacyStorageKeys((key) => key.startsWith(linePrefix));
+  await chrome.storage.local.remove([`${SESSION_PREFIX}${encodeURIComponent(sessionId)}`, ...keys]);
+}
+
+export async function beginSessionLog(sessionId, metadata = {}) {
+  if (!sessionId) throw new Error('A session id is required for diagnostic logging.');
+  const sessions = await listSessionLogs();
+  const existing = sessions.find((session) => session.sessionId === sessionId);
+  const now = new Date().toISOString();
+  const session = {
+    ...existing,
+    ...metadata,
+    sessionId,
+    createdAt: existing?.createdAt || now,
+    lastOpenedAt: now,
+    lastOpenedOrder: Math.max(Date.now(), ...sessions.map((entry) => entry.lastOpenedOrder || 0)) + 1
+  };
+  await writeDiagnosticRecord(SESSION_STORE, `${SESSION_PREFIX}${encodeURIComponent(sessionId)}`, session);
+  const retained = [session, ...sessions.filter((entry) => entry.sessionId !== sessionId)];
+  for (const expired of retained.slice(MAX_DIAGNOSTIC_SESSIONS)) {
+    await deleteSessionLog(expired.sessionId);
+  }
+}
+
+export async function appendSessionLogLine(sessionId, line) {
+  if (!sessionId) throw new Error('A session id is required for diagnostic logging.');
+  const id = `${Date.now()}-${String(diagnosticLineSequence++).padStart(10, '0')}-${Math.random().toString(36).slice(2)}`;
+  const record = { id, sessionId, line };
+  await writeDiagnosticRecord(
+    SESSION_LOG_STORE,
+    `${SESSION_LINE_PREFIX}${encodeURIComponent(sessionId)}:${id}`,
+    record
+  );
+}
+
+export async function readSessionLog(sessionId) {
+  if (!sessionId) throw new Error('A session id is required for diagnostic logging.');
+  const records = await readDiagnosticRecords(SESSION_LOG_STORE, SESSION_LINE_PREFIX, sessionId);
+  return records.sort((a, b) => a.id.localeCompare(b.id)).map((record) => record.line);
 }

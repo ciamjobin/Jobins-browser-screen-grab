@@ -252,6 +252,21 @@ function createContentEnvironment({ sendMessageResult = { ok: true }, now = 0 } 
   };
 }
 
+test('forwards browser diagnostics only from the current page while diagnostics are enabled', () => {
+  const environment = createContentEnvironment();
+  const { window, sent } = environment;
+  const data = { source: 'flow-recorder-diagnostic', detail: { kind: 'console-error', message: 'Page failed' } };
+  window.dispatch('message', { source: window, data });
+  assert.equal(sent.filter(({ type }) => type === 'BROWSER_DIAGNOSTIC').length, 0);
+  environment.dispatchRuntimeMessage({ type: 'DIAGNOSTIC_HOOK_CONFIG', enabled: true });
+  window.dispatch('message', { source: {}, data });
+  window.dispatch('message', { source: window, data });
+  assert.equal(sent.filter(({ type }) => type === 'BROWSER_DIAGNOSTIC').length, 1);
+  environment.dispatchRuntimeMessage({ type: 'DIAGNOSTIC_HOOK_CONFIG', enabled: false });
+  window.dispatch('message', { source: window, data });
+  assert.equal(sent.filter(({ type }) => type === 'BROWSER_DIAGNOSTIC').length, 1);
+});
+
 test('captures a selected dropdown value but ignores dropdown opening and scrolling', () => {
   const environment = createContentEnvironment();
   const { body, document, root, window } = environment;

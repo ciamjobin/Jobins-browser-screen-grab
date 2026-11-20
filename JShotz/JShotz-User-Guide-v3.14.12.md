@@ -186,8 +186,9 @@ session.
   **Continue recording** to add subsequent screenshots to that same session.
   If the browser restarts or crashes during a recording, JShotz ends that session safely rather
   than attaching it to an arbitrary open tab. The popup reports the interruption, retains the
-  stored screenshots, and offers **Generate evidences**. Start a new recording for a new flow, or
-  use **Resume capture from folder** to continue a folder-backed flow.
+  stored screenshots, and offers **Generate evidences**. Click **Continue recording** to resume the
+  same session in its original folder (see **Continuing after a browser crash** below), or start a
+  new recording for a new flow.
 5. When you're done, click **Stop recording**. Use the **Screenshots** list to clear any frames
   you do not want in output. **Select all** starts checked and automatically clears when any
   individual screenshot is unchecked. This choice remains for the current recording if the popup
@@ -203,6 +204,8 @@ session.
      PDF, but ends the recording without creating a final document.
    - **No, delete all** — asks you to confirm, then removes everything from that session, including
      its interim PDF.
+   - **Cancel – continue recording** (or **Esc**) — closes the prompt without stopping. The
+     recording, captured screenshots, and interim PDF are untouched, and you can keep capturing.
 
    **Deleting unwanted screenshots.** At any time during a recording, or after a recording stops
    while **Generate evidences** is available, check the screenshots you want to remove and click
@@ -269,6 +272,35 @@ per screenshot (one file, overwritten in place). It holds the capture list, time
 `debugLog`, so a browser crash no longer loses the diagnostic trail or the screenshot list. Stop
 writes a final copy over it.
 
+### Persistent session diagnostics
+
+JShotz retains a separate diagnostic archive for the **latest 20 sessions** in extension-local
+IndexedDB (with extension-storage fallback). New recordings do not erase prior session logs, and
+continuing after a browser restart appends to the same session's timeline. Retention only removes
+old diagnostic archives, not screenshots or previously exported files. Clearing extension data or
+uninstalling the extension removes the internal archive.
+
+The archive records recorder actions and results, capture attempts and numbering, mode changes,
+file saves, recovery decisions, and failures. It also records warnings/errors from the recorded
+page's console, uncaught page errors, unhandled promise rejections, resource failures, network
+request outcomes, navigation failures, and tab/window/debugger lifecycle events. Browser logging
+is limited to recorded tabs and stops when recording ends. The session metadata includes the
+browser version information, extension version, capture destination, and time zone.
+
+Click **Export diagnostic logs** to download a JSON report for all retained sessions under
+`Downloads/Jshotz/diagnostics/`. The manifest still includes the latest 2,000 debug lines; the
+separate archive keeps earlier lines too. A storage failure is shown in the popup and included
+as a warning in the exported report rather than silently claiming a complete log.
+
+Console messages are limited in length; objects are not serialized. Query parameter values,
+Bearer tokens, and common password/token/header assignments receive best-effort redaction.
+**Messages can still contain application data: review the report before sharing it.** No request
+or response bodies or headers are added to diagnostic logs. Bursts above 100 page diagnostic
+events per second are suppressed with an explicit log marker to protect recording responsiveness.
+The extension cannot access browser-process logs, crash dumps, DevTools history from before
+recording, or events that never reach it before a crash. These may require a separate browser
+crash report or browser-managed diagnostic export.
+
 ### Resume capture from folder
 
 Use this action when a browser or extension crash leaves a prior set of screenshots but the active
@@ -291,7 +323,11 @@ still capturing the current flows to the selected folder.** Without selecting a 
 recording always creates a fresh session and Downloads folder after a stop or browser restart.
 
 **Which folder is attached?** The popup always shows a **Capture folder:** line: the folder being
-recorded to, the folder remembered from an earlier session, or **None**. JShotz remembers the last
+recorded to, the folder remembered from an earlier session, or **None** when no destination applies.
+Downloads recordings show `Downloads/Jshotz/<custom-session-name>` on this line immediately after
+starting, while paused, and when reopening the popup. Finished Downloads evidence retains its saved
+destination. If a selected folder needs permission again, the hint names the temporary Downloads
+destination until you reconnect. JShotz remembers the last
 folder you chose, so after a crash **Continue recording** reopens exactly that folder and the line
 tells you which one it is. **Choose a different folder** (or **Resume capture from folder** when
 none is attached) is always available when you are not recording. **Detach folder** forgets the
@@ -302,9 +338,22 @@ remembered folder from an earlier flow, so an old folder is never reattached by 
 This workflow needs Chrome or Edge's native File System Access API. Firefox can record normally,
 but cannot resume into an arbitrary existing folder.
 
-After a browser restart, the active recording has already ended safely. To continue a folder-backed
-flow, use **Resume capture from folder** and choose the same folder. **Reconnect capture folder**
+After a browser restart, the active recording has already ended safely. **Reconnect capture folder**
 is for an active recording whose folder permission changes while the browser remains open.
+
+**Continuing after a browser crash.** When a recording starts or resumes, JShotz stores its
+destination (the selected folder name, or the `Downloads/Jshotz/<session>` path) in browser
+storage. After a crash and window restore, the **Capture folder:** line shows that original
+destination and **Continue recording** resumes the same session there, starting at the next
+screenshot number:
+
+- **Downloads recordings** continue in the same `Downloads/Jshotz/<session>` folder. No folder
+  picker opens.
+- **Selected-folder recordings** reopen the remembered folder when it is still the original one.
+  If the browser asks again, choose the same folder. JShotz refuses any other folder, so the flow
+  is never split across folders.
+
+Old and new screenshots then go into the same manifest, checkpoints, and final evidence documents.
 
 ### Modal capture behavior
 

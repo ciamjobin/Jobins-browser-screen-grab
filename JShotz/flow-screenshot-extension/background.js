@@ -14,13 +14,17 @@ import { pageFieldsFor } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
   appendLogLine,
+  appendSessionLogLine,
+  beginSessionLog,
   clearFrames,
   clearLog,
   deleteFrames,
   getFrame,
   getFrames,
   putFrame,
-  readLog
+  readLog,
+  listSessionLogs,
+  readSessionLog
 } from './evidence-store.js';
 
 const STATE_KEY = 'flowRecorderState';
@@ -28,6 +32,9 @@ const PDF_EXCLUSIONS_KEY = 'flowRecorderPdfExcludedSequences';
 const SESSION_CONTROL_KEY = 'flowRecorderSessionControl';
 const SESSION_TRACKING_KEY = 'flowRecorderSessionTracking';
 const SESSION_FOLDERS_KEY = 'jshotzSessionFolders';
+// Where the current recording writes, saved when it starts so a crash can continue in that folder.
+const RECOVERY_ANCHOR_KEY = 'jshotzRecoveryAnchor';
+const DIAGNOSTIC_ERROR_KEY = 'jshotzDiagnosticLogError';
 const OFFSCREEN_PATH = 'offscreen.html';
 
 // captureVisibleTab is rate limited; serialize captures and pace them.
@@ -82,30 +89,77 @@ function skippedUnreadableCaptureNotice(count) {
   return `Skipped ${count} unreadable image file${count === 1 ? '' : 's'} while resuming the selected folder.`;
 }
 
-// A per-session debug log, cleared at the start of each new recording, mirroring capture attempts,
-// timings, errors and mode switches - so "screenshot #N at time T had a problem" can be answered
-// from what actually happened, not guessed at. Storage is the only source of truth (not an in-memory
-// array): the service worker can be evicted and restarted mid-recording (MV3 idles it after periods
-// with no activity), which would silently reset a plain variable and lose everything logged before
-// that point - exactly what produced a near-empty log despite 43 captures having happened. It stays
-// in background storage during a recording and is included in the final session manifest, so a
-// diagnostic log never interrupts the user with a browser download prompt. Lines are appended as
-// small records (see evidence-store.js); rewriting the whole log for every line was heavy traffic.
+// Manifests keep a rolling log; the separate diagnostic archive retains every line for 20 sessions.
+// Both use incremental persistent records so service-worker eviction does not lose the timeline.
 let logChain = Promise.resolve();
+let diagnosticSessionId = null;
+let diagnosticLogWarning = null;
 
 // A redirect loop can grow a URL without bound; long tokens would push the history that explains
 // the problem out of the capped log.
 function compactLogText(text) {
-  return String(text).replace(/\S{161,}/g, (token) =>
+  return String(text)
+    .replace(/([?&][^\s=&#]+)=([^&\s"']*)/g, '$1=[redacted]')
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]+=*/gi, '$1 [redacted]')
+    .replace(/(["']?(?:password|passwd|authorization|cookie|access_token|refresh_token|api[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\S{161,}/g, (token) =>
     `${token.slice(0, 110)}…(${token.length} chars)…${token.slice(-30)}`
-  );
+  ).slice(0, 2400);
+}
+
+async function reportDiagnosticLogFailure(error) {
+  const message = `Diagnostic logging failed: ${compactLogText(error?.message || error)}`;
+  diagnosticLogWarning = message;
+  console.error(message);
+  try {
+    await chrome.storage.local.set({ [DIAGNOSTIC_ERROR_KEY]: message });
+  } catch (storageError) {
+    console.error('Could not persist the diagnostic logging warning:', storageError);
+  }
+}
+
+function sessionDiagnosticMetadata(state) {
+  const target = state.interruptedRecording?.resumeTarget;
+  return {
+    extensionVersion: chrome.runtime.getManifest?.().version || 'unknown',
+    browser: globalThis.navigator?.userAgent || 'unavailable',
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    sessionFolderName: state.sessionFolderName || null,
+    outputFolderName: state.outputFolder?.name || target?.outputFolderName || null,
+    downloadDirectory: target?.downloadDirectory || sessionDownloadDirectory(state),
+    captureMode: state.settings?.captureMode || null
+  };
+}
+
+async function startSessionDiagnostics(sessionId, metadata) {
+  await flushLog();
+  diagnosticSessionId = sessionId;
+  try {
+    await beginSessionLog(sessionId, metadata);
+  } catch (error) {
+    await reportDiagnosticLogFailure(error);
+  }
 }
 
 function logLine(text) {
   const line = `[${new Date().toISOString()}] ${compactLogText(text)}`;
+  const requestedSessionId = diagnosticSessionId;
   logChain = logChain
-    .then(() => appendLogLine(line))
-    .catch(() => {});
+    .then(async () => {
+      let sessionId = requestedSessionId;
+      if (!sessionId) {
+        const state = await getState();
+        sessionId = state.sessionId;
+        if (sessionId && diagnosticSessionId !== sessionId) {
+          await beginSessionLog(sessionId, sessionDiagnosticMetadata(state));
+          diagnosticSessionId = sessionId;
+        }
+      }
+      if (sessionId) await appendSessionLogLine(sessionId, line);
+      await appendLogLine(line);
+    })
+    .catch(reportDiagnosticLogFailure);
 }
 
 function logFileSave(status, type, filename, destination) {
@@ -317,6 +371,7 @@ async function trackSessionTab(state, tab) {
     windowIds: [...tracking.windowIds, tab.windowId]
   }));
   await configureApiHookForTab(tab.id, state.settings.captureApi);
+  await configureDiagnosticHooks([tab.id], true);
   return tracking;
 }
 
@@ -3708,14 +3763,50 @@ async function writableSelectedCaptureFolder(state) {
   return directoryHandle;
 }
 
-function interruptedCompletedEvidence(state) {
-  if (!state.sessionId || !state.captures.length) return null;
+function recoveryAnchorFor(state) {
   const savedToFolder = hasSelectedCaptureFolder(state);
   return {
     sessionId: state.sessionId,
+    sessionFolderName: state.sessionFolderName || null,
+    destination: savedToFolder ? 'selected-folder' : 'downloads',
+    outputFolderName: savedToFolder ? state.outputFolder.name : null,
+    downloadDirectory: sessionDownloadDirectory(state),
+    recordedAt: new Date().toISOString()
+  };
+}
+
+async function saveRecoveryAnchor(state) {
+  if (!state?.sessionId) return;
+  const anchor = recoveryAnchorFor(state);
+  await chrome.storage.local.set({ [RECOVERY_ANCHOR_KEY]: anchor }).catch(() => {});
+  logLine(
+    `RECOVERY_ANCHOR session=${anchor.sessionId} destination=${anchor.destination} ` +
+    `folder=${anchor.outputFolderName || anchor.downloadDirectory}`
+  );
+}
+
+async function recoveryAnchorForSession(state) {
+  const stored = await chrome.storage.local.get(RECOVERY_ANCHOR_KEY).catch(() => ({}));
+  const anchor = stored?.[RECOVERY_ANCHOR_KEY];
+  if (anchor?.sessionId && anchor.sessionId === state.sessionId) return anchor;
+  return recoveryAnchorFor(state);
+}
+
+// The recording a browser crash or restart ended, if it can still be continued in place.
+function interruptedResumeTarget(state) {
+  const interrupted = state?.interruptedRecording;
+  if (state?.recording || !state?.sessionId || interrupted?.sessionId !== state.sessionId) return null;
+  return interrupted.resumeTarget || null;
+}
+
+function interruptedCompletedEvidence(state, target = recoveryAnchorFor(state)) {
+  if (!state.sessionId || !state.captures.length) return null;
+  const savedToFolder = target.destination === 'selected-folder' && Boolean(target.outputFolderName);
+  return {
+    sessionId: state.sessionId,
     captureCount: state.captures.length,
-    outputFolderName: savedToFolder ? state.outputFolder?.name || null : null,
-    downloadDirectory: savedToFolder ? null : sessionDownloadDirectory(state),
+    outputFolderName: savedToFolder ? target.outputFolderName : null,
+    downloadDirectory: savedToFolder ? null : target.downloadDirectory || sessionDownloadDirectory(state),
     completedAt: new Date().toISOString(),
     interrupted: true
   };
@@ -3762,6 +3853,8 @@ async function interruptRecordingAfterBrowserRestart() {
   }
 
   logLine(`SESSION_INTERRUPTED browser-restart captures=${state.captures.length}`);
+  const resumeTarget = await recoveryAnchorForSession(state);
+  await configureDiagnosticHooks(state.trackedTabIds, false);
   await configureApiHooks(state.trackedTabIds, false);
   await cleanupCaptureResources({ clearFrames: false });
   const interruptedAt = new Date().toISOString();
@@ -3778,11 +3871,13 @@ async function interruptRecordingAfterBrowserRestart() {
     downloadIds: [],
     outputFolder: null,
     pendingResumeFolder: null,
-    completedEvidence: interruptedCompletedEvidence(state),
+    sessionFolderName: resumeTarget.sessionFolderName || state.sessionFolderName,
+    completedEvidence: interruptedCompletedEvidence(state, resumeTarget),
     interruptedRecording: {
       sessionId: state.sessionId,
       captureCount: state.captures.length,
-      interruptedAt
+      interruptedAt,
+      resumeTarget
     },
     folderWrittenFiles: [],
     folderAccessNeeded: false,
@@ -4490,6 +4585,26 @@ function shortUrl(url) {
     return `${parsed.pathname}${parsed.search}`;
   } catch {
     return url;
+  }
+}
+
+function diagnosticUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 500);
+  } catch {
+    return '(unavailable)';
+  }
+}
+
+async function recordBrowserEvent(kind, details) {
+  try {
+    const state = await getState();
+    if (!state.recording || !state.trackedTabIds.includes(details.tabId)) return;
+    logLine(`BROWSER_EVENT kind=${kind} data=${JSON.stringify(details)}`);
+    await flushLog();
+  } catch (error) {
+    logLine(`BROWSER_EVENT_LOG_FAILED kind=${kind} error=${error?.message || error}`);
   }
 }
 
@@ -5214,6 +5329,16 @@ async function configureApiHooks(tabIds, enabled) {
   await Promise.all(normalizeIdList(tabIds).map((tabId) => configureApiHookForTab(tabId, enabled)));
 }
 
+async function configureDiagnosticHooks(tabIds, enabled) {
+  await Promise.all(normalizeIdList(tabIds).map(async (tabId) => {
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: 'DIAGNOSTIC_HOOK_CONFIG', enabled });
+    } catch (error) {
+      logLine(`BROWSER_DIAGNOSTIC_HOOK_UNAVAILABLE tabId=${tabId} enabled=${enabled} error=${error.message}`);
+    }
+  }));
+}
+
 async function injectRecordingScripts(tabId, captureApi = false) {
   if (!Number.isSafeInteger(tabId)) return;
   for (const script of RECORDING_SCRIPT_TARGETS) {
@@ -5226,6 +5351,7 @@ async function injectRecordingScripts(tabId, captureApi = false) {
   await chrome.tabs
     .sendMessage(tabId, { type: 'RECORDING_SESSION_STARTED' })
     .catch(() => {});
+  await configureDiagnosticHooks([tabId], true);
   await configureApiHookForTab(tabId, captureApi);
 }
 
@@ -5343,7 +5469,11 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   const startedAt = new Date();
   const sessionId = `session_${fileTimestamp(startedAt)}`;
   const sessionFolderName = sanitize(requestedSessionFolderName || defaultSessionFolderName(startedAt), 100);
+  await startSessionDiagnostics(sessionId, sessionDiagnosticMetadata({
+    sessionId, sessionFolderName, outputFolder: outputFolderName ? { name: outputFolderName } : null, settings
+  }));
   await clearLog().catch(() => {});
+  logLine(`SESSION_START_REQUEST folder=${outputFolderName || sessionFolderName} tabId=${tab.id}`);
   await chrome.storage.local.remove(PDF_EXCLUSIONS_KEY).catch(() => {});
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   await clearSessionTracking();
@@ -5393,6 +5523,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
       screenShare = result.screen;
     }
   } catch (error) {
+    logLine(`SESSION_START_FAILED error=${error.message}`);
     await closeScreenWindow();
     await closeOffscreen();
     await setDownloadUi(true);
@@ -5442,6 +5573,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   sessionRecoveryPending = false;
   recoveredSessionId = sessionId;
   await rememberSessionFolder(sessionFolderName);
+  await saveRecoveryAnchor(state);
 
   // The declared content scripts only load on navigation, so seed the already-open page.
   await injectRecordingScripts(tab.id, merged.captureApi);
@@ -5562,6 +5694,14 @@ async function prepareResumeFromFolder() {
   if (state.recording) return setState({ lastError: 'Stop the current recording before selecting a resume folder.' });
 
   const folder = await writableCaptureFolder();
+  const interruptedTarget = interruptedResumeTarget(state);
+  if (
+    interruptedTarget?.destination === 'selected-folder' &&
+    folder.name === interruptedTarget.outputFolderName
+  ) {
+    // Re-granting the original folder keeps the interrupted session (and its stored frames) intact.
+    return setState({ pendingResumeFolder: { name: folder.name }, lastError: null });
+  }
   const restored = await mergeStoredFolderCaptureMetadata(folder, await scanCaptureFolder(folder), state);
   const pendingResumeFolder = { name: restored.folderName };
   if (!restored.captures.length) {
@@ -5620,7 +5760,11 @@ async function resumeRecordingFromFolder(tab, settings) {
   let screenShare = null;
   let restoredFrames;
 
+  await startSessionDiagnostics(sessionId, sessionDiagnosticMetadata({
+    ...previousState, sessionFolderName: restored.folderName, outputFolder: { name: restored.folderName }, settings: merged
+  }));
   await clearLog().catch(() => {});
+  logLine(`SESSION_RESUME_REQUEST folder=${restored.folderName} tabId=${tab.id}`);
   await chrome.storage.local.remove(PDF_EXCLUSIONS_KEY).catch(() => {});
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   await clearSessionTracking();
@@ -5695,6 +5839,8 @@ async function resumeRecordingFromFolder(tab, settings) {
     tabId: tab.id,
     windowId: tab.windowId,
     sessionId,
+    // Downloads fallback (while folder permission is renewed) must land beside this folder's name.
+    sessionFolderName: sanitize(restored.folderName, 100),
     sequence: restored.nextSequence - 1,
     captures: restoredFrames.captures.map(({ entry }) => entry).slice(-300),
     pdfExcludedSequences: [],
@@ -5724,6 +5870,7 @@ async function resumeRecordingFromFolder(tab, settings) {
   await injectRecordingScripts(tab.id, merged.captureApi);
   await updateBadge(state);
   resetActionFrameState();
+  await saveRecoveryAnchor(state);
   logLine(`SESSION_RESUMED folder=${restored.folderName} captures=${restoredFrames.captures.length}`);
   await writeInitialManifest(state, state.captures);
   await captureNow('start');
@@ -5731,6 +5878,123 @@ async function resumeRecordingFromFolder(tab, settings) {
   return restoredFrames.skippedFiles.length
     ? { ...resumed, notice: skippedUnreadableCaptureNotice(restoredFrames.skippedFiles.length) }
     : resumed;
+}
+
+// Continues the recording a browser crash or restart ended: same session, same folder (or the same
+// Downloads/Jshotz directory), same screenshots and numbering, so final evidence covers the whole flow.
+async function continueInterruptedRecording(tab, settings) {
+  await interimOutputChain.catch(() => {});
+  const previousState = await getState();
+  const target = interruptedResumeTarget(previousState);
+  if (!target) throw new Error('There is no interrupted recording to continue.');
+  await startSessionDiagnostics(previousState.sessionId, sessionDiagnosticMetadata({
+    ...previousState,
+    outputFolder: target.destination === 'selected-folder' ? { name: target.outputFolderName } : null
+  }));
+
+  const savesToFolder = target.destination === 'selected-folder' && Boolean(target.outputFolderName);
+  if (savesToFolder) {
+    const folder = await getSavedCaptureFolder().catch(() => null);
+    if (folder?.name !== target.outputFolderName) {
+      throw new Error(`Choose the original "${target.outputFolderName}" capture folder to continue the interrupted recording.`);
+    }
+  }
+
+  const { sessionId } = previousState;
+  const merged = {
+    ...defaultState.settings,
+    ...previousState.settings,
+    ...settings,
+    captureMode: settings?.captureMode || previousState.settings.captureMode || 'tab',
+    ...(savesToFolder ? { savePng: true } : {})
+  };
+  merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
+  merged.captureApi = merged.captureMode === 'api';
+  let screenShare = null;
+
+  await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
+  await clearSessionTracking();
+  resetCapturePipeline('continue-after-restart');
+  await setDownloadUi(false);
+  apiQueue = [];
+  lastRawCaptureHash = '';
+  lastTabTitles.clear();
+  pendingUserActionCaptures.clear();
+  pendingNavigationTabIds.clear();
+  lastTabTitles.set(tab.id, tab.title || '');
+
+  try {
+    await ensureOffscreen();
+    if (merged.captureMode === 'screen') {
+      if (!isDevToolsOpenForTab(tab.id)) {
+        throw new Error('Open DevTools before enabling Screen / window capture.');
+      }
+      const result = await openScreenWindow();
+      if (result.error || !isHealthyScreenReady(result.screen)) {
+        throw new Error(result.error || 'The selected screen did not produce healthy video frames.');
+      }
+      screenShare = result.screen;
+    }
+  } catch (error) {
+    await closeScreenWindow();
+    await closeOffscreen();
+    await setDownloadUi(true);
+    return setState({
+      screenShareStatus: merged.captureMode === 'screen' ? 'recovery-required' : 'not-required',
+      screenShareId: null,
+      streamActive: false,
+      lastError: error.message
+    });
+  }
+
+  await chrome.storage.local.set({
+    [SESSION_CONTROL_KEY]: { sessionId, paused: false, captureGeneration: 0 }
+  });
+  await replaceSessionTracking(sessionId, [tab.id], [tab.windowId]);
+  captureRequestSequence = Math.max(
+    captureRequestSequence,
+    ...previousState.captures.map((capture) => Number(capture.requestSequence) || Number(capture.sequence) || 0)
+  );
+  const state = await setState({
+    recording: true,
+    paused: false,
+    captureGeneration: 0,
+    tabId: tab.id,
+    windowId: tab.windowId,
+    sessionFolderName: target.sessionFolderName || previousState.sessionFolderName,
+    trackedTabIds: [tab.id],
+    trackedWindowIds: [tab.windowId],
+    downloadIds: [],
+    outputFolder: savesToFolder ? { name: target.outputFolderName } : null,
+    pendingResumeFolder: null,
+    completedEvidence: null,
+    interruptedRecording: null,
+    folderWrittenFiles: [],
+    folderAccessNeeded: false,
+    apiSeen: 0,
+    apiHookReady: false,
+    ...(screenShare
+      ? screenSharePatch(screenShare)
+      : { streamActive: false, screenShareStatus: 'not-required', screenShareId: null }),
+    fullPageProgress: null,
+    lastError: null,
+    settings: merged
+  });
+  sessionRecoveryPending = false;
+  recoveredSessionId = sessionId;
+
+  await injectRecordingScripts(tab.id, merged.captureApi);
+  await updateBadge(state);
+  resetActionFrameState();
+  await saveRecoveryAnchor(state);
+  logLine(
+    `SESSION_CONTINUED_AFTER_RESTART folder=${target.outputFolderName || target.downloadDirectory} ` +
+    `captures=${state.captures.length} next=${state.sequence + 1}`
+  );
+  await writeInitialManifest(state, state.captures);
+  await captureNow('start');
+  return getState();
 }
 
 async function reconnectCaptureFolder() {
@@ -6056,10 +6320,13 @@ async function generateEvidence(requestedOutputFilename, excludedSequences, outp
     );
     const folderSequences = restored.captures.map(({ entry }) => entry.sequence);
     const storedSequences = frames.map((frame) => frame.sequence);
-    const framesMatchFolder =
-      folderSequences.length === storedSequences.length &&
-      folderSequences.every((sequence, index) => sequence === storedSequences[index]);
-    if (restored.captures.length && !framesMatchFolder) {
+    const storedSequenceSet = new Set(storedSequences);
+    // Frames saved before a crash (or while the folder needed permission) may never have reached
+    // the folder; a folder holding a subset of them must not shrink the evidence.
+    const framesCoverFolder =
+      storedSequences.length >= folderSequences.length &&
+      folderSequences.every((sequence) => storedSequenceSet.has(sequence));
+    if (restored.captures.length && !framesCoverFolder) {
       await clearStoredFrames();
       await ensureOffscreen();
       const restoredFrames = await restoreFolderFrames(restored.captures);
@@ -6210,6 +6477,7 @@ async function stopRecording(
   if (keepFiles) await setDownloadUi(false);
   logLine(`SESSION_END keepFiles=${keepFiles} createPdf=${createPdf} captures=${state.captures.length}`);
   resetActionFrameState();
+  await configureDiagnosticHooks(state.trackedTabIds, false);
   await configureApiHooks(state.trackedTabIds, false);
   const excluded = Array.isArray(excludedSequences)
     ? normalizeSequenceList(excludedSequences)
@@ -6542,6 +6810,11 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener(async (details) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+  if (changeInfo.status || 'discarded' in changeInfo || 'frozen' in changeInfo) {
+    await recordBrowserEvent('tab-updated', {
+      tabId, status: changeInfo.status, discarded: changeInfo.discarded, frozen: changeInfo.frozen
+    });
+  }
   if (!changeInfo.title || changeInfo.title === lastTabTitles.get(tabId)) return;
   lastTabTitles.set(tabId, changeInfo.title);
   if (pendingNavigationTabIds.has(tabId)) return;
@@ -6565,7 +6838,8 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   await adoptActiveTab(tabId);
 });
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
+  await recordBrowserEvent('tab-removed', { tabId, windowClosing: Boolean(removeInfo?.isWindowClosing) });
   lastTabTitles.delete(tabId);
   lastFrameByTab.delete(tabId);
   const state = await recoverRecordingSession();
@@ -6630,6 +6904,9 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 chrome.windows.onRemoved.addListener(async (windowId) => {
   const state = await getState();
+  if (state.recording && state.trackedWindowIds.includes(windowId)) {
+    logLine(`BROWSER_EVENT kind=window-removed windowId=${windowId}`);
+  }
   if (state.recording && state.screenWindowId === windowId) {
     await setState({ screenWindowId: null });
     await markScreenUnavailable(
@@ -6639,6 +6916,71 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
     );
   }
 });
+
+chrome.webNavigation.onErrorOccurred?.addListener((details) => recordBrowserEvent('navigation-error', {
+  tabId: details.tabId,
+  frameId: details.frameId,
+  url: diagnosticUrl(details.url),
+  error: String(details.error || '').slice(0, 200)
+}));
+
+chrome.webRequest?.onCompleted?.addListener((details) => recordBrowserEvent('request-completed', {
+  tabId: details.tabId,
+  requestId: details.requestId,
+  type: details.type,
+  method: details.method,
+  url: diagnosticUrl(details.url),
+  status: details.statusCode,
+  fromCache: details.fromCache
+}), { urls: ['<all_urls>'] });
+
+chrome.webRequest?.onErrorOccurred?.addListener((details) => recordBrowserEvent('request-error', {
+  tabId: details.tabId,
+  requestId: details.requestId,
+  type: details.type,
+  method: details.method,
+  url: diagnosticUrl(details.url),
+  error: String(details.error || '').slice(0, 200)
+}), { urls: ['<all_urls>'] });
+
+chrome.debugger?.onDetach?.addListener((source, reason) => recordBrowserEvent('debugger-detached', {
+  tabId: source.tabId, reason: String(reason || '').slice(0, 100)
+}));
+
+globalThis.addEventListener?.('error', (event) => {
+  logLine(`EXTENSION_ERROR message=${event.message} source=${diagnosticUrl(event.filename)} line=${event.lineno || 0}`);
+});
+globalThis.addEventListener?.('unhandledrejection', (event) => {
+  logLine(`EXTENSION_UNHANDLED_REJECTION message=${event.reason?.message || String(event.reason)}`);
+});
+
+async function exportSessionDiagnostics() {
+  logLine('DIAGNOSTICS_EXPORT_REQUEST');
+  await flushLog();
+  const sessions = await listSessionLogs();
+  if (!sessions.length) throw new Error('No session diagnostics have been recorded yet.');
+  const exportedSessions = [];
+  for (const session of sessions) {
+    exportedSessions.push({ ...session, lines: await readSessionLog(session.sessionId) });
+  }
+  const warning = (await chrome.storage.local.get(DIAGNOSTIC_ERROR_KEY))[DIAGNOSTIC_ERROR_KEY] || diagnosticLogWarning;
+  const report = {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    retention: 'latest 20 sessions',
+    warning,
+    browserLogScope: 'Recorded-tab console warnings/errors, exceptions, resource/network/navigation failures and lifecycle events. Browser-process crash logs are unavailable.',
+    sessions: exportedSessions
+  };
+  const filename = `Jshotz/diagnostics/JShotz-session-logs-${fileTimestamp(new Date())}.json`;
+  const downloadId = await downloadWithHiddenUi({
+    url: manifestDataUrl(report), filename, saveAs: false, conflictAction: 'uniquify'
+  });
+  const status = await waitForDownloadCompletion(downloadId);
+  if (status !== 'complete') throw new Error(`Diagnostic log download did not complete (${status || 'unknown'}).`);
+  logLine(`DIAGNOSTICS_EXPORT_COMPLETED sessions=${sessions.length} filename=${filename}`);
+  return { ok: true, filename, sessionCount: sessions.length, warning };
+}
 
 async function recoverAfterBrowserRestart() {
   sessionRecoveryPending = true;
@@ -6664,20 +7006,82 @@ chrome.runtime.onInstalled.addListener((details) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === 'offscreen' || message?.target === 'screen') return false;
+  const activityTypes = new Set([
+    'START', 'STOP', 'RESUME_FROM_FOLDER', 'PREPARE_RESUME_FROM_FOLDER', 'SET_PAUSED',
+    'SET_SETTINGS', 'CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'GENERATE_EVIDENCE',
+    'SAVE_FLOW', 'DELETE_CAPTURES', 'SET_PDF_EXCLUSIONS', 'RECONNECT_CAPTURE_FOLDER',
+    'DETACH_CAPTURE_FOLDER', 'RESET_RECORDING', 'REOPEN_SCREEN_SHARE', 'EXPORT_SESSION_LOGS',
+    'SET_CAPTURE_NOTE', 'OPEN_OUTPUT_DIALOG', 'CANCEL_ACTION'
+  ]);
+  const recordsActivity = activityTypes.has(message?.type);
+  if (recordsActivity && message.type !== 'START') {
+    logLine(`ACTIVITY_REQUEST type=${message.type} tabId=${sender.tab?.id ?? 'popup'}`);
+  }
+  const reply = sendResponse;
+  sendResponse = (response) => {
+    if (recordsActivity) {
+      logLine(`ACTIVITY_RESULT type=${message.type} recording=${response?.recording ?? 'n/a'} ` +
+        `paused=${response?.paused ?? 'n/a'} sequence=${response?.sequence ?? 'n/a'} ` +
+        `mode=${response?.settings?.captureMode || 'n/a'} error=${response?.error || response?.lastError || 'none'}`);
+    }
+    flushLog().then(() => reply(response)).catch((error) => {
+      console.warn('Could not return the recorded activity result:', error);
+    });
+  };
 
   (async () => {
     switch (message.type) {
       case 'GET_STATE':
         {
           const state = await withDevToolsStatus(await recoverRecordingSession());
+          await flushLog();
+          const diagnosticLogError = (await chrome.storage.local.get(DIAGNOSTIC_ERROR_KEY))[DIAGNOSTIC_ERROR_KEY] || diagnosticLogWarning;
           sendResponse({
             ...state,
+            diagnosticLogError,
             pendingCaptureCount,
             lifecycleBusy: lifecycleBusy(),
             memoryStatus: currentMemoryStatus()
           });
         }
         break;
+
+      case 'EXPORT_SESSION_LOGS':
+        sendResponse(await exportSessionDiagnostics());
+        break;
+
+      case 'BROWSER_DIAGNOSTIC': {
+        const state = await getState();
+        const kinds = ['console-warn', 'console-error', 'page-error', 'resource-error', 'unhandled-rejection', 'suppressed'];
+        if (state.recording && Number.isSafeInteger(sender.tab?.id) &&
+            state.trackedTabIds.includes(sender.tab.id) && kinds.includes(message.detail?.kind)) {
+          const detail = message.detail;
+          logLine(`BROWSER_DIAGNOSTIC ${JSON.stringify({
+            kind: detail.kind,
+            tabId: sender.tab.id,
+            frameId: sender.frameId ?? 0,
+            pageUrl: diagnosticUrl(sender.url || sender.tab.url),
+            sourceUrl: diagnosticUrl(detail.sourceUrl),
+            line: Number(detail.line) || 0,
+            column: Number(detail.column) || 0,
+            occurredAt: String(detail.occurredAt || '').slice(0, 40),
+            message: String(detail.message || '').slice(0, 2000)
+          })}`);
+          await flushLog();
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'RECORDER_ACTIVITY': {
+        const state = await getState();
+        if (state.recording && message.activity === 'stop-cancelled') {
+          logLine('ACTIVITY stop-cancelled recording-continues');
+          await flushLog();
+        }
+        sendResponse({ ok: true });
+        break;
+      }
 
       case 'DEVTOOLS_HEARTBEAT':
         if (message.source === 'devtools-page') {
@@ -6859,6 +7263,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (current.recording) return recoverRecordingSession();
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab) return setState({ lastError: 'No active tab found.' });
+          if (interruptedResumeTarget(current)) {
+            try {
+              return await continueInterruptedRecording(tab, message.settings);
+            } catch (error) {
+              // Keep the interrupted session so the user can grant the right folder and retry.
+              return setState({ lastError: error.message });
+            }
+          }
           try {
             return await resumeRecordingFromFolder(tab, message.settings);
           } catch (error) {
@@ -7190,6 +7602,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             Number.isSafeInteger(sender.tab?.id) &&
             state.trackedTabIds.includes(sender.tab.id)
         );
+        await configureDiagnosticHooks([sender.tab?.id], Boolean(
+          state.recording && Number.isSafeInteger(sender.tab?.id) && state.trackedTabIds.includes(sender.tab.id)
+        ));
         await configureApiHookForTab(sender.tab?.id, enabled);
         sendResponse({ ok: true });
         break;

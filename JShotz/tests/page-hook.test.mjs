@@ -48,6 +48,15 @@ function createHookEnvironment() {
 
   const window = {
     fetch: nativeFetch,
+    console: { warn() {}, error() {} },
+    addEventListener(type, listener) {
+      const callbacks = listeners.get(`window:${type}`) || [];
+      callbacks.push(listener);
+      listeners.set(`window:${type}`, callbacks);
+    },
+    dispatchEvent(event) {
+      for (const listener of listeners.get(`window:${event.type}`) || []) listener(event);
+    },
     postMessage(message) {
       posted.push(message);
     }
@@ -92,4 +101,52 @@ test('only hooks page networking while API capture is explicitly enabled', async
   assert.equal(FakeXmlHttpRequest.prototype.open, nativeOpen);
   assert.equal(FakeXmlHttpRequest.prototype.send, nativeSend);
   assert.equal(FakeXmlHttpRequest.prototype.setRequestHeader, nativeSetRequestHeader);
+});
+
+test('records warnings and page failures only while diagnostics are enabled, without changing console behavior', () => {
+  const { posted, root, window, nativeFetch } = createHookEnvironment();
+  const consoleCalls = [];
+  const nativeWarn = (...args) => { consoleCalls.push(args); return 'native-result'; };
+  window.console.warn = nativeWarn;
+  const nativeError = window.console.error;
+  window.dispatchEvent({ type: 'error', message: 'outside recording' });
+  assert.deepEqual(posted, []);
+
+  root.setAttribute('data-jshotz-diagnostics', '1');
+  root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
+  const wrappedWarn = window.console.warn;
+  root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
+  assert.equal(window.console.warn, wrappedWarn);
+  assert.equal(window.console.warn('Request failed', { password: 'not-serialized' }), 'native-result');
+  window.console.error('Server returned 500');
+  window.dispatchEvent({
+    type: 'error', message: 'ReferenceError: missingVariable', filename: 'https://example.test/app.js',
+    lineno: 12, colno: 3
+  });
+  window.dispatchEvent({ type: 'unhandledrejection', reason: 'Promise rejected' });
+  window.dispatchEvent({ type: 'error', target: { src: 'https://example.test/missing.png' } });
+  assert.deepEqual(posted.map(({ detail }) => detail.kind),
+    ['console-warn', 'console-error', 'page-error', 'unhandled-rejection', 'resource-error']);
+  assert.equal(posted[0].detail.message, 'Request failed [object omitted]');
+  assert.equal(posted[2].detail.line, 12);
+  assert.equal(consoleCalls.length, 1);
+  assert.equal(window.fetch, nativeFetch);
+
+  root.setAttribute('data-jshotz-diagnostics', '0');
+  root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
+  assert.equal(window.console.warn, nativeWarn);
+  assert.equal(window.console.error, nativeError);
+  window.console.warn('not recorded');
+  window.dispatchEvent({ type: 'unhandledrejection', reason: 'also not recorded' });
+  assert.equal(posted.length, 5);
+});
+
+test('bounds browser diagnostic bursts and marks suppression explicitly', () => {
+  const { posted, root, window } = createHookEnvironment();
+  root.setAttribute('data-jshotz-diagnostics', '1');
+  root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
+  for (let index = 0; index < 120; index += 1) window.console.error(`error ${index}`);
+  assert.equal(posted.filter(({ detail }) => detail.kind === 'console-error').length, 100);
+  assert.equal(posted.filter(({ detail }) => detail.kind === 'suppressed').length, 1);
+  assert.match(posted.at(-1).detail.message, /100 events\/second/);
 });

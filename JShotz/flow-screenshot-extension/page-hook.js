@@ -5,6 +5,95 @@
   if (document.documentElement.hasAttribute('data-flow-recorder-hook')) return;
 
   const MAX_BODY = 6000;
+  const DIAGNOSTIC_ATTRIBUTE = 'data-jshotz-diagnostics';
+  const DIAGNOSTIC_EVENT = 'jshotz-diagnostics-change';
+  const nativeConsole = new Map();
+  let diagnosticWindowAt = 0;
+  let diagnosticCount = 0;
+  let suppressedDiagnostics = 0;
+
+  function diagnosticText(values) {
+    return values.map((value) => {
+      if (typeof value === 'string') return value.slice(0, 1600);
+      if (value === null || ['undefined', 'number', 'boolean', 'bigint'].includes(typeof value)) return String(value);
+      try {
+        if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack || ''}`.slice(0, 1600);
+      } catch {
+        return '[unreadable error]';
+      }
+      return `[${typeof value} omitted]`;
+    }).join(' ').slice(0, 2000);
+  }
+
+  function postDiagnostic(detail) {
+    if (document.documentElement.getAttribute(DIAGNOSTIC_ATTRIBUTE) !== '1') return;
+    const now = Date.now();
+    if (now - diagnosticWindowAt >= 1000) {
+      if (suppressedDiagnostics) {
+        window.postMessage({
+          source: 'flow-recorder-diagnostic',
+          detail: { kind: 'suppressed', message: `${suppressedDiagnostics} browser diagnostics suppressed during a burst` }
+        }, '*');
+      }
+      diagnosticWindowAt = now;
+      diagnosticCount = 0;
+      suppressedDiagnostics = 0;
+    }
+    if (++diagnosticCount > 100) {
+      if (++suppressedDiagnostics === 1) {
+        window.postMessage({
+          source: 'flow-recorder-diagnostic',
+          detail: { kind: 'suppressed', message: 'Browser diagnostics exceeded 100 events/second; suppressing this burst' }
+        }, '*');
+      }
+      return;
+    }
+    window.postMessage({
+      source: 'flow-recorder-diagnostic',
+      detail: { ...detail, pageUrl: location.href, occurredAt: new Date(now).toISOString() }
+    }, '*');
+  }
+
+  function refreshDiagnosticHooks() {
+    const enabled = document.documentElement.getAttribute(DIAGNOSTIC_ATTRIBUTE) === '1';
+    for (const level of ['warn', 'error']) {
+      const currentConsole = window.console;
+      if (!currentConsole) continue;
+      if (enabled && !nativeConsole.has(level) && typeof currentConsole[level] === 'function') {
+        const original = currentConsole[level];
+        const wrapped = function (...args) {
+          const result = original.apply(this, args);
+          postDiagnostic({ kind: `console-${level}`, message: diagnosticText(args) });
+          return result;
+        };
+        nativeConsole.set(level, { original, wrapped });
+        currentConsole[level] = wrapped;
+      } else if (!enabled && nativeConsole.has(level)) {
+        const { original, wrapped } = nativeConsole.get(level);
+        if (currentConsole[level] === wrapped) currentConsole[level] = original;
+        nativeConsole.delete(level);
+      }
+    }
+    if (!enabled) {
+      diagnosticCount = 0;
+      suppressedDiagnostics = 0;
+    }
+  }
+
+  window.addEventListener('error', (event) => {
+    postDiagnostic({
+      kind: event.message ? 'page-error' : 'resource-error',
+      message: String(event.message || 'Resource failed to load').slice(0, 1600),
+      sourceUrl: String(event.filename || event.target?.src || event.target?.href || '').slice(0, 500),
+      line: event.lineno || 0,
+      column: event.colno || 0
+    });
+  }, true);
+  window.addEventListener('unhandledrejection', (event) => {
+    postDiagnostic({ kind: 'unhandled-rejection', message: diagnosticText([event.reason]) });
+  });
+  document.documentElement.addEventListener(DIAGNOSTIC_EVENT, refreshDiagnosticHooks);
+  refreshDiagnosticHooks();
 
   function trim(text) {
     const value = String(text ?? '');

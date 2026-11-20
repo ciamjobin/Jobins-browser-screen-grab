@@ -14,6 +14,11 @@ function setApiCaptureEnabled(enabled) {
   document.documentElement.dispatchEvent(new Event(API_CAPTURE_EVENT));
 }
 
+function setDiagnosticsEnabled(enabled) {
+  document.documentElement.setAttribute('data-jshotz-diagnostics', enabled ? '1' : '0');
+  document.documentElement.dispatchEvent(new Event('jshotz-diagnostics-change'));
+}
+
 const INTERACTIVE_SELECTOR = [
   'button',
   '[role="button"]',
@@ -1066,8 +1071,13 @@ window.addEventListener('select', requestSelectionCapture, true);
 
 // page-hook.js runs in the MAIN world and can only reach the extension through postMessage.
 window.addEventListener('message', (event) => {
-  if (event.source !== window || event.data?.source !== 'flow-recorder-api') return;
-  sendRuntimeMessage({ type: 'API_CAPTURE', detail: event.data.detail });
+  if (event.source !== window) return;
+  if (event.data?.source === 'flow-recorder-api') {
+    sendRuntimeMessage({ type: 'API_CAPTURE', detail: event.data.detail });
+  } else if (event.data?.source === 'flow-recorder-diagnostic' &&
+      document.documentElement.getAttribute('data-jshotz-diagnostics') === '1') {
+    sendRuntimeMessage({ type: 'BROWSER_DIAGNOSTIC', detail: event.data.detail });
+  }
 });
 
 if (document.documentElement.hasAttribute('data-flow-recorder-hook')) {
@@ -1141,6 +1151,11 @@ function clearFullPageProgress() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'DIAGNOSTIC_HOOK_CONFIG') {
+    setDiagnosticsEnabled(Boolean(message.enabled));
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === 'RECORDING_SESSION_STARTED') {
     resetRecordingSession();
     sendResponse({ ok: true });

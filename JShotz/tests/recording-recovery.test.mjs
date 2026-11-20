@@ -62,8 +62,12 @@ function createStorage(values) {
 function createIndexedDb() {
   const stores = new Map();
   return {
-    open() {
+    open(name) {
       const request = { error: null };
+      if (name === 'jshotz-evidence') {
+        queueMicrotask(() => request.onerror?.());
+        return request;
+      }
       queueMicrotask(() => {
         const database = {
           objectStoreNames: {
@@ -585,7 +589,12 @@ function createChrome() {
       onCommitted: createEvent(),
       onCompleted: createEvent(),
       onHistoryStateUpdated: createEvent(),
-      onReferenceFragmentUpdated: createEvent()
+      onReferenceFragmentUpdated: createEvent(),
+      onErrorOccurred: createEvent()
+    },
+    webRequest: {
+      onCompleted: createEvent(),
+      onErrorOccurred: createEvent()
     },
     commands: { onCommand: createEvent() },
     scripting: {
@@ -2281,6 +2290,256 @@ test('ends an interrupted recording on browser startup without deleting its stor
     assert.deepEqual(fixture.injectedFiles, []);
   } finally {
     globalThis.chrome = originalChrome;
+  }
+});
+
+test('archives browser failures and recorder activities per session, including after a worker reload', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const decodeReport = (request) => JSON.parse(Buffer.from(request.url.split(',')[1], 'base64').toString('utf8'));
+
+  try {
+    await loadBackground();
+    let listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    await sendMessage(listener, { type: 'GET_STATE' });
+    const diagnostic = {
+      type: 'BROWSER_DIAGNOSTIC',
+      detail: {
+        kind: 'console-error',
+        message: 'Request failed password=secret123 Bearer abc.def.ghi',
+        sourceUrl: 'https://example.test/app.js?token=urlsecret',
+        line: 27
+      }
+    };
+    await sendMessage(listener, diagnostic, { tab: { ...fixture.liveTab, id: 999 } });
+    await sendMessage(listener, diagnostic, { tab: fixture.liveTab, frameId: 0 });
+    await fixture.chrome.webRequest.onErrorOccurred.listeners.at(-1)({
+      tabId: fixture.liveTab.id, requestId: 'request-7', type: 'xmlhttprequest', method: 'GET',
+      url: 'https://example.test/api/orders?token=urlsecret', error: 'net::ERR_CONNECTION_RESET'
+    });
+    await fixture.chrome.webRequest.onCompleted.listeners.at(-1)({
+      tabId: fixture.liveTab.id, requestId: 'request-8', type: 'xmlhttprequest', method: 'GET',
+      url: 'https://example.test/api/orders', statusCode: 503
+    });
+    await fixture.chrome.webNavigation.onErrorOccurred.listeners.at(-1)({
+      tabId: fixture.liveTab.id, frameId: 0, url: fixture.liveTab.url, error: 'net::ERR_ABORTED'
+    });
+    await sendMessage(listener, { type: 'RECORDER_ACTIVITY', activity: 'stop-cancelled' });
+    await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+    await sendMessage(listener, diagnostic, { tab: fixture.liveTab });
+
+    const newSession = await sendMessage(listener, {
+      type: 'START', sessionFolderName: 'Diagnostic flow',
+      settings: { captureMode: 'tab', fullPage: false, savePng: false, savePdf: false }
+    });
+    await loadBackground();
+    listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const exported = await sendMessage(listener, { type: 'EXPORT_SESSION_LOGS' });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.sessionCount, 2);
+    const report = decodeReport(fixture.downloadRequests.find(({ filename }) => filename === exported.filename));
+    const oldSession = report.sessions.find(({ sessionId }) => sessionId === 'session_before_crash');
+    assert.equal(oldSession.lines.filter((line) => line.includes('BROWSER_DIAGNOSTIC')).length, 1);
+    assert.ok(oldSession.lines.some((line) => line.includes('ERR_CONNECTION_RESET')));
+    assert.ok(oldSession.lines.some((line) => line.includes('"status":503')));
+    assert.ok(oldSession.lines.some((line) => line.includes('navigation-error')));
+    assert.ok(oldSession.lines.some((line) => line.includes('stop-cancelled')));
+    assert.ok(oldSession.lines.some((line) => line.includes('ACTIVITY_RESULT type=STOP')));
+    assert.ok(!oldSession.lines.join('\n').includes('secret123'));
+    assert.ok(!oldSession.lines.join('\n').includes('abc.def.ghi'));
+    assert.ok(!oldSession.lines.join('\n').includes('urlsecret'));
+    const latest = report.sessions.find(({ sessionId }) => sessionId === newSession.sessionId);
+    assert.equal(latest.sessionFolderName, 'Diagnostic_flow');
+    assert.ok(latest.lines.some((line) => line.includes('SESSION_START')));
+    assert.ok(!latest.lines.some((line) => line.includes('ERR_CONNECTION_RESET')));
+    assert.ok(fixture.tabMessages.some(({ message }) => message.type === 'DIAGNOSTIC_HOOK_CONFIG' && !message.enabled));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('surfaces diagnostic persistence failures without ending the recording', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalConsoleError = console.error;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  const setStorage = fixture.chrome.storage.local.set.bind(fixture.chrome.storage.local);
+  fixture.chrome.storage.local.set = async (patch) => {
+    if (Object.keys(patch).some((key) => key.startsWith('flowRecorderDiagnostic'))) throw new Error('Diagnostic storage quota exceeded');
+    return setStorage(patch);
+  };
+  const errors = [];
+  console.error = (...args) => errors.push(args.join(' '));
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    await sendMessage(listener, { type: 'GET_STATE' });
+    await sendMessage(listener, {
+      type: 'BROWSER_DIAGNOSTIC', detail: { kind: 'page-error', message: 'Test failure' }
+    }, { tab: fixture.liveTab });
+    const state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.recording, true);
+    assert.match(state.diagnosticLogError, /Diagnostic storage quota exceeded/);
+    assert.ok(errors.some((line) => line.includes('Diagnostic logging failed')));
+  } finally {
+    globalThis.chrome = originalChrome;
+    console.error = originalConsoleError;
+  }
+});
+
+test('continues an interrupted Downloads recording in the same session folder after a browser crash', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const initialState = fixture.storageSnapshot().flowRecorderState;
+  await fixture.setStorage({
+    flowRecorderState: { ...initialState, recording: false, sequence: 0, captures: [] }
+  });
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const started = await sendMessage(fixture.chrome.runtime.onMessage.listeners.at(-1), {
+      type: 'START',
+      sessionFolderName: 'Auth flow life',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    assert.equal(started.recording, true);
+    assert.deepEqual(
+      (({ sessionId, destination, outputFolderName, downloadDirectory }) =>
+        ({ sessionId, destination, outputFolderName, downloadDirectory }))(
+        fixture.storageSnapshot().jshotzRecoveryAnchor
+      ),
+      {
+        sessionId: started.sessionId,
+        destination: 'downloads',
+        outputFolderName: null,
+        downloadDirectory: 'Jshotz/Auth_flow_life'
+      }
+    );
+    const beforeCrash = await sendMessage(fixture.chrome.runtime.onMessage.listeners.at(-1), { type: 'CAPTURE_NOW' });
+    const capturedBeforeCrash = beforeCrash.sequence;
+    assert.ok(capturedBeforeCrash >= 2);
+
+    // Browser crash: a fresh service worker starts and the startup handler ends the recording.
+    await loadBackground();
+    await fixture.chrome.runtime.onStartup.listeners.at(-1)();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const interrupted = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(interrupted.recording, false);
+    assert.equal(interrupted.interruptedRecording.resumeTarget.destination, 'downloads');
+    assert.equal(interrupted.interruptedRecording.resumeTarget.downloadDirectory, 'Jshotz/Auth_flow_life');
+
+    const downloadsBeforeContinue = fixture.downloadRequests.length;
+    const continued = await sendMessage(messageListener, {
+      type: 'RESUME_FROM_FOLDER',
+      settings: { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false }
+    });
+    assert.equal(continued.recording, true);
+    assert.equal(continued.lastError, null);
+    assert.equal(continued.sessionId, started.sessionId);
+    assert.equal(continued.sessionFolderName, 'Auth_flow_life');
+    assert.equal(continued.outputFolder, null);
+    assert.equal(continued.interruptedRecording, null);
+    assert.equal(continued.sequence, capturedBeforeCrash + 1);
+    assert.equal(continued.captures.length, capturedBeforeCrash + 1);
+
+    const newImages = fixture.downloadRequests
+      .slice(downloadsBeforeContinue)
+      .filter(({ filename }) => filename.endsWith('.png'));
+    assert.equal(newImages.length, 1);
+    assert.ok(newImages[0].filename.startsWith('Jshotz/Auth_flow_life/'));
+    assert.match(newImages[0].filename.split('/').pop(), new RegExp(`^${String(capturedBeforeCrash + 1).padStart(3, '0')}_`));
+
+    const stopped = await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    assert.equal(stopped.recording, false);
+    const manifestRequest = fixture.downloadRequests
+      .filter(({ filename }) => filename === 'Jshotz/Auth_flow_life/flow-manifest.json')
+      .at(-1);
+    const manifest = JSON.parse(Buffer.from(manifestRequest.url.split(',')[1], 'base64').toString('utf8'));
+    assert.equal(manifest.sessionId, started.sessionId);
+    assert.deepEqual(
+      manifest.screenshots.map((capture) => capture.sequence),
+      Array.from({ length: capturedBeforeCrash + 1 }, (_, index) => index + 1)
+    );
+    const exported = await sendMessage(messageListener, { type: 'EXPORT_SESSION_LOGS' });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.sessionCount, 1);
+    const reportRequest = fixture.downloadRequests.find(({ filename }) => filename === exported.filename);
+    const report = JSON.parse(Buffer.from(reportRequest.url.split(',')[1], 'base64').toString('utf8'));
+    assert.equal(report.sessions[0].sessionId, started.sessionId);
+    assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_START')));
+    assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_INTERRUPTED')));
+    assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_CONTINUED_AFTER_RESTART')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('continues an interrupted folder recording only in its original capture folder', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalIndexedDb = globalThis.indexedDB;
+  const fixture = createChrome();
+  const folder = createResumeFolder();
+  const otherFolder = createResumeFolder({ withPreviousCapture: false });
+  otherFolder.directoryHandle.name = 'Unrelated captures';
+  globalThis.chrome = fixture.chrome;
+  globalThis.indexedDB = createIndexedDb();
+  const settings = { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false };
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+    });
+    await saveCaptureFolder(folder.directoryHandle);
+    await loadBackground();
+    const resumed = await sendMessage(fixture.chrome.runtime.onMessage.listeners.at(-1), {
+      type: 'RESUME_FROM_FOLDER',
+      settings
+    });
+    assert.equal(resumed.recording, true);
+    assert.equal(resumed.sequence, 2);
+    assert.equal(resumed.sessionFolderName, 'session_before_crash');
+    assert.equal(fixture.storageSnapshot().jshotzRecoveryAnchor.outputFolderName, 'session_before_crash');
+
+    await loadBackground();
+    await fixture.chrome.runtime.onStartup.listeners.at(-1)();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const interrupted = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(interrupted.recording, false);
+    assert.equal(interrupted.interruptedRecording.resumeTarget.outputFolderName, 'session_before_crash');
+    assert.equal(interrupted.completedEvidence.outputFolderName, 'session_before_crash');
+
+    // A different remembered folder must never receive the interrupted flow.
+    await saveCaptureFolder(otherFolder.directoryHandle);
+    const refused = await sendMessage(messageListener, { type: 'RESUME_FROM_FOLDER', settings });
+    assert.equal(refused.recording, false);
+    assert.match(refused.lastError, /original "session_before_crash" capture folder/);
+    assert.equal(refused.interruptedRecording.sessionId, resumed.sessionId);
+    assert.equal(otherFolder.written.size, 0);
+
+    // Re-granting the original folder keeps the interrupted session instead of starting over.
+    await saveCaptureFolder(folder.directoryHandle);
+    const prepared = await sendMessage(messageListener, { type: 'PREPARE_RESUME_FROM_FOLDER' });
+    assert.equal(prepared.sessionId, resumed.sessionId);
+    assert.equal(prepared.interruptedRecording.sessionId, resumed.sessionId);
+
+    const continued = await sendMessage(messageListener, { type: 'RESUME_FROM_FOLDER', settings });
+    assert.equal(continued.recording, true);
+    assert.equal(continued.lastError, null);
+    assert.equal(continued.sessionId, resumed.sessionId);
+    assert.deepEqual(continued.outputFolder, { name: 'session_before_crash' });
+    assert.equal(continued.sequence, 3);
+    assert.ok([...folder.written.keys()].some((name) => /^003_.*\.png$/.test(name)));
+    assert.equal(fixture.downloadRequests.filter(({ filename }) => filename.endsWith('.png')).length, 0);
+
+    await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    const manifest = JSON.parse(folder.written.get('flow-manifest.json'));
+    assert.deepEqual(manifest.screenshots.map((capture) => capture.sequence), [1, 2, 3]);
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.indexedDB = originalIndexedDb;
   }
 });
 

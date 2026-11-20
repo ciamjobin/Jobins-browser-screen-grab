@@ -42,7 +42,8 @@ documenting a process, a support case, or a step-by-step walkthrough.
    keep** to choose a custom name and PDF, Word, or both, then select **Save and stop (Ctrl+S)** or
    **Save, stop, and open file location (Ctrl+Alt+S)**. Choose **Stop without document** to keep the
    captured files and manifest without a document, or **No, delete all** to discard the session and
-   its interim backup.
+   its interim backup. Clicked **Stop recording** by mistake? Choose **Cancel – continue recording**
+   (or press **Esc**) to close the prompt and keep capturing.
 10. After keeping a stopped session, use **Generate evidences** to create another PDF, Word document,
     or both from the checked screenshots. Enter a name, choose the formats, and JShotz writes them to
     the same selected folder or Downloads session folder. If an output document already has that name,
@@ -61,6 +62,15 @@ screenshot in a capture folder; with each interim backup when saving to Download
 so a crash keeps the screenshot list and the debug log. The final copy keeps bounded screen-health
 diagnostics and matching debug-log entries to help investigate a future failure.
 
+**Export diagnostic logs** downloads a JSON report under `Downloads/Jshotz/diagnostics/`.
+JShotz keeps separate logs for the latest **20 sessions**, including earlier recordings and
+continued sessions after a crash. They cover recorder activity, saves/recovery/failures, recorded-page
+console warnings/errors and exceptions, and browser network/navigation/tab lifecycle events.
+Storage failures appear as a popup warning. Messages are bounded and common secrets are redacted
+on a best-effort basis, but logs may still contain application data: review before sharing.
+Browser-process crash dumps are not accessible to the extension. Console/error bursts above
+100 events/second are explicitly marked and suppressed to keep recording responsive.
+
 While recording, the popup shows an estimated memory pressure and screen-buffer usage. It reports
 JavaScript heap headroom when the browser exposes it and adjusts speculative screen prebuffering
 under pressure. Browser APIs do not reliably expose free physical system RAM.
@@ -73,8 +83,12 @@ keeps the latest interim PDF available.
 
 If the browser restarts during an active recording, JShotz ends that recording safely instead of
 binding it to whichever tab is currently open. The popup reports the interruption, retains the
-stored screenshots, and offers **Generate evidences**. Start a new recording for a new flow, or use
-**Resume capture from folder** to continue a folder-backed flow.
+stored screenshots, and offers **Generate evidences**. The **Capture folder:** line shows the
+original destination, which JShotz saved when the recording started. Click **Continue recording** to
+resume the same session there with the next screenshot number. Downloads recordings continue in
+the same `Downloads/Jshotz/<session>` folder without a picker. Selected-folder recordings accept only
+the original folder, so choose that folder again if the browser asks. Start a new recording for a
+new flow.
 
 To continue a folder-backed flow after a browser or extension crash, use **Resume capture from
 folder**, choose that folder, then click **Start recording**. JShotz loads that folder's screenshots,
@@ -233,6 +247,10 @@ only while something is checked) and confirm. The images, stored frames, interim
 and screen. This works while recording and after a stop, until you start a new recording.
 
 The popup shows a **Capture folder:** line naming the folder in use or remembered from an earlier session. Use **Choose a different folder** to change it, or **Detach folder** to forget it; a fresh Downloads recording also forgets an old folder, so nothing is reattached by surprise.
+Downloads recordings show `Downloads/Jshotz/<custom-session-name>`, not **None**, immediately after
+starting, while paused, and after reopening the popup. The saved destination remains visible for
+finished evidence. A permission-recovery hint names any temporary Downloads destination.
+Long folder paths wrap onto multiple lines so the full destination stays visible.
 
 After resuming a folder, the same selection list contains the earlier and newly captured screenshots.
 Only checked screenshots are included in checkpoint and final documents. Notes entered under a

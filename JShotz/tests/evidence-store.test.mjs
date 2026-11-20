@@ -9,7 +9,7 @@ async function loadStore() {
 
 // Just enough IndexedDB for evidence-store.js: keyPath / autoIncrement stores, put/add/get/getAll/
 // clear/count/openCursor+delete, and transaction completion events.
-function createFakeIndexedDb({ failWrites = false } = {}) {
+function createFakeIndexedDb(databaseOptions = {}) {
   const stores = new Map();
   const defs = new Map();
   const db = {
@@ -17,6 +17,7 @@ function createFakeIndexedDb({ failWrites = false } = {}) {
     createObjectStore(name, options = {}) {
       defs.set(name, options);
       stores.set(name, { rows: new Map(), nextKey: 1 });
+      return { createIndex() {} };
     },
     transaction(name, mode) {
       const state = stores.get(name);
@@ -41,7 +42,7 @@ function createFakeIndexedDb({ failWrites = false } = {}) {
         const req = { result: undefined, onsuccess: null };
         queueMicrotask(() => {
           try {
-            if (mode === 'readwrite' && failWrites) throw new Error('quota exceeded');
+            if (mode === 'readwrite' && databaseOptions.failWrites) throw new Error('quota exceeded');
             req.result = work();
             req.onsuccess?.();
           } catch (error) {
@@ -51,7 +52,7 @@ function createFakeIndexedDb({ failWrites = false } = {}) {
         });
         return req;
       };
-      const sortedKeys = () => [...state.rows.keys()].sort((a, b) => a - b);
+      const sortedKeys = () => [...state.rows.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
       tx.objectStore = () => ({
         put: (value) => track(() => { state.rows.set(value[options.keyPath], structuredClone(value)); }),
         add: (value) => track(() => { state.rows.set(state.nextKey++, value); }),
@@ -60,6 +61,11 @@ function createFakeIndexedDb({ failWrites = false } = {}) {
         getAll: () => track(() => sortedKeys().map((key) => state.rows.get(key))),
         clear: () => track(() => { state.rows.clear(); }),
         count: () => track(() => state.rows.size),
+        index: (keyPath) => ({
+          getAll: (value) => track(() => sortedKeys()
+            .map((key) => state.rows.get(key)).filter((row) => row[keyPath] === value)),
+          getAllKeys: (value) => track(() => sortedKeys().filter((key) => state.rows.get(key)[keyPath] === value))
+        }),
         openCursor: () => {
           const keys = sortedKeys();
           let index = 0;
@@ -234,4 +240,72 @@ test('keeps the log in chrome.storage.local when IndexedDB is unavailable', asyn
 
   await store.clearLog();
   assert.equal(data[store.LOG_KEY], undefined);
+});
+
+for (const indexed of [true, false]) {
+  test(`preserves complete session diagnostics across rollover and reload (${indexed ? 'IndexedDB' : 'storage fallback'})`, async () => {
+    const store = await loadStore();
+    const { chrome } = createChromeStorage();
+    globalThis.chrome = chrome;
+    if (indexed) globalThis.indexedDB = createFakeIndexedDb();
+    else delete globalThis.indexedDB;
+
+    await store.beginSessionLog('custom-session', { sessionFolderName: 'My_Custom_Flow' });
+    for (let index = 0; index < store.MAX_LOG_LINES + 5; index += 1) {
+      await store.appendSessionLogLine('custom-session', `activity ${index}`);
+    }
+    await store.clearLog();
+    await store.beginSessionLog('next-session');
+    await store.appendSessionLogLine('next-session', 'new flow');
+
+    const reloaded = await loadStore();
+    assert.deepEqual(await reloaded.readSessionLog('custom-session'),
+      Array.from({ length: store.MAX_LOG_LINES + 5 }, (_, index) => `activity ${index}`));
+    assert.deepEqual(await reloaded.readSessionLog('next-session'), ['new flow']);
+    await reloaded.beginSessionLog('custom-session', { resumed: true });
+    await reloaded.appendSessionLogLine('custom-session', 'continued after crash');
+    assert.equal((await reloaded.readSessionLog('custom-session')).at(-1), 'continued after crash');
+    const resumed = (await reloaded.listSessionLogs())[0];
+    assert.equal(resumed.sessionId, 'custom-session');
+    assert.equal(resumed.sessionFolderName, 'My_Custom_Flow');
+    assert.equal(resumed.resumed, true);
+  });
+
+  test(`retains only the latest 20 diagnostic sessions without deleting screenshot evidence (${indexed ? 'IndexedDB' : 'storage fallback'})`, async () => {
+    const store = await loadStore();
+    const { chrome } = createChromeStorage();
+    globalThis.chrome = chrome;
+    if (indexed) globalThis.indexedDB = createFakeIndexedDb();
+    else delete globalThis.indexedDB;
+
+    await store.putFrame({ sequence: 1, base64: 'evidence' });
+    for (let index = 0; index < 21; index += 1) {
+      await store.beginSessionLog(`session-${index}`);
+      await store.appendSessionLogLine(`session-${index}`, `activity ${index}`);
+    }
+    const sessions = await store.listSessionLogs();
+    assert.equal(sessions.length, 20);
+    assert.equal(sessions[0].sessionId, 'session-20');
+    assert.equal(sessions.at(-1).sessionId, 'session-1');
+    assert.deepEqual(await store.readSessionLog('session-0'), []);
+    assert.deepEqual(await store.readSessionLog('session-1'), ['activity 1']);
+    assert.equal((await store.getFrame(1)).base64, 'evidence');
+  });
+}
+
+test('preserves diagnostic records in fallback storage when database writes fail', async () => {
+  const store = await loadStore();
+  const { chrome } = createChromeStorage();
+  globalThis.chrome = chrome;
+  const databaseOptions = {};
+  globalThis.indexedDB = createFakeIndexedDb(databaseOptions);
+  await store.beginSessionLog('failed-db', { sessionFolderName: 'Original' });
+  await store.appendSessionLogLine('failed-db', 'before database failure');
+  databaseOptions.failWrites = true;
+  await store.beginSessionLog('failed-db', { sessionFolderName: 'Continued' });
+  await store.appendSessionLogLine('failed-db', 'write failure recovered');
+  const session = (await store.listSessionLogs())[0];
+  assert.equal(session.sessionId, 'failed-db');
+  assert.equal(session.sessionFolderName, 'Continued');
+  assert.deepEqual(await store.readSessionLog('failed-db'), ['before database failure', 'write failure recovered']);
 });
