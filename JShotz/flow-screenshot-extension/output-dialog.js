@@ -6,6 +6,7 @@ import {
 const titleEl = document.getElementById('dialogTitle');
 const summaryEl = document.getElementById('dialogSummary');
 const filenameEl = document.getElementById('outputFilename');
+const evidenceFolderNameEl = document.getElementById('evidenceFolderName');
 const pdfEl = document.getElementById('outputPdf');
 const docxEl = document.getElementById('outputDocx');
 const statusEl = document.getElementById('dialogStatus');
@@ -61,7 +62,7 @@ function showToast(message, tone = 'success') {
 
 function defaultFileName() {
   const sessionId = state?.sessionId || 'JShotz-session';
-  return mode === 'checkpoint' ? `${sessionId}_checkpoint` : sessionId;
+  return state?.suggestedOutputFilename || state?.outputFolder?.name || state?.sessionFolderName || sessionId;
 }
 
 function updateSaveControl() {
@@ -126,6 +127,13 @@ function outputMessage(reveal = false) {
 
 async function save(reveal = false) {
   if (saveEl.disabled) return;
+  if (!filenameEl.value.trim()) {
+    const message = 'Enter a file name for the evidence documents.';
+    setStatus(message, 'error');
+    showToast(message, 'error');
+    filenameEl.focus();
+    return;
+  }
   const formats = outputFormats();
   if (!formats.length) {
     const message = 'Choose PDF, Word, or both before saving.';
@@ -190,6 +198,7 @@ async function load() {
     if (!state?.recording || !state?.captures?.length) {
       throw new Error('There is no captured recording to save.');
     }
+    evidenceFolderNameEl.value = state.outputFolder?.name || state.sessionFolderName || state.sessionId;
     filenameEl.value = defaultFileName();
     summaryEl.textContent = `${selectedCaptureCount()} screenshot(s) selected.`;
     saveEl.textContent = label.button;

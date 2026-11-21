@@ -7,7 +7,6 @@
   const MAX_BODY = 6000;
   const DIAGNOSTIC_ATTRIBUTE = 'data-jshotz-diagnostics';
   const DIAGNOSTIC_EVENT = 'jshotz-diagnostics-change';
-  const nativeConsole = new Map();
   let diagnosticWindowAt = 0;
   let diagnosticCount = 0;
   let suppressedDiagnostics = 0;
@@ -54,30 +53,11 @@
     }, '*');
   }
 
-  function refreshDiagnosticHooks() {
-    const enabled = document.documentElement.getAttribute(DIAGNOSTIC_ATTRIBUTE) === '1';
-    for (const level of ['warn', 'error']) {
-      const currentConsole = window.console;
-      if (!currentConsole) continue;
-      if (enabled && !nativeConsole.has(level) && typeof currentConsole[level] === 'function') {
-        const original = currentConsole[level];
-        const wrapped = function (...args) {
-          const result = original.apply(this, args);
-          postDiagnostic({ kind: `console-${level}`, message: diagnosticText(args) });
-          return result;
-        };
-        nativeConsole.set(level, { original, wrapped });
-        currentConsole[level] = wrapped;
-      } else if (!enabled && nativeConsole.has(level)) {
-        const { original, wrapped } = nativeConsole.get(level);
-        if (currentConsole[level] === wrapped) currentConsole[level] = original;
-        nativeConsole.delete(level);
-      }
-    }
-    if (!enabled) {
-      diagnosticCount = 0;
-      suppressedDiagnostics = 0;
-    }
+  function resetDiagnosticBurst() {
+    if (document.documentElement.getAttribute(DIAGNOSTIC_ATTRIBUTE) === '1') return;
+    diagnosticWindowAt = 0;
+    diagnosticCount = 0;
+    suppressedDiagnostics = 0;
   }
 
   window.addEventListener('error', (event) => {
@@ -92,8 +72,9 @@
   window.addEventListener('unhandledrejection', (event) => {
     postDiagnostic({ kind: 'unhandled-rejection', message: diagnosticText([event.reason]) });
   });
-  document.documentElement.addEventListener(DIAGNOSTIC_EVENT, refreshDiagnosticHooks);
-  refreshDiagnosticHooks();
+  // Forwarding native console calls makes website warnings appear to originate from this extension.
+  // Observe page failures instead, without replacing the website's console methods.
+  document.documentElement.addEventListener(DIAGNOSTIC_EVENT, resetDiagnosticBurst);
 
   function trim(text) {
     const value = String(text ?? '');

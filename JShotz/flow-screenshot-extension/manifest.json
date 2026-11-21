@@ -12,6 +12,7 @@
   "permissions": [
     "tabs",
     "activeTab",
+    "clipboardRead",
     "downloads",
     "downloads.ui",
     "storage",

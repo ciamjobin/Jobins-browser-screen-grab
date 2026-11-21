@@ -13,7 +13,7 @@ async function runExporter(search, frames = [
     width: 1,
     height: 1
   }
-]) {
+], config = {}) {
   const sourcePath = new URL('../flow-screenshot-extension/exporter.js', import.meta.url);
   const source = await readFile(sourcePath, 'utf8');
   const pageFieldsSource = await readFile(new URL('../flow-screenshot-extension/page-fields.js', import.meta.url), 'utf8');
@@ -43,6 +43,8 @@ async function runExporter(search, frames = [
   const objectUrls = [];
   const revokedObjectUrls = [];
   const builtPages = [];
+  const diagnosticMessages = [];
+  const eventTimeline = [];
   let complete;
   const completed = new Promise((resolve) => {
     complete = resolve;
@@ -82,20 +84,27 @@ async function runExporter(search, frames = [
           downloadEvents.push(`ui:${options.enabled}`);
         },
         async download(options) {
+          eventTimeline.push(`download:${options.filename}`);
           downloadOptions.push(options);
           downloadEvents.push(`download:${options.filename}`);
+          if (config.downloadError) throw config.downloadError;
           return downloadOptions.length;
         },
         onChanged: {
           addListener(listener) {
             const downloadId = downloadOptions.length;
-            queueMicrotask(() => listener({ id: downloadId, state: { current: 'complete' } }));
+            queueMicrotask(() => listener({ id: downloadId, state: { current: config.outcome || 'complete' } }));
           },
           removeListener() {}
         }
       },
       runtime: {
         sendMessage(message) {
+          if (message.type === 'DOWNLOAD_DIAGNOSTIC') {
+            diagnosticMessages.push(message);
+            eventTimeline.push(`diagnostic:${message.phase}:${message.filename}`);
+            return Promise.resolve({ ok: true });
+          }
           complete(message);
         }
       }
@@ -111,9 +120,31 @@ async function runExporter(search, frames = [
     downloadEvents,
     objectUrls,
     revokedObjectUrls,
-    builtPages
+    builtPages,
+    diagnosticMessages,
+    eventTimeline
   };
 }
+
+test('persists output construction and download phases without passing document contents or Blob URLs', async () => {
+  const { result, diagnosticMessages, eventTimeline } = await runExporter('?filename=review.pdf&requestId=trace');
+  assert.equal(result.error, undefined);
+  assert.deepEqual(diagnosticMessages.map(({ phase }) => phase), ['building', 'request', 'accepted', 'completed']);
+  assert.equal(diagnosticMessages[1].bytes, 4);
+  assert.equal(diagnosticMessages[2].downloadId, 1);
+  assert.ok(eventTimeline.indexOf('diagnostic:request:review.pdf') < eventTimeline.indexOf('download:review.pdf'));
+  assert.ok(!JSON.stringify(diagnosticMessages).includes('blob:'));
+  assert.ok(diagnosticMessages.every((message) => !Object.hasOwn(message, 'dataUrl') && !Object.hasOwn(message, 'pages')));
+});
+
+test('records interrupted evidence downloads and still releases their Blob URLs', async () => {
+  const { result, diagnosticMessages, revokedObjectUrls } =
+    await runExporter('?filename=review.pdf', undefined, { outcome: 'interrupted' });
+  assert.match(result.error, /download interrupted/);
+  assert.equal(diagnosticMessages.at(-1).phase, 'failed');
+  assert.match(diagnosticMessages.at(-1).error, /interrupted/);
+  assert.deepEqual(revokedObjectUrls, ['blob:output-1']);
+});
 
 test('exports fallback PDFs with a revoked Blob URL', async () => {
   const { result, downloadOptions, objectUrls, revokedObjectUrls } =

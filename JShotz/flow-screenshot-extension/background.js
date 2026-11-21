@@ -35,6 +35,14 @@ const SESSION_FOLDERS_KEY = 'jshotzSessionFolders';
 // Where the current recording writes, saved when it starts so a crash can continue in that folder.
 const RECOVERY_ANCHOR_KEY = 'jshotzRecoveryAnchor';
 const DIAGNOSTIC_ERROR_KEY = 'jshotzDiagnosticLogError';
+const DIAGNOSTIC_CHECKPOINT_KEY = 'jshotzDiagnosticCheckpoint';
+const workerStartedAt = new Date().toISOString();
+let diagnosticCheckpointChain = Promise.resolve();
+let previousCheckpointLog = null;
+const diagnosticOperations = new Map();
+const diagnosticDownloads = new Map();
+const ownDiagnosticDownloadIds = new Set();
+let diagnosticDownloadSequence = 0;
 const OFFSCREEN_PATH = 'offscreen.html';
 
 // captureVisibleTab is rate limited; serialize captures and pace them.
@@ -166,6 +174,111 @@ function logFileSave(status, type, filename, destination) {
   logLine(`FILE_SAVE status=${status} type=${type} destination=${destination} filename=${filename}`);
 }
 
+function logPreviousWorkerCheckpoint() {
+  if (!previousCheckpointLog) {
+    previousCheckpointLog = (async () => {
+      const previous = (await chrome.storage.local.get(DIAGNOSTIC_CHECKPOINT_KEY))[DIAGNOSTIC_CHECKPOINT_KEY];
+      if (previous && previous.workerStartedAt !== workerStartedAt) {
+        logLine(`PREVIOUS_WORKER_CHECKPOINT phase=${previous.lastOperation?.phase || 'unknown'} ${JSON.stringify(previous, null, 1)}`);
+        for (const operation of previous.inFlight || []) {
+          logLine(`PREVIOUS_IN_FLIGHT ${JSON.stringify(operation, null, 1)}`);
+        }
+        await flushLog();
+      }
+    })().catch(reportDiagnosticLogFailure);
+  }
+  return previousCheckpointLog;
+}
+
+function diagnosticCheckpoint(operation, phase, details = {}, finished = false) {
+  diagnosticCheckpointChain = diagnosticCheckpointChain.then(async () => {
+    await logPreviousWorkerCheckpoint();
+    const state = await getState();
+    const at = new Date().toISOString();
+    const safeDetails = Object.fromEntries(Object.entries(details).map(([key, value]) => [
+      key, typeof value === 'string'
+        ? compactLogText(value.replace(/(?:data|blob):[^\s"']+/gi, '[omitted]')).slice(0, 500)
+        : value
+    ]));
+    if (finished) diagnosticOperations.delete(operation);
+    else diagnosticOperations.set(operation, { operation, phase, at, ...safeDetails });
+    const checkpoint = {
+      at, workerStartedAt, sessionId: state.sessionId,
+      lastOperation: { operation, phase, ...safeDetails },
+      inFlight: [...diagnosticOperations.values()].slice(-50),
+      inFlightOmittedCount: Math.max(0, diagnosticOperations.size - 50),
+      pendingCaptureCount,
+      lifecycleBusy: lifecycleBusy(),
+      memory: currentMemoryStatus()
+    };
+    await chrome.storage.local.set({ [DIAGNOSTIC_CHECKPOINT_KEY]: checkpoint });
+    logLine(`OPERATION_CHECKPOINT phase=${phase} ${JSON.stringify(checkpoint, null, 1)}`);
+    await flushLog();
+  }).catch(reportDiagnosticLogFailure);
+  return diagnosticCheckpointChain;
+}
+
+function rememberDiagnosticDownload(id, details) {
+  if (!Number.isSafeInteger(id)) return;
+  ownDiagnosticDownloadIds.add(id);
+  if (ownDiagnosticDownloadIds.size > 256) {
+    ownDiagnosticDownloadIds.delete(ownDiagnosticDownloadIds.values().next().value);
+  }
+  diagnosticDownloads.set(id, details);
+}
+
+async function acceptDiagnosticDownload(id, details) {
+  rememberDiagnosticDownload(id, details);
+  await diagnosticCheckpoint(details.operation, 'download-accepted', { ...details, id });
+  try {
+    const item = (await chrome.downloads.search({ id }))[0];
+    if (item?.state === 'complete' || item?.state === 'interrupted') {
+      await recordDownloadEvent('changed', { id, state: { current: item.state } });
+    }
+  } catch (error) {
+    await reportDiagnosticLogFailure(error);
+  }
+}
+
+async function recordDownloadEvent(kind, change) {
+  try {
+    const id = change.id;
+    const item = change;
+    if (!ownDiagnosticDownloadIds.has(id)) {
+      // Chrome omits ownership from onCreated; search exposes the extension that requested it.
+      const owner = kind === 'created' && item.byExtensionId
+        ? item
+        : (await chrome.downloads.search({ id }))[0];
+      if (!owner || !chrome.runtime.id || owner.byExtensionId !== chrome.runtime.id) return;
+      ownDiagnosticDownloadIds.add(id);
+      if (ownDiagnosticDownloadIds.size > 256) {
+        ownDiagnosticDownloadIds.delete(ownDiagnosticDownloadIds.values().next().value);
+      }
+    }
+    const details = { id };
+    const fields = ['state', 'error', 'danger', 'paused', 'canResume', 'exists', 'mime', 'totalBytes', 'fileSize', 'startTime', 'endTime'];
+    for (const field of fields) {
+      const value = kind === 'created' ? item[field] : change[field]?.current;
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        details[field] = value;
+      }
+    }
+    const filename = kind === 'created' ? item.filename : change.filename?.current;
+    if (filename) details.actualFilename = String(filename).split(/[\\/]/).pop().slice(0, 200);
+    logLine(`DOWNLOAD_EVENT kind=${kind} data=${JSON.stringify(details, null, 1)}`);
+    const request = diagnosticDownloads.get(id);
+    if (request && (details.state === 'complete' || details.state === 'interrupted')) {
+      await diagnosticCheckpoint(request.operation, details.state, {
+        ...request, ...details, elapsedMs: Date.now() - request.startedAt
+      }, true);
+      diagnosticDownloads.delete(id);
+    }
+    await flushLog();
+  } catch (error) {
+    await reportDiagnosticLogFailure(error);
+  }
+}
+
 function logCaptureRequest(sequence, captureRequest) {
   const { reason, label, target, expectedUrl, expectedTitle, bufferedViewportDataUrl, bufferedScreenFrameId } = captureRequest;
   logLine(
@@ -269,6 +382,11 @@ async function getState() {
   return {
     ...defaultState,
     ...state,
+    // Older releases treated a declined offer or missing DevTools signal as a capture error.
+    lastError: typeof state.lastError === 'string' &&
+      (state.lastError.startsWith('DevTools was opened but screen sharing was not started,') ||
+        state.lastError === 'Open DevTools before enabling Screen / window capture.')
+      ? null : state.lastError ?? null,
     screenShareStatus,
     screenShareId: typeof state.screenShareId === 'string' ? state.screenShareId : null,
     screenDiagnostics: sanitizeScreenDiagnostics(state.screenDiagnostics),
@@ -565,8 +683,23 @@ async function setDownloadUi(enabled) {
 // MV3 workers may be restarted between captures. Reassert the profile-level setting at the
 // actual download boundary so a later PNG cannot reopen Chrome's Downloads bubble.
 async function downloadWithHiddenUi(options) {
+  const operation = `download:${++diagnosticDownloadSequence}`;
+  const startedAt = Date.now();
+  const details = {
+    operation, startedAt, filename: options.filename,
+    source: String(options.url || '').startsWith('data:') ? 'data-url' : 'blob-or-browser-url',
+    dataUrlChars: String(options.url || '').startsWith('data:') ? options.url.length : null
+  };
+  await diagnosticCheckpoint(operation, 'download-request', details);
   await setDownloadUi(false);
-  return chrome.downloads.download(options);
+  try {
+    const id = await chrome.downloads.download(options);
+    await acceptDiagnosticDownload(id, details);
+    return id;
+  } catch (error) {
+    await diagnosticCheckpoint(operation, 'download-failed', { ...details, error: error.message }, true);
+    throw error;
+  }
 }
 
 function screenShareAlertNeeded(state) {
@@ -819,43 +952,72 @@ async function closeScreenWindow() {
 async function openScreenWindow() {
   await closeScreenWindow();
 
-  const win = await chrome.windows.create({
-    url: 'capture-window.html',
-    type: 'popup',
-    width: 520,
-    height: 340,
-    focused: true
+  let win = null;
+  let settled = false;
+  let resolveResult;
+  const earlyMessages = [];
+  const removedWindows = new Set();
+  const resultPromise = new Promise((resolve) => {
+    resolveResult = resolve;
   });
-  await setState({ screenWindowId: win.id });
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (result.error) logLine(`SCREEN_SELECTION_FAILED windowId=${win?.id ?? 'pending'} error=${result.error}`);
+    resolveResult(result);
+  };
+  const closedResult = () => ({ error: 'The sharing window was closed before sharing started.' });
+  const onMessage = (message, sender) => {
+    const ready = message?.type === 'SCREEN_READY' && isHealthyScreenReady(message);
+    if (message?.source !== 'screen-window' ||
+        !(ready || message.type === 'SCREEN_UNHEALTHY')) return;
+    if (!win) {
+      earlyMessages.push({ message, sender });
+      return;
+    }
+    if (Number.isSafeInteger(sender?.tab?.windowId) && sender.tab.windowId !== win.id) return;
+    if (ready) finish({ ok: true, screen: message });
+    else finish({ error: `Screen sharing was not started: ${message.error || 'The selected source was not usable.'}` });
+  };
+  const onRemoved = (windowId) => {
+    if (!win) removedWindows.add(windowId);
+    else if (windowId === win.id) finish(closedResult());
+  };
+  const timer = setTimeout(
+    () => finish({ error: 'Timed out waiting for screen sharing to start.' }),
+    180000
+  );
 
-  const result = await new Promise((resolve) => {
-    const finish = (result) => {
-      clearTimeout(timer);
-      chrome.runtime.onMessage.removeListener(onMessage);
-      chrome.windows.onRemoved.removeListener(onRemoved);
-      resolve(result);
-    };
-    const onMessage = (message) => {
-      if (message?.type === 'SCREEN_READY' && isHealthyScreenReady(message)) {
-        finish({ ok: true, screen: message });
-      }
-    };
-    const onRemoved = (windowId) => {
-      if (windowId === win.id) finish({ error: 'The sharing window was closed before sharing started.' });
-    };
-    const timer = setTimeout(
-      () => finish({ error: 'Timed out waiting for screen sharing to start.' }),
-      180000
-    );
+  // The helper can close or report readiness before create() returns or storage finishes writing.
+  chrome.runtime.onMessage.addListener(onMessage);
+  chrome.windows.onRemoved.addListener(onRemoved);
+  try {
+    win = await chrome.windows.create({
+      url: 'capture-window.html',
+      type: 'popup',
+      width: 520,
+      height: 340,
+      focused: true
+    });
+    if (removedWindows.has(win.id)) {
+      finish(closedResult());
+    } else {
+      await setState({ screenWindowId: win.id });
+      for (const { message, sender } of earlyMessages) onMessage(message, sender);
+    }
 
-    chrome.runtime.onMessage.addListener(onMessage);
-    chrome.windows.onRemoved.addListener(onRemoved);
-  });
-
-  // Minimise the helper once its freshly selected source has been validated so the helper itself
-  // never becomes evidence. It is restored only by a real screen-health failure.
-  if (result.ok) await minimizeScreenWindow(win.id);
-  return result;
+    const result = await resultPromise;
+    if (result.ok) await minimizeScreenWindow(win.id);
+    return result;
+  } catch (error) {
+    finish({ error: error.message });
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    chrome.runtime.onMessage.removeListener(onMessage);
+    chrome.windows.onRemoved.removeListener(onRemoved);
+  }
 }
 
 /* ------------------------------------------------------------------ capture */
@@ -2144,6 +2306,8 @@ const FULL_PAGE_REASONS = new Set(['manual-hotkey', 'manual']);
 let debuggerTabId = null;
 const devToolsPortsByTab = new Map();
 const devToolsLastSeenByTab = new Map();
+const devToolsObservedOpenByTab = new Set();
+let modeSwitchGeneration = 0;
 const devToolsExpiryTimersByTab = new Map();
 const DEVTOOLS_PRESENCE_LEASE_MS = 3500;
 
@@ -2160,7 +2324,10 @@ async function markDevToolsPresence(tabId, open) {
   if (!Number.isSafeInteger(tabId)) return;
   clearTimeout(devToolsExpiryTimersByTab.get(tabId));
   devToolsExpiryTimersByTab.delete(tabId);
-  if (open) devToolsLastSeenByTab.set(tabId, Date.now());
+  if (open) {
+    devToolsObservedOpenByTab.add(tabId);
+    devToolsLastSeenByTab.set(tabId, Date.now());
+  }
   else devToolsLastSeenByTab.delete(tabId);
   await applyDevToolsPresence(tabId, open);
   if (open) {
@@ -2191,6 +2358,16 @@ async function autoSwitchToScreenForDevTools(tabId) {
   autoScreenSwitchInFlight = true;
   const { sessionId } = state;
   const generation = modeSwitchGeneration;
+  const commitScreenMode = async () => {
+    const latest = await getState();
+    if (!latest.recording || latest.sessionId !== sessionId || latest.tabId !== tabId ||
+        generation !== modeSwitchGeneration || !isDevToolsOpenForTab(tabId)) {
+      logLine('DEVTOOLS_AUTO_SCREEN not-switched reason=state-changed');
+      await flushLog();
+      return latest;
+    }
+    return switchCaptureMode('screen');
+  };
   logLine(`DEVTOOLS_AUTO_SCREEN started from=${state.settings.captureMode}`);
   void (async () => {
     try {
@@ -2198,9 +2375,11 @@ async function autoSwitchToScreenForDevTools(tabId) {
       // closing and reopening DevTools does not ask for the screen again each time.
       const current = await getState();
       if (hasConfirmedScreenShare(current) && Number.isSafeInteger(current.screenWindowId)) {
-        settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('screen'));
-        await settingsUpdateChain;
-        logLine('DEVTOOLS_AUTO_SCREEN switched to=screen reusedShare=true');
+        settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(commitScreenMode);
+        const switched = await settingsUpdateChain;
+        if (switched.settings.captureMode === 'screen') {
+          logLine('DEVTOOLS_AUTO_SCREEN switched to=screen reusedShare=true');
+        }
         return;
       }
       await ensureOffscreen();
@@ -2214,9 +2393,9 @@ async function autoSwitchToScreenForDevTools(tabId) {
       if (result.ok && isHealthyScreenReady(result.screen) && !stale) {
         const accepted = await acceptHealthyScreenShare(result.screen);
         if (accepted.accepted) {
-          settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('screen'));
-          await settingsUpdateChain;
-          logLine('DEVTOOLS_AUTO_SCREEN switched to=screen');
+          settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(commitScreenMode);
+          const switched = await settingsUpdateChain;
+          if (switched.settings.captureMode === 'screen') logLine('DEVTOOLS_AUTO_SCREEN switched to=screen');
           return;
         }
       }
@@ -2224,10 +2403,7 @@ async function autoSwitchToScreenForDevTools(tabId) {
       if (latest.settings.captureMode !== 'screen') await closeScreenWindow();
       if (latest.recording && latest.sessionId === sessionId && latest.settings.captureMode !== 'screen') {
         logLine(`DEVTOOLS_AUTO_SCREEN not-switched reason=${result.error || (stale ? 'state-changed' : 'share-rejected')}`);
-        await setState({
-          lastError: 'DevTools was opened but screen sharing was not started, so JShotz is still ' +
-            'capturing in Tab mode. Choose Screen / window to switch.'
-        });
+        await flushLog();
       }
     } catch (error) {
       logLine(`DEVTOOLS_AUTO_SCREEN failed error=${error?.message || error}`);
@@ -2269,14 +2445,19 @@ async function revertToTabWhenDevToolsClosed(tabId) {
 }
 
 async function applyDevToolsPresence(tabId, open) {
+  const generation = modeSwitchGeneration;
+  // A missing signal is not a close event: manual screen sharing must also work without DevTools.
+  const wasOpen = devToolsObservedOpenByTab.has(tabId);
   if (open) {
     cancelRevertToTab(tabId);
     await autoSwitchToScreenForDevTools(tabId);
   } else {
+    devToolsObservedOpenByTab.delete(tabId);
     devToolsEvaluatedByTab.delete(tabId);
   }
   const state = await getState();
-  if (!open && state.recording && state.tabId === tabId && state.settings.captureMode === 'screen') {
+  if (!open && wasOpen && generation === modeSwitchGeneration &&
+      state.recording && state.tabId === tabId && state.settings.captureMode === 'screen') {
     scheduleRevertToTab(tabId);
   }
   if (!state.recording || state.tabId !== tabId || !state.settings.devToolsCaptureRequested) return;
@@ -2290,7 +2471,7 @@ async function applyDevToolsPresence(tabId, open) {
     await askScreen('SCREEN_SET_ACTIVE', { active: state.settings.captureMode === 'screen' });
   }
   logLine(
-    `DEVTOOLS_${open ? 'OPENED' : 'CLOSED'} mode=${state.settings.captureMode} ` +
+    `DEVTOOLS_${open ? 'OPENED' : wasOpen ? 'CLOSED' : 'NOT_REPORTED'} mode=${state.settings.captureMode} ` +
       `screenStatus=${state.screenShareStatus}`
   );
   await flushLog();
@@ -4401,8 +4582,22 @@ async function persistCapture({
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
 
   const { settings } = state;
-  await ensureOffscreen();
-  if (!isActiveCapture(await getState(), sessionId, captureGeneration)) return;
+  const operation = `capture:${requestSequence}`;
+  const processingDetails = {
+    requestSequence, captureSequence: state.sequence + 1, originSessionId: sessionId,
+    mode, reason, inputChars: rawDataUrl.length
+  };
+  await diagnosticCheckpoint(operation, 'image-worker-prepare', processingDetails);
+  try {
+    await ensureOffscreen();
+  } catch (error) {
+    await diagnosticCheckpoint(operation, 'image-worker-failed', { ...processingDetails, error: error.message }, true);
+    throw error;
+  }
+  if (!isActiveCapture(await getState(), sessionId, captureGeneration)) {
+    await diagnosticCheckpoint(operation, 'image-worker-cancelled', processingDetails, true);
+    return;
+  }
 
   const capturedAt = new Date();
   const actionTime = new Date(actionAt);
@@ -4414,6 +4609,8 @@ async function persistCapture({
   const restoreQueuedApiRows = () => {
     if (usesQueuedApiRows && apiRows.length) apiQueue = [...apiRows, ...apiQueue].slice(-12);
   };
+  await diagnosticCheckpoint(operation, 'image-processing', processingDetails);
+  const processingStartedAt = Date.now();
   const processed = await askOffscreen('OFFSCREEN_PROCESS', {
     dataUrl: rawDataUrl,
     titleBar: titleBar ? { title, url } : null,
@@ -4427,6 +4624,15 @@ async function persistCapture({
     highlightReference,
     trimBlankMargins: Boolean(fullPageInfo)
   });
+  await diagnosticCheckpoint(operation, processed?.error ? 'image-processing-failed' : 'image-processed', {
+    ...processingDetails,
+    elapsedMs: Date.now() - processingStartedAt,
+    width: processed?.jpeg?.width || 0,
+    height: processed?.jpeg?.height || 0,
+    jpegBase64Chars: processed?.jpeg?.base64?.length || 0,
+    pngDataUrlChars: processed?.pngDataUrl?.length || 0,
+    ...(processed?.error ? { error: processed.error } : {})
+  }, true);
   const rawHash = hashText(rawDataUrl);
   logLine(
     `PERSIST_CAPTURE #${requestSequence} seq=${sequence} hash=${rawHash} ` +
@@ -4577,6 +4783,58 @@ async function persistCapture({
     queueInterimOutput(state.sessionId, sequence);
   }
   return entry;
+}
+
+function captureClipboard(dataUrl, sessionId) {
+  if (captureDrainInProgress || lifecycleBusy()) {
+    throw new Error('Wait for the current recording operation before adding a clipboard screenshot.');
+  }
+  if (typeof dataUrl !== 'string' || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataUrl)) {
+    throw new Error('The clipboard does not contain a supported screenshot image.');
+  }
+  const requestedState = getState();
+  const pipelineEpoch = capturePipelineEpoch;
+  const startedAt = Date.now();
+  const requestSequence = ++captureRequestSequence;
+  pendingCaptureCount += 1;
+  const operation = captureChain.then(async () => {
+    const requested = await requestedState;
+    const state = await getState();
+    if (
+      pipelineEpoch !== capturePipelineEpoch ||
+      !sessionId || requested.sessionId !== sessionId ||
+      !isActiveCapture(state, sessionId, requested.captureGeneration)
+    ) {
+      throw new Error('The recording changed or is paused. Continue recording, then add the clipboard screenshot again.');
+    }
+    const entry = await persistCapture({
+      rawDataUrl: dataUrl,
+      title: 'Relevant Screenshots from Clipboard',
+      url: '',
+      reason: 'clipboard',
+      startedAt,
+      actionAt: startedAt,
+      requestSequence,
+      sessionId,
+      captureGeneration: requested.captureGeneration,
+      mode: 'clipboard',
+      apiRows: [],
+      titleBar: false
+    });
+    if (!entry) throw new Error('The recording changed before the clipboard screenshot could be saved. Try again.');
+    return getState();
+  });
+  captureChain = operation.catch((error) => {
+    logLine(`CLIPBOARD_CAPTURE_FAILED request=${requestSequence} error=${error.message}`);
+  }).finally(() => {
+    if (pipelineEpoch === capturePipelineEpoch) {
+      pendingCaptureCount = Math.max(0, pendingCaptureCount - 1);
+    }
+    if (pendingCaptureCount === 0 && queuedInterimOutputRequest && !interimOutputRunning) {
+      startInterimOutputWorker();
+    }
+  });
+  return operation;
 }
 
 function shortUrl(url) {
@@ -5185,7 +5443,6 @@ async function exportOutputsToSelectedFolder(directoryHandle, outputFiles, exclu
 
 // Switches capture source mid-recording without stopping. The mode is committed immediately, but
 // Screen mode is never allowed to degrade into tab capture while a picker or recovery is pending.
-let modeSwitchGeneration = 0;
 let settingsUpdateChain = Promise.resolve();
 
 async function switchCaptureMode(newMode) {
@@ -5513,9 +5770,6 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
     await ensureOffscreen();
 
     if (merged.captureMode === 'screen') {
-      if (!isDevToolsOpenForTab(tab.id)) {
-        throw new Error('Open DevTools before enabling Screen / window capture.');
-      }
       const result = await openScreenWindow();
       if (result.error || !isHealthyScreenReady(result.screen)) {
         throw new Error(result.error || 'The selected screen did not produce healthy video frames.');
@@ -5789,9 +6043,6 @@ async function resumeRecordingFromFolder(tab, settings) {
   try {
     await ensureOffscreen();
     if (merged.captureMode === 'screen') {
-      if (!isDevToolsOpenForTab(tab.id)) {
-        throw new Error('Open DevTools before enabling Screen / window capture.');
-      }
       const result = await openScreenWindow();
       if (result.error || !isHealthyScreenReady(result.screen)) {
         throw new Error(result.error || 'The selected screen did not produce healthy video frames.');
@@ -5927,9 +6178,6 @@ async function continueInterruptedRecording(tab, settings) {
   try {
     await ensureOffscreen();
     if (merged.captureMode === 'screen') {
-      if (!isDevToolsOpenForTab(tab.id)) {
-        throw new Error('Open DevTools before enabling Screen / window capture.');
-      }
       const result = await openScreenWindow();
       if (result.error || !isHealthyScreenReady(result.screen)) {
         throw new Error(result.error || 'The selected screen did not produce healthy video frames.');
@@ -6106,7 +6354,8 @@ async function downloadedOutputFileExists(filename) {
     const downloads = await chrome.downloads.search({});
     return downloads.some((download) => {
       const downloadedName = String(download?.filename || '').replace(/\\/g, '/');
-      return downloadedName === relativeFilename || downloadedName.endsWith(`/${relativeFilename}`);
+      return downloadedName.toLowerCase() === relativeFilename.toLowerCase() ||
+        downloadedName.toLowerCase().endsWith(`/${relativeFilename.toLowerCase()}`);
     });
   } catch {
     return false;
@@ -6126,11 +6375,15 @@ function evidenceFolderName(directory) {
   return String(directory || '').replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || 'evidence';
 }
 
-async function timestampedOutputFiles(folderName, formats, directoryHandle, downloadDirectory) {
-  const base = sanitize(folderName, 100);
+async function chooseOutputFiles(requestedFilename, folderName, formats, directoryHandle, downloadDirectory) {
+  const customName = typeof requestedFilename === 'string' && requestedFilename.trim().length > 0;
+  const base = customName ? outputFilenameBase(requestedFilename, folderName) : sanitize(folderName, 100);
   const timestamp = fileTimestamp(new Date());
   for (let index = 0; index < 100; index += 1) {
-    const outputFiles = outputFilesFor(versionedEvidenceBase(base, timestamp, index), base, formats);
+    const candidate = customName && index === 0
+      ? base
+      : versionedEvidenceBase(base, timestamp, customName ? index - 1 : index);
+    const outputFiles = outputFilesFor(candidate, base, formats);
     const exists = await Promise.all(outputFiles.map((output) => (
       directoryHandle
         ? folderOutputFileExists(directoryHandle, output.filename)
@@ -6141,9 +6394,10 @@ async function timestampedOutputFiles(folderName, formats, directoryHandle, down
   throw new Error('Could not choose an unused evidence document name.');
 }
 
-async function evidenceOutputFiles(evidence, formats, directoryHandle) {
+async function evidenceOutputFiles(evidence, formats, directoryHandle, requestedFilename) {
   const downloadDirectory = evidenceDownloadDirectory(evidence);
-  return timestampedOutputFiles(
+  return chooseOutputFiles(
+    requestedFilename,
     directoryHandle?.name || evidence.outputFolderName || evidenceFolderName(downloadDirectory),
     formats,
     directoryHandle,
@@ -6253,7 +6507,8 @@ async function exportOutputNow(requestedOutputFilename, outputFormats, excludedS
     ? await writableSelectedCaptureFolder(state)
     : null;
   const downloadDirectory = sessionDownloadDirectory(state);
-  const outputFiles = await timestampedOutputFiles(
+  const outputFiles = await chooseOutputFiles(
+    requestedOutputFilename,
     selectedFolder?.name || evidenceFolderName(downloadDirectory),
     formats,
     selectedFolder,
@@ -6278,15 +6533,11 @@ async function exportOutputNow(requestedOutputFilename, outputFormats, excludedS
   };
 }
 
-function checkpointOutputFilename(sessionId) {
-  return `${sessionId}_checkpoint_${fileTimestamp(new Date())}`;
-}
-
 async function saveFlow(requestedOutputFilename, excludedSequences, outputFormats) {
   const state = await recoverRecordingSession(undefined, true);
   if (!state.recording) return setState({ lastError: 'Not currently recording.' });
   return exportOutputNow(
-    requestedOutputFilename || checkpointOutputFilename(state.sessionId),
+    requestedOutputFilename,
     outputFormats,
     excludedSequences
   );
@@ -6344,7 +6595,7 @@ async function generateEvidence(requestedOutputFilename, excludedSequences, outp
     return setState({ lastError: 'The completed screenshots are no longer available for evidence generation.' });
   }
 
-  const outputFiles = await evidenceOutputFiles(evidence, formats, selectedFolder);
+  const outputFiles = await evidenceOutputFiles(evidence, formats, selectedFolder, requestedOutputFilename);
   logLine(`EVIDENCE_EXPORT formats=${Object.entries(formats).filter(([, enabled]) => enabled).map(([format]) => format).join(',')} excluded=${excluded.length}`);
 
   // Evidence is generated after the recording ended, when the normal recording-level download
@@ -6525,7 +6776,8 @@ async function stopRecording(
       logLine(`OUTPUT_EXPORT final formats=${Object.entries(formats).filter(([, enabled]) => enabled).map(([format]) => format).join(',')} excluded=${excluded.length} captures=${state.captures.length}`);
       const selectedFolder = savedToFolder ? await writableSelectedCaptureFolder(state) : null;
       const downloadDirectory = sessionDownloadDirectory(state);
-      outputFiles = await timestampedOutputFiles(
+      outputFiles = await chooseOutputFiles(
+        requestedOutputFilename,
         selectedFolder?.name || evidenceFolderName(downloadDirectory),
         formats,
         selectedFolder,
@@ -6712,8 +6964,9 @@ async function isRecordedTab(tabId) {
 }
 
 function isTrackableFlowTab(tab) {
-  const url = String(tab?.url || '');
-  return !url || /^(?:https?:|chrome:\/\/newtab|edge:\/\/newtab|about:(?:blank|newtab))/i.test(url);
+  // New helper tabs can activate before url commits; pendingUrl already identifies the extension UI.
+  const urls = [tab?.url, tab?.pendingUrl].filter(Boolean);
+  return urls.every((url) => /^(?:https?:|chrome:\/\/newtab|edge:\/\/newtab|about:(?:blank|newtab))/i.test(String(url)));
 }
 
 // Whichever of the session's tabs the user is actually looking at is the one background-driven
@@ -6725,6 +6978,10 @@ async function adoptActiveTab(tabId) {
   if (!state.recording || tabId === state.tabId) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !isTrackableFlowTab(tab)) return;
+  if (Number.isSafeInteger(state.screenWindowId) && tab.windowId === state.screenWindowId) {
+    logLine(`SCREEN_HELPER_TAB_IGNORED tabId=${tabId} windowId=${tab.windowId}`);
+    return;
+  }
   logLine(`ACTIVE_TAB now tabId=${tabId} url=${shortUrl(tab.url || '')}`);
   await trackSessionTab(state, tab);
   const next = await setState({ tabId, windowId: tab.windowId });
@@ -6863,11 +7120,13 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
 // display it also determines what actually shows up in the capture. Bring the new tab forward, and
 // treat it as part of the same recording so switching between it and its opener keeps capturing.
 chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!isTrackableFlowTab(tab)) return;
   const linkTarget = claimNewTabLinkTarget(tab);
   try {
     const sourceTabId = linkTarget?.sourceTabId ?? tab.openerTabId;
     const state = await recoverRecordingSession(sourceTabId);
     if (!state.recording) return;
+    if (Number.isSafeInteger(state.screenWindowId) && tab.windowId === state.screenWindowId) return;
     if (state.trackedTabIds.includes(sourceTabId)) {
       await trackAndFocusNewTab(state, tab);
     } else if (tab.active && isTrackableFlowTab(tab)) {
@@ -6947,6 +7206,12 @@ chrome.debugger?.onDetach?.addListener((source, reason) => recordBrowserEvent('d
   tabId: source.tabId, reason: String(reason || '').slice(0, 100)
 }));
 
+chrome.downloads?.onCreated?.addListener((item) => recordDownloadEvent('created', item));
+chrome.downloads?.onChanged?.addListener((change) => {
+  if (!['state', 'error', 'danger', 'paused', 'canResume', 'exists', 'filename', 'mime', 'totalBytes', 'fileSize', 'endTime'].some((key) => change[key])) return;
+  return recordDownloadEvent('changed', change);
+});
+
 globalThis.addEventListener?.('error', (event) => {
   logLine(`EXTENSION_ERROR message=${event.message} source=${diagnosticUrl(event.filename)} line=${event.lineno || 0}`);
 });
@@ -6955,6 +7220,8 @@ globalThis.addEventListener?.('unhandledrejection', (event) => {
 });
 
 async function exportSessionDiagnostics() {
+  await logPreviousWorkerCheckpoint();
+  await diagnosticCheckpointChain;
   logLine('DIAGNOSTICS_EXPORT_REQUEST');
   await flushLog();
   const sessions = await listSessionLogs();
@@ -6969,7 +7236,9 @@ async function exportSessionDiagnostics() {
     exportedAt: new Date().toISOString(),
     retention: 'latest 20 sessions',
     warning,
-    browserLogScope: 'Recorded-tab console warnings/errors, exceptions, resource/network/navigation failures and lifecycle events. Browser-process crash logs are unavailable.',
+    workerStartedAt,
+    lastOperationCheckpoint: (await chrome.storage.local.get(DIAGNOSTIC_CHECKPOINT_KEY))[DIAGNOSTIC_CHECKPOINT_KEY] || null,
+    browserLogScope: 'Recorded-tab console warnings/errors, exceptions, resource/network/navigation failures and lifecycle events; JShotz download lifecycle/security changes and clipboard/image/output operation checkpoints. Browser-process crash logs are unavailable.',
     sessions: exportedSessions
   };
   const filename = `Jshotz/diagnostics/JShotz-session-logs-${fileTimestamp(new Date())}.json`;
@@ -6978,6 +7247,7 @@ async function exportSessionDiagnostics() {
   });
   const status = await waitForDownloadCompletion(downloadId);
   if (status !== 'complete') throw new Error(`Diagnostic log download did not complete (${status || 'unknown'}).`);
+  await diagnosticCheckpointChain;
   logLine(`DIAGNOSTICS_EXPORT_COMPLETED sessions=${sessions.length} filename=${filename}`);
   return { ok: true, filename, sessionCount: sessions.length, warning };
 }
@@ -6988,6 +7258,7 @@ async function recoverAfterBrowserRestart() {
     .catch(() => {})
     .then(async () => {
       try {
+        await logPreviousWorkerCheckpoint();
         const state = await interruptRecordingAfterBrowserRestart();
         if (!state.recording && state.pendingResumeFolder?.name) {
           await setState({ pendingResumeFolder: null });
@@ -7008,7 +7279,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === 'offscreen' || message?.target === 'screen') return false;
   const activityTypes = new Set([
     'START', 'STOP', 'RESUME_FROM_FOLDER', 'PREPARE_RESUME_FROM_FOLDER', 'SET_PAUSED',
-    'SET_SETTINGS', 'CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'GENERATE_EVIDENCE',
+    'SET_SETTINGS', 'CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'CAPTURE_CLIPBOARD', 'GENERATE_EVIDENCE',
     'SAVE_FLOW', 'DELETE_CAPTURES', 'SET_PDF_EXCLUSIONS', 'RECONNECT_CAPTURE_FOLDER',
     'DETACH_CAPTURE_FOLDER', 'RESET_RECORDING', 'REOPEN_SCREEN_SHARE', 'EXPORT_SESSION_LOGS',
     'SET_CAPTURE_NOTE', 'OPEN_OUTPUT_DIALOG', 'CANCEL_ACTION'
@@ -7024,7 +7295,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         `paused=${response?.paused ?? 'n/a'} sequence=${response?.sequence ?? 'n/a'} ` +
         `mode=${response?.settings?.captureMode || 'n/a'} error=${response?.error || response?.lastError || 'none'}`);
     }
-    flushLog().then(() => reply(response)).catch((error) => {
+    Promise.all([flushLog(), diagnosticCheckpointChain]).then(() => reply(response)).catch((error) => {
       console.warn('Could not return the recorded activity result:', error);
     });
   };
@@ -7033,11 +7304,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.type) {
       case 'GET_STATE':
         {
+          await logPreviousWorkerCheckpoint();
           const state = await withDevToolsStatus(await recoverRecordingSession());
           await flushLog();
           const diagnosticLogError = (await chrome.storage.local.get(DIAGNOSTIC_ERROR_KEY))[DIAGNOSTIC_ERROR_KEY] || diagnosticLogWarning;
+          const outputFolderName = state.outputFolder?.name || state.completedEvidence?.outputFolderName ||
+            evidenceFolderName(state.completedEvidence?.downloadDirectory || sessionDownloadDirectory(state));
           sendResponse({
             ...state,
+            suggestedOutputFilename: versionedEvidenceBase(sanitize(outputFolderName, 100), fileTimestamp(new Date()), 0),
             diagnosticLogError,
             pendingCaptureCount,
             lifecycleBusy: lifecycleBusy(),
@@ -7079,7 +7354,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           logLine('ACTIVITY stop-cancelled recording-continues');
           await flushLog();
         }
+        const phases = ['clipboard-read-start', 'clipboard-image-found', 'clipboard-image-ready', 'clipboard-read-failed', 'clipboard-import-failed'];
+        if (state.recording && message.sessionId === state.sessionId && phases.includes(message.activity)) {
+          const details = { elapsedMs: Math.max(0, Number(message.elapsedMs) || 0) };
+          if (['image/png', 'image/jpeg', 'image/webp'].includes(message.mime)) details.mime = message.mime;
+          if (Number.isSafeInteger(message.bytes) && message.bytes >= 0) details.bytes = message.bytes;
+          if (message.activity.endsWith('failed')) {
+            details.error = String(message.error || '').slice(0, 300);
+          }
+          await diagnosticCheckpoint(`clipboard-read:${state.sessionId}`, message.activity, details,
+            message.activity === 'clipboard-image-ready' || message.activity.endsWith('failed'));
+        }
         sendResponse({ ok: true });
+        break;
+      }
+
+      case 'DOWNLOAD_DIAGNOSTIC': {
+        if (!['building', 'request', 'accepted', 'completed', 'failed'].includes(message.phase) ||
+            !['pdf', 'docx'].includes(message.format) ||
+            sender.url && !sender.url.startsWith(chrome.runtime.getURL('exporter.html'))) {
+          sendResponse({ error: 'Invalid output diagnostic event.' });
+          break;
+        }
+        const details = {
+          operation: `export:${String(message.requestId || '').slice(0, 100)}:${message.format}`,
+          filename: String(message.filename || '').slice(0, 300),
+          format: message.format,
+          startedAt: Number(message.startedAt) || Date.now(),
+          bytes: Math.max(0, Number(message.bytes) || 0),
+          elapsedMs: Math.max(0, Number(message.elapsedMs) || 0)
+        };
+        if (message.phase === 'failed') details.error = String(message.error || '').slice(0, 300);
+        if (message.phase === 'accepted' && Number.isSafeInteger(message.downloadId)) {
+          await acceptDiagnosticDownload(message.downloadId, details);
+        } else {
+          await diagnosticCheckpoint(details.operation, `output-${message.phase}`, details,
+            message.phase === 'completed' || message.phase === 'failed');
+        }
+        sendResponse({ ok: true, warning: diagnosticLogWarning });
         break;
       }
 
@@ -7436,6 +7748,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse(await getState());
         break;
 
+      case 'CAPTURE_CLIPBOARD':
+        try {
+          sendResponse(await captureClipboard(message.dataUrl, message.sessionId));
+        } catch (error) {
+          logLine(`CLIPBOARD_CAPTURE_REJECTED error=${error.message}`);
+          sendResponse({ ...await getState(), error: `Clipboard screenshot failed: ${error.message}` });
+        }
+        break;
+
       case 'CAPTURE_PANEL':
         await captureNow('instant-screenshot', undefined, await getActiveRecordingState());
         sendResponse(await getState());
@@ -7488,22 +7809,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .then(async () => {
             const state = await recoverRecordingSession();
             const { captureMode, ...rest } = message.settings;
-            let targetTabId = state.tabId;
-            if (!state.recording) {
-              const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
-              targetTabId = activeTab?.id;
-            }
-            if (captureMode === 'screen' && !isDevToolsOpenForTab(targetTabId)) {
-              return setState({
-                lastError: 'Open DevTools before enabling Screen / window capture.',
-                settings: {
-                  ...state.settings,
-                  ...rest,
-                  captureMode: 'tab',
-                  captureApi: false,
-                  devToolsCaptureRequested: false
-                }
-              });
+            // Re-selecting the current mode also invalidates an older automatic share offer.
+            if (captureMode) {
+              ++modeSwitchGeneration;
+              cancelRevertToTab(state.tabId);
             }
             const next =
               state.recording && captureMode && (

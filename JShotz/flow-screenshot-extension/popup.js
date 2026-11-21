@@ -15,6 +15,7 @@ const pauseResumeEl = document.getElementById('pauseResume');
 const captureInstantEl = document.getElementById('captureInstant');
 const captureNowEl = document.getElementById('captureNow');
 const captureLaterEl = document.getElementById('captureLater');
+const captureClipboardEl = document.getElementById('captureClipboard');
 const saveFlowEl = document.getElementById('saveFlow');
 const screenRecoveryEl = document.getElementById('screenRecovery');
 const screenRecoveryMessageEl = document.getElementById('screenRecoveryMessage');
@@ -35,10 +36,13 @@ const uniqueSessionFolderNameEl = document.getElementById('uniqueSessionFolderNa
 const folderConflictChoiceEls = [...document.querySelectorAll('input[name="folderConflictChoice"]')];
 const captureOptionsSummaryEl = document.getElementById('captureOptionsSummary');
 const outputFilenameEl = document.getElementById('outputFilename');
+const evidenceFolderNameEl = document.getElementById('evidenceFolderName');
 const outputPromptTitleEl = document.getElementById('outputPromptTitle');
 const outputPdfEl = document.getElementById('outputPdf');
 const outputDocxEl = document.getElementById('outputDocx');
 const shortcutHintEl = document.getElementById('shortcutHint');
+const captureModeStatusEl = document.getElementById('captureModeStatus');
+const devToolsStatusEl = document.getElementById('devToolsStatus');
 const selectAllCapturesEl = document.getElementById('selectAllCaptures');
 const deleteCapturesEl = document.getElementById('deleteCaptures');
 const deleteCapturesConfirmEl = document.getElementById('deleteCapturesConfirm');
@@ -87,6 +91,7 @@ let selectedCaptureFolderHandle = null;
 let selectedCaptureFolderHandleLoad = null;
 let captureModeChosenByUser = false;
 let settingsChangeChain = Promise.resolve();
+let clipboardCaptureInFlight = false;
 
 const controls = {
   captureMode: document.getElementById('captureMode'),
@@ -679,7 +684,7 @@ function screenRecoveryRequired(state, recording) {
   return Boolean(
     recording &&
       state?.settings?.captureMode === 'screen' &&
-      state?.screenShareStatus !== 'healthy'
+      (!state?.streamActive || state?.screenShareStatus !== 'healthy')
   );
 }
 
@@ -847,6 +852,7 @@ function renderMemoryStatus(state) {
 }
 
 function render(state) {
+  const devToolsJustOpened = Boolean(state?.devToolsOpen) && !renderedState?.devToolsOpen;
   renderedState = state ?? null;
   diagnosticLogWarningEl.hidden = !state?.diagnosticLogError;
   diagnosticLogWarningEl.textContent = state?.diagnosticLogError || '';
@@ -867,20 +873,22 @@ function render(state) {
   const screenOption = controls.captureMode.querySelector('option[value="screen"]');
   const screenAvailable = Boolean(state?.devToolsOpen);
   if (screenOption) {
-    screenOption.disabled = !screenAvailable;
-    // DevTools opened before JShotz was loaded or reloaded never starts the JShotz DevTools page.
-    screenOption.textContent = screenAvailable
-      ? 'Screen / window (DevTools + taskbar)'
-      : 'Screen / window - close and reopen DevTools (F12) to enable';
+    screenOption.disabled = false;
+    screenOption.textContent = 'Screen / window (DevTools + taskbar)';
   }
+  devToolsStatusEl.hidden = !state;
+  devToolsStatusEl.textContent = screenAvailable
+    ? 'DevTools detected. Screen sharing is available.'
+    : 'Screen sharing is available even without a DevTools signal. Open DevTools with F12 or Ctrl+Shift+I. If already open after updating JShotz, close and reopen it once to restore automatic detection.';
+  if (!sessionRecording && devToolsJustOpened) captureModeChosenByUser = false;
   apply(controls.captureMode, () => {
     const selectedOption = controls.captureMode.selectedOptions[0];
-    if (captureModeChosenByUser && controls.captureMode.value && !selectedOption?.disabled) return;
+    if (!sessionRecording && captureModeChosenByUser && controls.captureMode.value && !selectedOption?.disabled) return;
     // With DevTools open, Screen + DevTools is the right source, so it is preselected for a new
     // recording unless the user has deliberately picked another mode in this popup.
     const preferredMode = !sessionRecording && screenAvailable
       ? 'screen'
-      : settings.devToolsCaptureRequested ? 'screen' : settings.captureMode ?? 'tab';
+      : !sessionRecording && settings.devToolsCaptureRequested ? 'screen' : settings.captureMode ?? 'tab';
     const preferredOption = controls.captureMode.querySelector(`option[value="${preferredMode}"]`);
     if (!sessionRecording && preferredOption?.disabled) {
       controls.captureMode.value = '';
@@ -910,6 +918,19 @@ function render(state) {
     resetting: 'Resetting the recording while preserving screenshots\u2026'
   }[state?.lifecycleBusy];
   const screenEvidencePaused = screenRecoveryRequired(state, recording);
+  captureModeStatusEl.hidden = !sessionRecording;
+  if (sessionRecording) {
+    const modeLabels = {
+      tab: 'Tab viewport only',
+      api: 'API + Screenshot (browser tab + API calls; not the DevTools screen)',
+      screen: 'Screen / window (DevTools + taskbar)'
+    };
+    const screenPending = screenRecoveryRequired(state, sessionRecording);
+    captureModeStatusEl.textContent = screenPending
+      ? 'Selected source: Screen / window; screen evidence is paused until a healthy share is confirmed.'
+      : `Active source: ${modeLabels[settings.captureMode] || 'Unknown capture source'}.`;
+    if (paused) captureModeStatusEl.textContent += ' Recording paused.';
+  }
   screenRecoveryEl.hidden = !screenEvidencePaused;
   if (screenEvidencePaused) {
     screenRecoveryMessageEl.textContent = screenRecoveryMessage(state);
@@ -965,6 +986,7 @@ function render(state) {
   captureInstantEl.disabled = !recording || paused || screenEvidencePaused;
   captureNowEl.disabled = !recording || paused || screenEvidencePaused || Boolean(state?.fullPageProgress?.active);
   captureLaterEl.disabled = !recording || paused || screenEvidencePaused || !state?.screenCaptureAvailable;
+  captureClipboardEl.disabled = !recording || paused || Boolean(busyLabel) || clipboardCaptureInFlight;
   saveFlowEl.disabled = !recording || !state?.captures?.length;
   updateResumeCaptureButton(state);
   updateCompletedEvidenceButton(state);
@@ -1338,11 +1360,12 @@ function openOutputPrompt(action, state, restoreStopChoice = false) {
   awaitingChoice = true;
   const sessionId = state?.sessionId || 'JShotz-session';
   const downloadDirectory = state?.completedEvidence?.downloadDirectory || `Jshotz/${state?.sessionFolderName || sessionId}`;
-  outputFilenameEl.value =
+  evidenceFolderNameEl.value =
     state?.outputFolder?.name ||
     state?.completedEvidence?.outputFolderName ||
     downloadDirectory.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) ||
     sessionId;
+  outputFilenameEl.value = state?.suggestedOutputFilename || evidenceFolderNameEl.value;
   outputPdfEl.checked = currentSettings.savePdf !== false;
   outputDocxEl.checked = false;
   outputPromptTitleEl.textContent = prompt.title;
@@ -1354,6 +1377,8 @@ function openOutputPrompt(action, state, restoreStopChoice = false) {
   completedEvidenceActionsEl.hidden = true;
   filenamePromptEl.hidden = false;
   updateCaptureSelectionControls();
+  outputFilenameEl.focus();
+  outputFilenameEl.select();
 }
 
 async function beginOutputAction(action) {
@@ -1409,6 +1434,11 @@ document.getElementById('filenameCancel').addEventListener('click', () => {
   updateCompletedEvidenceButton(renderedState);
 });
 function saveNamedOutput(reveal) {
+  if (!outputFilenameEl.value.trim()) {
+    showActionError('File name', new Error('Enter a file name for the evidence documents.'));
+    outputFilenameEl.focus();
+    return;
+  }
   const selectedOutputFormats = outputFormats();
   if (!selectedOutputFormats.length) {
     statusEl.textContent = 'Choose PDF, Word, or both before saving.';
@@ -1540,6 +1570,55 @@ captureInstantEl.addEventListener('click', async () => {
   } catch (error) {
     captureInstantEl.disabled = false;
     showActionError('Instant capture', error);
+  }
+});
+
+captureClipboardEl.addEventListener('click', async () => {
+  const sessionId = renderedState?.sessionId;
+  const startedAt = Date.now();
+  let clipboardImageReady = false;
+  const recordActivity = (activity, details = {}) => send('RECORDER_ACTIVITY', {
+    activity, sessionId, elapsedMs: Date.now() - startedAt, ...details
+  }).catch((error) => console.warn('Could not record clipboard diagnostics:', error));
+  clipboardCaptureInFlight = true;
+  captureClipboardEl.disabled = true;
+  try {
+    // Do not await diagnostics before the clipboard read: it needs the original user gesture.
+    recordActivity('clipboard-read-start');
+    if (typeof navigator.clipboard?.read !== 'function') {
+      throw new Error('This browser cannot read clipboard images. Use an updated Chrome, Edge, or Firefox.');
+    }
+    const items = await navigator.clipboard.read();
+    const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    const item = items.find((entry) => imageTypes.some((type) => entry.types.includes(type)));
+    if (!item) {
+      throw new Error('No screenshot found in the clipboard. Copy an image from the other application, then try again.');
+    }
+    const type = imageTypes.find((imageType) => item.types.includes(imageType));
+    const image = await item.getType(type);
+    await recordActivity('clipboard-image-found', { mime: type, bytes: image.size });
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error('Could not read the clipboard image.'));
+      reader.readAsDataURL(image);
+    });
+    await recordActivity('clipboard-image-ready', { mime: type, bytes: image.size });
+    clipboardImageReady = true;
+    const state = await send('CAPTURE_CLIPBOARD', { sessionId, dataUrl });
+    if (state.error) throw new Error(state.error);
+    render(state);
+    showToast('Clipboard screenshot added to the flow and evidence documents.');
+  } catch (error) {
+    await recordActivity(clipboardImageReady ? 'clipboard-import-failed' : 'clipboard-read-failed', {
+      error: `${error.name || 'Error'}: ${error.message}`
+    });
+    showActionError('Clipboard screenshot', error?.name === 'NotAllowedError'
+      ? new Error('Clipboard access was denied. Allow JShotz to read the clipboard, then try again.')
+      : error);
+  } finally {
+    clipboardCaptureInFlight = false;
+    render(renderedState);
   }
 });
 
@@ -1691,7 +1770,10 @@ for (const [setting, control] of Object.entries(controls)) {
     }
     settingsChangeChain = settingsChangeChain
       .catch(() => {})
-      .then(() => send('SET_SETTINGS', { settings: { [setting]: value } }))
+      .then(async () => {
+        await send('SET_SETTINGS', { settings: { [setting]: value } });
+        await refresh();
+      })
       .catch(showRuntimeError);
   });
 }

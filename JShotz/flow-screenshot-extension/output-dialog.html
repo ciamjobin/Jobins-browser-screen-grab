@@ -10,8 +10,12 @@
     <p id="dialogSummary" class="note"></p>
 
     <label class="field">
+      <span>Evidence folder</span>
+      <input id="evidenceFolderName" type="text" readonly />
+    </label>
+    <label class="field">
       <span>File name</span>
-      <input id="outputFilename" type="text" autocomplete="off" />
+      <input id="outputFilename" type="text" autocomplete="off" maxlength="120" required />
     </label>
 
     <fieldset class="output-formats">
@@ -19,6 +23,7 @@
       <label class="check"><input id="outputPdf" type="checkbox" checked /> PDF (.pdf)</label>
       <label class="check"><input id="outputDocx" type="checkbox" /> Word (.docx)</label>
     </fieldset>
+    <p class="note">Purview label not applied. Apply your organization's Internal sensitivity label using an approved labeling tool before sharing.</p>
 
     <p id="dialogStatus" class="status idle">Loading recording...</p>
   <div id="dialogToast" class="toast" role="status" aria-live="polite" hidden></div>

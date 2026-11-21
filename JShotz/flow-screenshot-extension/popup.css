@@ -347,6 +347,12 @@ button.small {
   font-size: 12px;
 }
 
+.field input[readonly] {
+  background: #eceff1;
+  color: #52606d;
+  cursor: default;
+}
+
 .check {
   display: flex;
   gap: 6px;

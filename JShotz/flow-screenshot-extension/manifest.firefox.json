@@ -18,6 +18,7 @@
   "permissions": [
     "tabs",
     "activeTab",
+    "clipboardRead",
     "downloads",
     "storage",
     "unlimitedStorage",

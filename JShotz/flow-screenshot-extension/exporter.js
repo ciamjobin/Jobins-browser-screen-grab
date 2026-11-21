@@ -119,6 +119,23 @@ async function run() {
   const outputFiles = outputFilesFromParams(params);
   const selectedSequences = sequencesFromParams(params, 'selected');
   const excludedSequences = sequencesFromParams(params, 'excluded');
+  let currentOutput = null;
+  let startedAt = 0;
+  const recordOutput = async (phase, details = {}) => {
+    if (!currentOutput) return;
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: 'DOWNLOAD_DIAGNOSTIC', requestId, phase,
+        format: currentOutput.format, filename: currentOutput.filename,
+        startedAt, elapsedMs: Date.now() - startedAt, ...details
+      });
+      if (response?.error || response?.warning) {
+        console.warn('Could not persist output diagnostics:', response.error || response.warning);
+      }
+    } catch (error) {
+      console.warn('Could not record output diagnostics:', error);
+    }
+  };
 
   try {
     if (!outputFiles.length) throw new Error('Choose PDF, Word, or both before saving.');
@@ -153,7 +170,11 @@ async function run() {
     });
     const downloadIds = [];
     for (const output of outputFiles) {
+      currentOutput = output;
+      startedAt = Date.now();
+      await recordOutput('building');
       const bytes = buildOutput(output.format, pages);
+      await recordOutput('request', { bytes: bytes.length });
       const objectUrl = URL.createObjectURL(new Blob([bytes], { type: outputMimeType(output.format) }));
       try {
         await hideDownloadUi();
@@ -163,8 +184,11 @@ async function run() {
           ...(output.overwrite ? { conflictAction: 'overwrite' } : {}),
           saveAs: false
         });
-        const outcome = await waitForDownload(downloadId);
+        const completion = waitForDownload(downloadId);
+        await recordOutput('accepted', { downloadId, bytes: bytes.length });
+        const outcome = await completion;
         if (outcome !== 'complete') throw new Error(`${output.format.toUpperCase()} download ${outcome}.`);
+        await recordOutput('completed', { downloadId, bytes: bytes.length });
         downloadIds.push(downloadId);
       } finally {
         URL.revokeObjectURL(objectUrl);
@@ -181,6 +205,7 @@ async function run() {
       savedOutputFilenames: outputFiles.map((output) => output.filename)
     });
   } catch (error) {
+    await recordOutput('failed', { error: error.message });
     stateEl.textContent = error.message;
     stateEl.className = 'status error';
     chrome.runtime.sendMessage({ type: 'OUTPUT_DONE', requestId, error: error.message });

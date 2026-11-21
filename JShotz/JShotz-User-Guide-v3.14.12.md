@@ -91,15 +91,47 @@ APIs are unavailable there.
 | **API + Screenshot** | Same as Tab, plus a table of intercepted `fetch`/XHR calls under each screenshot | Shows request URL, origin/referer, payload, and response; failed calls are highlighted |
 | **Screen / window (DevTools + taskbar)** | A shared entire screen or browser window via the browser's own share picker | Automatically buffers settled visual changes, including opened API requests, detail tabs, and panel scrolling |
 
+**Screen / window is always selectable.** A missing DevTools presence signal no longer disables
+the option or prevents starting, resuming, or switching a recording. You can share a screen
+without DevTools, and it remains in Screen mode until you choose another mode or a DevTools
+session that JShotz actually detected closes.
+
+**Opening DevTools automatically is not supported through Chrome's extension API.** The
+experimental remote-debugging command is rejected by the extension transport. Open DevTools
+with **F12** or **Ctrl+Shift+I** instead; selecting Screen / window opens JShotz's sharing helper,
+not Chrome DevTools. Chrome still requires you to choose and confirm the shared source.
+If DevTools was already open when JShotz was installed/reloaded, close and reopen it once to
+restore the extension's presence signal. The popup reports missing detection without claiming
+that DevTools is closed or disabling screen sharing. Chrome-owned pages such as New Tab cannot
+accept JShotz's page hooks; use a normal website for Tab/API capture.
+
 **You can switch modes without stopping the recording.** Pick a different option from the
 dropdown at any time. Switching *to* Screen/window mode opens a small picker window — click
-**Share** in it and choose an entire screen or browser window. The tab being recorded is
+**Choose what to share** in it and choose an entire screen or browser window. The tab being recorded is
 automatically brought to the front first, since the picker needs a real click. Once a healthy
 source is confirmed, the helper minimizes so it never appears in the captured evidence.
 
+**Cancelling initial screen selection:** Closing the helper or cancelling the browser's share
+picker aborts startup, clears **Starting a new recording**, and re-enables the controls.
+JShotz shows the reason without starting a recording or silently changing capture mode.
+Choose **Start new recording** to retry sharing or select Tab/API before starting again.
+
+While recording, **Active source** below the selector shows the mode actually committed to the
+flow, including automatic mode changes. **API + Screenshot** records browser-tab screenshots
+and API calls; it does not capture the DevTools screen. Use **Screen / window** for those pixels.
+A pending or unhealthy screen share is shown as **Selected source** with screen evidence paused,
+not as active screen capture. Declining an automatic DevTools share offer is not a recording error:
+Tab or API capture continues, and the declined offer is recorded in diagnostics. A deliberate
+mode selection takes precedence over an older pending automatic share offer.
+
+Clicking or focusing this helper does not adopt it as a recording tab or count as closing
+DevTools. The original browser tab remains the recording target while you choose a source;
+the helper stays visible until a healthy selection is confirmed.
+
 **DevTools switches the mode for you.** If DevTools is open when you open the popup, the capture
 source is preselected as **Screen / window (DevTools + taskbar)** unless you pick another mode
-yourself. If you open DevTools while recording in Tab or API mode, JShotz opens the share helper:
+yourself. A newly detected DevTools opening also preselects Screen in an idle popup, even if you
+previously picked API or Tab. If you open DevTools while recording in Tab or API mode, JShotz opens the share helper:
 choose Entire Screen (or the Chrome window) and JShotz switches to Screen + DevTools. Until you
 confirm the share it keeps capturing in Tab mode, so no screenshots are lost, and if you close the
 helper without sharing it stays in Tab mode and tells you so. It asks once per time DevTools is
@@ -231,8 +263,18 @@ available until you start a new recording.
 | Instant screenshot | Press **Alt+Shift+K**, or click **Instant screenshot** | Captures one visible browser frame immediately |
 | Whole-page capture | Press **Alt+Shift+J** while the page has focus, or click **Capture whole page** | Captures the whole page when direct capture is available; otherwise saves one visible frame |
 | Capture shared screen | When screen sharing is live, click **Capture shared screen**, or press **Alt+Shift+D** | Captures the shared screen whether or not DevTools is open. The retained helper is temporarily activated and returned to standby if normal flow capture is in Tab or API mode |
+| Clipboard screenshot | Copy a screenshot from another application, then click **Clipboard screenshot** | Inserts the image at the current point in the flow with the heading **Relevant Screenshots from Clipboard** |
 
 Manual captures are available only while recording is active and not paused.
+
+For example, use Windows **Win+Shift+S** to copy a screenshot, return to the recording tab,
+open JShotz, and click **Clipboard screenshot**. Allow clipboard access if prompted. The image
+uses the same session folder and numbering as browser captures and is included in checkpoints
+and final PDF/Word evidence unless you deselect it. Recording continues without stopping or
+changing the capture source. Individual PNGs follow **Save individual PNG files**.
+An empty clipboard, denied permission, or unreadable image displays an error without ending the
+flow. JShotz reads the clipboard only when you click this button; it does not monitor it.
+Updating an installed extension may require approving the new clipboard-read permission.
 
 ### Saving while continuing
 
@@ -281,11 +323,39 @@ old diagnostic archives, not screenshots or previously exported files. Clearing 
 uninstalling the extension removes the internal archive.
 
 The archive records recorder actions and results, capture attempts and numbering, mode changes,
-file saves, recovery decisions, and failures. It also records warnings/errors from the recorded
-page's console, uncaught page errors, unhandled promise rejections, resource failures, network
+file saves, recovery decisions, and failures. It also records uncaught page errors,
+unhandled promise rejections, resource failures, network
 request outcomes, navigation failures, and tab/window/debugger lifecycle events. Browser logging
 is limited to recorded tabs and stops when recording ends. The session metadata includes the
 browser version information, extension version, capture destination, and time zone.
+
+JShotz does not replace the page's `console.warn` or `console.error`: forwarding those calls
+made third-party website messages appear to originate from the extension. Console-only messages
+remain in the website's DevTools console and are not included in JShotz's archive. Uncaught errors,
+rejections and resource/network failures continue to be archived with their original source.
+Website errors such as missing libraries or invalid analytics-domain configuration still need
+to be fixed in that website; JShotz does not suppress them.
+
+After updating, reload JShotz and refresh previously opened capture pages between recordings:
+those pages can retain scripts injected by an earlier version. Historical entries in Chrome's
+extension error list may need to be cleared once; they are not evidence of a new failure.
+
+Crash-correlation diagnostics also record clipboard-read stages and failures, image-worker
+preparation/processing, image dimensions and encoded sizes, and elapsed processing times.
+Downloads record the request before the browser API is called, the accepted download ID,
+completion/interruption, and browser-exposed security (`danger`), pause, existence and size changes.
+This includes PNG/manifest downloads and PDF/Word exports. Later security-status changes can be
+logged even after a capture completes or the extension worker restarts. Only JShotz downloads are
+included; image bytes, clipboard text, data/Blob URLs and unrelated downloads are not logged.
+Frequent byte-progress events are excluded.
+
+Before processing images or requesting downloads, JShotz saves a last-operation checkpoint in
+extension storage. It includes the worker start time, phase, capture queue count, available
+JavaScript/screen-buffer memory estimates, and up to 50 in-flight operations (with an omitted count
+if more exist). The next worker preserves the previous checkpoint in the session timeline before
+overwriting it. The JSON export includes `lastOperationCheckpoint`; an in-flight entry means the
+operation had not reported completion at that checkpoint, not proof that it caused a crash.
+These estimates do **not** measure native Chrome process memory.
 
 Click **Export diagnostic logs** to download a JSON report for all retained sessions under
 `Downloads/Jshotz/diagnostics/`. The manifest still includes the latest 2,000 debug lines; the
@@ -300,6 +370,9 @@ events per second are suppressed with an explicit log marker to protect recordin
 The extension cannot access browser-process logs, crash dumps, DevTools history from before
 recording, or events that never reach it before a crash. These may require a separate browser
 crash report or browser-managed diagnostic export.
+For a native Chrome failure (such as an invalid Windows handle), compare the checkpoint/download
+IDs and timestamps with the browser crash time and matching local crash dump. Extension logs help
+correlate the last activity, but cannot identify which native component invalidated a handle.
 
 ### Resume capture from folder
 
@@ -425,6 +498,13 @@ The same selection controls **Save checkpoint**, **Save and stop**, **Save, stop
 location**, **Generate evidences**, and final output created through **Stop recording**. Every output
 dialog accepts a custom base name and lets you choose PDF, Word, or both:
 
+- **Evidence folder** is greyed out and read-only; it identifies the existing destination and
+  cannot be renamed from the save dialog.
+- **File name** is editable and prefilled with `<evidence-folder>_<date-time>`. Keep this default
+  or enter a custom base name. PDF and Word use the same base with `.pdf` and `.docx` extensions;
+  adding either extension yourself is optional. Characters unsafe in filenames are normalized.
+- If either requested format already exists, JShotz adds the same timestamp suffix to both names
+  rather than replacing an earlier document or giving the two formats different base names.
 - With **Save individual PNG files** enabled, JShotz saves each captured screenshot separately.
 - **Stop without document** always retains the captured files and session manifest but skips
   PDF and Word creation for that stop operation.
@@ -438,6 +518,36 @@ dialog accepts a custom base name and lets you choose PDF, Word, or both:
 
 When resuming a selected folder, JShotz keeps PNG and document output available so the older and new
 screenshots stay together in that folder.
+
+### Microsoft Purview Internal sensitivity label
+
+JShotz does **not** currently apply your organization's Microsoft Purview **Internal** sensitivity
+label to either PDF or Word evidence. Existing Word properties containing `Internal` are ordinary
+document metadata, not a Purview label or protection policy. Save dialogs explicitly report this
+limitation. Apply the genuine label with an approved organizational labeling tool before sharing.
+
+If Word shows **Add sensitivity label** or **Select label**, the document is still unlabeled under
+your organization's policy. Select **Internal**, click **Apply**, and save the document. Merely
+displaying Internal in the dropdown or in ordinary document properties does not apply the label.
+The separately generated PDF must also be labeled with an approved PDF/Purview tool; labeling the
+Word file does not label JShotz's independent PDF output.
+
+Automatic labeling requires IT to:
+
+1. Publish the appropriate **Internal** label to the recording users and confirm its PDF/Word
+   support, licensing, and any required encryption or content markings.
+2. Provide an approved local labeling integration, for example a native helper using the
+   Microsoft Information Protection (MIP) File SDK, with the necessary Microsoft Entra app
+   registration, API permissions/consent, and organizational sign-in.
+3. Configure the tenant-specific label ID, apply and commit it to both generated files, then
+   read back and verify the actual label and required protection before reporting success.
+   This must cover every export, including interim documents, Save flow checkpoints, final saves,
+   and regenerated evidence; replacing a file with fresh output must not silently drop its label.
+
+The browser extension alone cannot run that native SDK or obtain tenant policy from a display
+name. No tenant IDs, credentials, or labeling integration are configured in this release.
+IT references: [MIP SDK setup and configuration](https://learn.microsoft.com/en-us/information-protection/develop/setup-configure-mip)
+and [Set and get file sensitivity labels](https://learn.microsoft.com/en-us/information-protection/develop/quick-file-set-get-label-csharp).
 
 Under each step's heading, the PDF and Word document show a shaded block with three bold-labelled rows:
 **URL:**, **Time of action:** (the time only), and **JShotz mode:** (Tab, API, or Screen / window). The

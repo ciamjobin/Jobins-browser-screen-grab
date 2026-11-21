@@ -35,6 +35,8 @@
           <option value="screen">Screen / window (DevTools + taskbar)</option>
         </select>
       </label>
+      <p class="note" id="captureModeStatus" aria-live="polite" hidden></p>
+      <p class="note" id="devToolsStatus" aria-live="polite" hidden></p>
 
       <p class="note" id="shortcutHint" hidden>
         JShotz automatically buffers settled DevTools changes, including opened API requests, detail tabs,
@@ -103,6 +105,7 @@
       <button id="captureInstant" disabled>Instant screenshot (Alt+Shift+K)</button>
       <button id="captureNow" disabled>Capture whole page (Alt+Shift+J)</button>
       <button id="captureLater" disabled>Capture shared screen (Alt+Shift+D)</button>
+      <button id="captureClipboard" disabled>Clipboard screenshot</button>
       <button id="saveFlow" class="primary" disabled>Save checkpoint (Ctrl+Shift+S)</button>
     </div>
 
@@ -124,13 +127,18 @@
       <p id="outputPromptTitle" class="output-prompt-title"></p>
       <label class="field">
         <span>Evidence folder</span>
-        <input id="outputFilename" type="text" autocomplete="off" readonly />
+        <input id="evidenceFolderName" type="text" readonly />
+      </label>
+      <label class="field">
+        <span>File name</span>
+        <input id="outputFilename" type="text" autocomplete="off" maxlength="120" required />
       </label>
       <fieldset class="output-formats">
         <legend>Output formats</legend>
         <label class="check"><input id="outputPdf" type="checkbox" checked /> PDF (.pdf)</label>
         <label class="check"><input id="outputDocx" type="checkbox" /> Word (.docx)</label>
       </fieldset>
+      <p class="note">Purview label not applied. Apply your organization's Internal sensitivity label using an approved labeling tool before sharing.</p>
       <div class="actions output-save-actions">
         <button id="saveWithName" class="primary">Save</button>
         <button id="saveWithNameAndOpen" hidden>Save, stop, and open file location (Ctrl+Alt+S)</button>

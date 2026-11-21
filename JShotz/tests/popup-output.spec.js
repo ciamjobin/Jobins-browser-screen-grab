@@ -196,6 +196,21 @@ async function openPopup(
         getManifest: () => ({ version: '3.14.3' }),
         sendMessage: async (message) => {
           window.__popupMessages.push(message);
+          if (message.type === 'CAPTURE_CLIPBOARD') {
+            if (window.__clipboardCaptureError) return { error: window.__clipboardCaptureError };
+            const sequence = currentState.sequence + 1;
+            currentState = {
+              ...currentState,
+              sequence,
+              captures: [...currentState.captures, {
+                sequence,
+                title: 'Relevant Screenshots from Clipboard',
+                reason: 'clipboard',
+                url: ''
+              }]
+            };
+            return copyState();
+          }
           if (message.type === 'EXPORT_SESSION_LOGS') {
             return {
               ok: true, sessionCount: 2, filename: 'Jshotz/diagnostics/JShotz-session-logs.json',
@@ -264,6 +279,9 @@ async function openPopup(
               ...currentState,
               recording: true,
               paused: false,
+              lifecycleBusy: null,
+              lastError: null,
+              settings: { ...currentState.settings, ...message.settings },
               sessionId: 'session_fresh',
               sessionFolderName: message.sessionFolderName,
               sequence: 1,
@@ -321,7 +339,7 @@ async function openPopup(
             currentState = { ...currentState, pendingResumeFolder: null, lastError: null };
             return copyState();
           }
-          if (message.type === 'GENERATE_EVIDENCE') {
+          if (message.type === 'GENERATE_EVIDENCE' || message.type === 'SAVE_FLOW') {
             currentState = {
               ...currentState,
               savedOutputFilenames: message.outputFormats.map(
@@ -440,7 +458,7 @@ test('disables shared-screen capture until screen sharing is available', async (
   await openPopup(page, { ...reconnectedFolderState, trackedTabIds: [7] }, 7);
 
   await expect(page.getByRole('button', { name: 'Capture shared screen (Alt+Shift+D)' })).toBeDisabled();
-  await expect(page.locator('#captureMode option[value="screen"]')).toHaveAttribute('disabled', '');
+  await expect(page.locator('#captureMode option[value="screen"]')).toBeEnabled();
 });
 
 test('enables shared-screen capture when screen sharing is live even with DevTools closed', async ({ page }) => {
@@ -452,7 +470,7 @@ test('enables shared-screen capture when screen sharing is live even with DevToo
     screenCaptureAvailable: true
   }, 7);
 
-  await expect(page.locator('#captureMode option[value="screen"]')).toHaveAttribute('disabled', '');
+  await expect(page.locator('#captureMode option[value="screen"]')).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Capture shared screen (Alt+Shift+D)' })).toBeEnabled();
 });
 
@@ -470,6 +488,82 @@ test('shows separate final save actions and removes obsolete popup actions', asy
   ).toBeVisible();
   await expect(page.getByRole('button', { name: /Start new recording/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Export document so far/ })).toHaveCount(0);
+});
+
+for (const action of ['checkpoint', 'final', 'evidence']) {
+  test(`keeps the evidence folder grey and read-only with a separate editable ${action} file name`, async ({ page }) => {
+    const suggestedOutputFilename = 'Recovered_captures_2026-11-20_15-30-00-000';
+    await openPopup(page, {
+      ...(action === 'evidence' ? completedEvidenceState : reconnectedFolderState),
+      outputFolder: null,
+      sessionFolderName: 'Recovered_captures',
+      completedEvidence: action === 'evidence'
+        ? { ...completedEvidenceState.completedEvidence, downloadDirectory: 'Jshotz/Recovered_captures' }
+        : null,
+      suggestedOutputFilename
+    });
+    if (action === 'evidence') {
+      await page.getByRole('button', { name: 'Generate evidences' }).click();
+    } else {
+      await page.keyboard.press(action === 'checkpoint' ? 'Control+Shift+S' : 'Control+S');
+    }
+    const folder = page.getByRole('textbox', { name: 'Evidence folder', exact: true });
+    const filename = page.getByRole('textbox', { name: 'File name', exact: true });
+    await expect(folder).toHaveValue('Recovered_captures');
+    await expect(folder).not.toBeEditable();
+    await expect(folder).toHaveCSS('background-color', 'rgb(236, 239, 241)');
+    await expect(filename).toBeEditable();
+    await expect(filename).toHaveValue(suggestedOutputFilename);
+    await filename.fill('review-package');
+    await expect(folder).toHaveValue('Recovered_captures');
+    await page.getByLabel('Word (.docx)').check();
+    await page.locator('#saveWithName').click();
+    const type = { checkpoint: 'SAVE_FLOW', final: 'STOP', evidence: 'GENERATE_EVIDENCE' }[action];
+    await expect.poll(() => page.evaluate((type) =>
+      window.__popupMessages.find((message) => message.type === type)?.outputFilename, type)
+    ).toBe('review-package');
+    const message = await page.evaluate((type) =>
+      window.__popupMessages.find((message) => message.type === type), type);
+    expect(message.outputFormats).toEqual(['pdf', 'docx']);
+    await expect(page.locator('#toast')).toContainText('review-package.pdf');
+    await expect(page.locator('#toast')).toContainText('review-package.docx');
+  });
+}
+
+for (const mode of ['checkpoint', 'final']) {
+  test(`shortcut ${mode} window separates the read-only folder and editable shared document name`, async ({ page }) => {
+    await openPopup(page, {
+      ...reconnectedFolderState, outputFolder: null, sessionFolderName: 'Working_flow',
+      suggestedOutputFilename: 'Working_flow_2026-11-20_15-30-00-000'
+    });
+    await page.goto(`${popupOrigin}/output-dialog.html?mode=${mode}`);
+    const folder = page.getByRole('textbox', { name: 'Evidence folder', exact: true });
+    await expect(folder).toHaveValue('Working_flow');
+    await expect(folder).not.toBeEditable();
+    await expect(folder).toHaveCSS('background-color', 'rgb(236, 239, 241)');
+    const filename = page.getByRole('textbox', { name: 'File name', exact: true });
+    await expect(filename).toHaveValue('Working_flow_2026-11-20_15-30-00-000');
+    await filename.fill('review-package');
+    await page.getByLabel('Word (.docx)').check();
+    await page.locator('#saveOutput').click();
+    await expect(page.locator('#dialogToast')).toContainText('review-package.pdf');
+    await expect(page.locator('#dialogToast')).toContainText('review-package.docx');
+    const message = await page.evaluate((type) =>
+      window.__popupMessages.find((message) => message.type === type), mode === 'final' ? 'STOP' : 'SAVE_FLOW');
+    expect(message.outputFilename).toBe('review-package');
+    expect(message.outputFormats).toEqual(['pdf', 'docx']);
+    await expect(folder).toHaveValue('Working_flow');
+  });
+}
+
+test('requires a file name before saving evidence', async ({ page }) => {
+  await openPopup(page);
+  await page.keyboard.press('Control+S');
+  await page.getByRole('textbox', { name: 'File name', exact: true }).fill(' ');
+  await page.locator('#saveWithName').click();
+  await expect(page.locator('#toast')).toHaveText('Enter a file name for the evidence documents.');
+  expect(await page.evaluate(() => window.__popupMessages.some((message) => message.type === 'STOP'))).toBe(false);
+  await expect(page.locator('#filenamePrompt')).toBeVisible();
 });
 
 test('Ctrl+Shift+S opens only the checkpoint filename panel', async ({ page }) => {
@@ -704,6 +798,38 @@ test('starting a fresh Downloads recording forgets a remembered folder from an e
   await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/Regadmin_Deactivation');
 });
 
+test('clears Starting after screen-selection cancellation and enables a new recording', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState,
+    recording: false,
+    captures: [],
+    outputFolder: null,
+    lifecycleBusy: 'starting',
+    settings: { ...reconnectedFolderState.settings, captureMode: 'screen' }
+  });
+  await expect(page.locator('#status')).toContainText('Starting a new recording');
+  await expect(page.getByRole('button', { name: 'Start new recording' })).toBeDisabled();
+
+  await page.evaluate(() => window.__updatePopupState({
+    lifecycleBusy: null, screenWindowId: null,
+    lastError: 'The sharing window was closed before sharing started.'
+  }));
+  await expect(page.locator('#status')).toHaveText('The sharing window was closed before sharing started.');
+  await expect(page.locator('#captureMode')).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Start new recording' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeHidden();
+
+  await page.locator('#captureMode').selectOption('api');
+  await page.getByRole('button', { name: 'Start new recording' }).click();
+  await page.locator('#sessionFolderStart').click();
+  await expect(page.locator('#status')).toContainText('Recording');
+  await expect(page.locator('#status')).not.toContainText('closed before');
+  await expect(page.locator('#captureModeStatus')).toContainText('Active source: API + Screenshot');
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
+  await page.getByRole('button', { name: 'Stop recording' }).click();
+  await page.getByRole('button', { name: 'Cancel – continue recording' }).click();
+});
+
 test('refreshes the Downloads destination when a recording is reopened or its session changes', async ({ page }) => {
   await openPopup(page, {
     ...reconnectedFolderState,
@@ -719,6 +845,90 @@ test('refreshes the Downloads destination when a recording is reopened or its se
 
   await page.evaluate(() => window.__updatePopupState({ sessionFolderName: null }));
   await expect(page.locator('#captureFolderName')).toHaveText('Downloads/Jshotz/session_next');
+});
+
+test('adds a clipboard screenshot without stopping the flow and prevents repeat clicks while reading', async ({ page }) => {
+  await openPopup(page);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      read: () => new Promise((resolve) => {
+        window.__resolveClipboard = () => resolve([{
+          types: ['image/png'],
+          getType: async () => new Blob(['clipboard screenshot'], { type: 'image/png' })
+        }]);
+      })
+    } });
+  });
+  const button = page.getByRole('button', { name: 'Clipboard screenshot', exact: true });
+  await button.click();
+  await expect(button).toBeDisabled();
+  await page.waitForTimeout(1100);
+  await expect(button).toBeDisabled();
+  await page.evaluate(() => window.__resolveClipboard());
+  await expect(page.locator('#captureList')).toContainText('Relevant Screenshots from Clipboard');
+  await expect(page.locator('#toast')).toContainText('Clipboard screenshot added');
+  await expect(button).toBeEnabled();
+  await expect(page.locator('#toggle')).toHaveText('Stop recording');
+  const messages = await page.evaluate(() => window.__popupMessages);
+  const captures = messages.filter((message) => message.type === 'CAPTURE_CLIPBOARD');
+  expect(captures).toHaveLength(1);
+  expect(captures[0].sessionId).toBe(reconnectedFolderState.sessionId);
+  expect(captures[0].dataUrl).toBe(`data:image/png;base64,${Buffer.from('clipboard screenshot').toString('base64')}`);
+  expect(messages.some((message) => message.type === 'STOP')).toBe(false);
+  const diagnostics = messages.filter((message) => message.type === 'RECORDER_ACTIVITY');
+  expect(diagnostics.map(({ activity }) => activity)).toEqual([
+    'clipboard-read-start', 'clipboard-image-found', 'clipboard-image-ready'
+  ]);
+  expect(diagnostics[1].mime).toBe('image/png');
+  expect(diagnostics[1].bytes).toBe(Buffer.byteLength('clipboard screenshot'));
+  expect(JSON.stringify(diagnostics)).not.toContain(captures[0].dataUrl);
+  expect(diagnostics.every((message) => !Object.hasOwn(message, 'dataUrl'))).toBe(true);
+});
+
+for (const failure of ['empty', 'denied', 'save']) {
+  test(`reports ${failure} clipboard screenshot failures without ending the recording`, async ({ page }) => {
+    await openPopup(page);
+    await page.evaluate((failure) => {
+      window.__clipboardCaptureError = failure === 'save' ? 'Image could not be decoded.' : null;
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        read: async () => {
+          if (failure === 'denied') throw new DOMException('Denied', 'NotAllowedError');
+          return failure === 'empty'
+            ? [{ types: ['text/plain'] }]
+            : [{
+              types: ['image/png'],
+              getType: async () => new Blob(['clipboard screenshot'], { type: 'image/png' })
+            }];
+        }
+      } });
+    }, failure);
+    const button = page.getByRole('button', { name: 'Clipboard screenshot', exact: true });
+    await button.click();
+    await expect(page.locator('#toast')).toContainText({
+      empty: 'No screenshot found in the clipboard',
+      denied: 'Clipboard access was denied',
+      save: 'Image could not be decoded'
+    }[failure]);
+    await expect(button).toBeEnabled();
+    await expect(page.locator('#toggle')).toHaveText('Stop recording');
+    await expect(page.locator('#captureList')).not.toContainText('Relevant Screenshots from Clipboard');
+    const diagnostics = await page.evaluate(() =>
+      window.__popupMessages.filter((message) => message.type === 'RECORDER_ACTIVITY'));
+    expect(diagnostics.at(-1).activity).toBe(failure === 'save' ? 'clipboard-import-failed' : 'clipboard-read-failed');
+    expect(diagnostics.at(-1).error).toBeTruthy();
+    expect(diagnostics.every((message) => !Object.hasOwn(message, 'dataUrl'))).toBe(true);
+  });
+}
+
+test('disables clipboard screenshots while idle or paused', async ({ page }) => {
+  await openPopup(page, completedEvidenceState);
+  const button = page.getByRole('button', { name: 'Clipboard screenshot', exact: true });
+  await expect(button).toBeDisabled();
+  await page.evaluate(() => window.__updatePopupState({ recording: true, paused: true }));
+  await expect(page.locator('#pauseResume')).toHaveText('Continue recording');
+  await expect(button).toBeDisabled();
+  await page.evaluate(() => window.__updatePopupState({ paused: false }));
+  await expect(button).toBeEnabled();
 });
 
 test('wraps the full capture folder path without clipping long folder names', async ({ page }) => {
@@ -811,6 +1021,84 @@ test('shows the folder being recorded to and disables choosing another one mid-r
   await expect(page.getByRole('button', { name: 'Resume capture from folder' })).toBeDisabled();
 });
 
+test('shows the running API source and follows confirmed automatic mode changes', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState, devToolsOpen: true,
+    settings: { ...reconnectedFolderState.settings, captureMode: 'api', captureApi: true }
+  });
+  const mode = page.locator('#captureMode');
+  await expect(mode).toHaveValue('api');
+  await expect(page.locator('#captureModeStatus')).toHaveText(
+    'Active source: API + Screenshot (browser tab + API calls; not the DevTools screen).');
+  await expect(page.locator('#status')).not.toHaveClass(/error/);
+  await mode.selectOption('api');
+  await page.locator('#status').click();
+  await page.evaluate((settings) => window.__updatePopupState({
+    streamActive: true, screenShareStatus: 'healthy',
+    settings: { ...settings, captureMode: 'screen', captureApi: false, devToolsCaptureRequested: true }
+  }), reconnectedFolderState.settings);
+  await expect(mode).toHaveValue('screen');
+  await expect(page.locator('#captureModeStatus')).toHaveText('Active source: Screen / window (DevTools + taskbar).');
+  await page.evaluate((settings) => window.__updatePopupState({
+    devToolsOpen: false,
+    settings: { ...settings, captureMode: 'tab', captureApi: false, devToolsCaptureRequested: false }
+  }), reconnectedFolderState.settings);
+  await expect(mode).toHaveValue('tab');
+  await expect(page.locator('#captureModeStatus')).toHaveText('Active source: Tab viewport only.');
+});
+
+test('does not report a pending screen selection as an active capture source', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState, devToolsOpen: true, streamActive: false,
+    screenShareStatus: 'awaiting-share',
+    lastError: 'Select the screen or window again. Screen evidence remains paused until a healthy share is confirmed.',
+    settings: { ...reconnectedFolderState.settings, captureMode: 'screen', devToolsCaptureRequested: true }
+  });
+  await expect(page.locator('#captureMode')).toHaveValue('screen');
+  await expect(page.locator('#captureModeStatus')).toHaveText(
+    'Selected source: Screen / window; screen evidence is paused until a healthy share is confirmed.');
+  await expect(page.locator('#status')).toContainText('Screen evidence remains paused');
+  await expect(page.locator('#captureInstant')).toBeDisabled();
+  await page.evaluate(() => window.__updatePopupState({ screenShareStatus: 'healthy' }));
+  await expect(page.locator('#captureModeStatus')).toHaveText(
+    'Selected source: Screen / window; screen evidence is paused until a healthy share is confirmed.');
+  await expect(page.locator('#captureInstant')).toBeDisabled();
+});
+
+test('page warnings keep their website source while uncaught failures remain diagnostic events', async ({ page }) => {
+  const consoleMessages = [];
+  const failures = [];
+  page.on('console', (message) => consoleMessages.push({ text: message.text(), url: message.location().url }));
+  page.on('pageerror', (error) => failures.push(error.message));
+  await page.route(`${popupOrigin}/page-hook.js`, fulfillPopupAsset);
+  await page.route(`${popupOrigin}/diagnostic-page.html`, (route) => route.fulfill({
+    contentType: 'text/html',
+    body: '<html data-jshotz-diagnostics="1"><button id="warn">Warn</button><button id="fail">Fail</button>' +
+      '<script src="/site-script.js"></script><script src="/page-hook.js"></script></html>'
+  }));
+  await page.route(`${popupOrigin}/site-script.js`, (route) => route.fulfill({
+    contentType: 'text/javascript',
+    body: `
+      window.originalWarn = console.warn;
+      window.diagnostics = [];
+      window.addEventListener('message', event => {
+        if (event.data?.source === 'flow-recorder-diagnostic') window.diagnostics.push(event.data.detail);
+      });
+      document.querySelector('#warn').onclick = () => console.warn('Synthetic website warning');
+      document.querySelector('#fail').onclick = () => { throw new ReferenceError('Synthetic website failure'); };
+    `
+  }));
+  await page.goto(`${popupOrigin}/diagnostic-page.html`);
+  await page.locator('#warn').click();
+  expect(await page.evaluate(() => console.warn === window.originalWarn)).toBe(true);
+  expect(consoleMessages.find(({ text }) => text === 'Synthetic website warning')?.url)
+    .toBe(`${popupOrigin}/site-script.js`);
+  await page.locator('#fail').click();
+  await expect.poll(() => failures.some(message => message.includes('Synthetic website failure'))).toBe(true);
+  await expect.poll(() => page.evaluate(() => window.diagnostics.find(detail => detail.kind === 'page-error')))
+    .toMatchObject({ message: expect.stringContaining('Synthetic website failure'), sourceUrl: `${popupOrigin}/site-script.js` });
+});
+
 test('preselects Screen + DevTools when DevTools is open, unless the user picks another mode', async ({ page }) => {
   await openPopup(page, {
     ...completedEvidenceState,
@@ -827,11 +1115,15 @@ test('preselects Screen + DevTools when DevTools is open, unless the user picks 
   await page.waitForTimeout(1500);
   await expect(captureMode).toHaveValue('tab');
 
-  // With DevTools closed, Screen is unavailable and nothing is forced.
+  // Screen remains selectable even when Chrome provides no DevTools signal.
   await page.evaluate(() => window.__updatePopupState({ devToolsOpen: false }));
   await page.waitForTimeout(1500);
   await expect(captureMode).toHaveValue('tab');
-  await expect(page.locator('#captureMode option[value="screen"]')).toHaveAttribute('disabled', '');
+  await expect(page.locator('#captureMode option[value="screen"]')).toBeEnabled();
+  await captureMode.selectOption('api');
+  await page.evaluate(() => window.__updatePopupState({ devToolsOpen: true }));
+  await page.locator('#status').click();
+  await expect(captureMode).toHaveValue('screen');
 });
 
 test('moves a Tab selection to Screen + DevTools when DevTools opens while the popup is idle', async ({ page }) => {
@@ -938,7 +1230,7 @@ test('continues a crash-interrupted Downloads recording in its original folder w
   expect(pickerOpened).toBe(false);
 });
 
-test('requires an available mode when the saved Screen preference is unavailable', async ({ page }) => {
+test('keeps Screen selectable and preserves its preference without a DevTools presence signal', async ({ page }) => {
   await openPopup(page, {
     ...completedEvidenceState,
     devToolsOpen: false,
@@ -953,22 +1245,17 @@ test('requires an available mode when the saved Screen preference is unavailable
   const tabOption = captureMode.locator('option[value="tab"]');
   const apiOption = captureMode.locator('option[value="api"]');
   const screenOption = captureMode.locator('option[value="screen"]');
-  await expect(captureMode).toHaveValue('');
-  await expect(page.locator('#status')).toHaveText('Choose an available capture source before starting.');
+  await expect(captureMode).toHaveValue('screen');
+  await expect(page.locator('#status')).toHaveText('Idle');
+  await expect(page.locator('#devToolsStatus')).toContainText('even without a DevTools signal');
   await expect(tabOption).toHaveCSS('color', 'rgb(13, 71, 161)');
   await expect(apiOption).toHaveCSS('color', 'rgb(13, 71, 161)');
   await expect(tabOption).toHaveCSS('font-weight', '700');
   await expect(apiOption).toHaveCSS('font-weight', '700');
-  await expect(screenOption).toHaveAttribute('disabled', '');
-  await expect(screenOption).toHaveCSS('color', 'rgb(138, 148, 163)');
+  await expect(screenOption).toBeEnabled();
+  await expect(screenOption).toHaveCSS('color', 'rgb(13, 71, 161)');
   await expect(screenOption).toHaveCSS('font-weight', '700');
 
-  await page.getByRole('button', { name: 'Start new recording' }).click();
-  await expect(page.locator('#status')).toHaveText('Choose an available capture source before starting.');
-  await expect(captureMode).toBeFocused();
-  await expect(page.locator('#sessionFolderPrompt')).toBeHidden();
-
-  await captureMode.selectOption('tab');
   await page.getByRole('button', { name: 'Start new recording' }).click();
   await expect(page.locator('#sessionFolderPrompt')).toBeVisible();
 });

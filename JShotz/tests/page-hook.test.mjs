@@ -103,7 +103,7 @@ test('only hooks page networking while API capture is explicitly enabled', async
   assert.equal(FakeXmlHttpRequest.prototype.setRequestHeader, nativeSetRequestHeader);
 });
 
-test('records warnings and page failures only while diagnostics are enabled, without changing console behavior', () => {
+test('records page failures only while diagnostics are enabled and leaves console methods untouched', () => {
   const { posted, root, window, nativeFetch } = createHookEnvironment();
   const consoleCalls = [];
   const nativeWarn = (...args) => { consoleCalls.push(args); return 'native-result'; };
@@ -114,9 +114,10 @@ test('records warnings and page failures only while diagnostics are enabled, wit
 
   root.setAttribute('data-jshotz-diagnostics', '1');
   root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
-  const wrappedWarn = window.console.warn;
+  assert.equal(window.console.warn, nativeWarn);
+  assert.equal(window.console.error, nativeError);
   root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
-  assert.equal(window.console.warn, wrappedWarn);
+  assert.equal(window.console.warn, nativeWarn);
   assert.equal(window.console.warn('Request failed', { password: 'not-serialized' }), 'native-result');
   window.console.error('Server returned 500');
   window.dispatchEvent({
@@ -126,9 +127,8 @@ test('records warnings and page failures only while diagnostics are enabled, wit
   window.dispatchEvent({ type: 'unhandledrejection', reason: 'Promise rejected' });
   window.dispatchEvent({ type: 'error', target: { src: 'https://example.test/missing.png' } });
   assert.deepEqual(posted.map(({ detail }) => detail.kind),
-    ['console-warn', 'console-error', 'page-error', 'unhandled-rejection', 'resource-error']);
-  assert.equal(posted[0].detail.message, 'Request failed [object omitted]');
-  assert.equal(posted[2].detail.line, 12);
+    ['page-error', 'unhandled-rejection', 'resource-error']);
+  assert.equal(posted[0].detail.line, 12);
   assert.equal(consoleCalls.length, 1);
   assert.equal(window.fetch, nativeFetch);
 
@@ -138,15 +138,18 @@ test('records warnings and page failures only while diagnostics are enabled, wit
   assert.equal(window.console.error, nativeError);
   window.console.warn('not recorded');
   window.dispatchEvent({ type: 'unhandledrejection', reason: 'also not recorded' });
-  assert.equal(posted.length, 5);
+  assert.equal(posted.length, 3);
 });
 
 test('bounds browser diagnostic bursts and marks suppression explicitly', () => {
   const { posted, root, window } = createHookEnvironment();
   root.setAttribute('data-jshotz-diagnostics', '1');
   root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
-  for (let index = 0; index < 120; index += 1) window.console.error(`error ${index}`);
-  assert.equal(posted.filter(({ detail }) => detail.kind === 'console-error').length, 100);
+  for (let index = 0; index < 120; index += 1) {
+    if (index === 90) root.dispatchEvent({ type: 'jshotz-diagnostics-change' });
+    window.dispatchEvent({ type: 'error', message: `error ${index}` });
+  }
+  assert.equal(posted.filter(({ detail }) => detail.kind === 'page-error').length, 100);
   assert.equal(posted.filter(({ detail }) => detail.kind === 'suppressed').length, 1);
   assert.match(posted.at(-1).detail.message, /100 events\/second/);
 });

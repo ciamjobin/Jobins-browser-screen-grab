@@ -51,8 +51,26 @@ documenting a process, a support case, or a step-by-step walkthrough.
 
 You can change the capture source at any time without stopping the recording.
 
+**Screen / window stays enabled even without a DevTools presence signal.** Select it to open
+the share helper when starting, resuming, or switching modes. Open Chrome DevTools yourself with
+**F12** or **Ctrl+Shift+I**; Chrome's extension API does not permit JShotz to open it automatically.
+If DevTools was already open when JShotz was reloaded, close and reopen it once for detection.
+Opening DevTools during Tab or API recording offers screen sharing and switches after a healthy
+share is confirmed. A new DevTools opening also preselects Screen while idle.
+
+**Active source** shows the mode actually running. **API + Screenshot** means browser-tab
+screenshots plus API calls, not DevTools pixels. Pending screen sharing shows **Selected source**
+and pauses screen evidence until a healthy share is confirmed. Declining an automatic DevTools
+share offer does not interrupt Tab/API capture or show a recording error; your explicit mode
+choice takes precedence over an older offer.
+
+Click **Choose what to share** in the screen helper. Focusing/clicking the helper keeps the
+original browser tab as the recording target and does not close the pending selection window.
 After a healthy Screen / window selection, JShotz minimizes its sharing helper so it does not
-appear in your evidence. If the shared source becomes blank, ends, or the helper closes, screen
+appear in your evidence. Closing the helper or cancelling the share picker during startup clears
+**Starting a new recording** and unlocks the controls. Retry with **Start new recording**, or
+select Tab/API before starting again. Screen recording starts only after your selection succeeds.
+If the shared source becomes blank, ends, or the helper closes, screen
 evidence pauses instead of silently substituting Tab viewport pixels. The popup shows **Screen
 evidence is paused**: choose **Reopen screen sharing** and make a fresh healthy selection before
 capturing more screen evidence. **Reset recording safely** keeps the screenshots already captured;
@@ -65,11 +83,19 @@ diagnostics and matching debug-log entries to help investigate a future failure.
 **Export diagnostic logs** downloads a JSON report under `Downloads/Jshotz/diagnostics/`.
 JShotz keeps separate logs for the latest **20 sessions**, including earlier recordings and
 continued sessions after a crash. They cover recorder activity, saves/recovery/failures, recorded-page
-console warnings/errors and exceptions, and browser network/navigation/tab lifecycle events.
+uncaught exceptions/rejections/resource failures, and browser network/navigation/tab lifecycle events.
+They also record clipboard/image-processing phases, sizes/timings, and JShotz download
+completion/interruption and browser-exposed security-status changes. A persistent last-operation
+checkpoint and previous-worker timeline help identify work in progress at a crash. Image contents,
+clipboard text and data/Blob URLs are not logged; frequent download progress events are excluded.
 Storage failures appear as a popup warning. Messages are bounded and common secrets are redacted
 on a best-effort basis, but logs may still contain application data: review before sharing.
-Browser-process crash dumps are not accessible to the extension. Console/error bursts above
+Console-only warnings/errors remain in the website's DevTools console; JShotz does not wrap console
+methods or attribute website warnings to the extension. Browser-process crash dumps are not
+accessible to the extension. Error bursts above
 100 events/second are explicitly marked and suppressed to keep recording responsive.
+These logs correlate activity with a crash; native Chrome failures still require the matching
+browser crash report/dump to establish the underlying cause.
 
 While recording, the popup shows an estimated memory pressure and screen-buffer usage. It reports
 JavaScript heap headroom when the browser exposes it and adjusts speculative screen prebuffering
@@ -125,6 +151,12 @@ error card after reopening the tab.
 | Capture an instant screenshot | Press **Alt+Shift+K**, or click **Instant screenshot** |
 | Capture the whole page | Press **Alt+Shift+J**, or click **Capture whole page** |
 | Capture the shared screen | When screen sharing is live, click **Capture shared screen**, or press **Alt+Shift+D**. DevTools is included if it is visible. |
+| Add a screenshot from another application | Copy the image (for example, **Win+Shift+S**), return to the recording tab, and click **Clipboard screenshot** in JShotz. |
+
+Clipboard screenshots are inserted into the running flow under **Relevant Screenshots from
+Clipboard** and included in PDF/Word evidence unless deselected. Recording must be active and
+not paused. Allow clipboard access if prompted; updating the extension may require approval of
+the new clipboard-read permission. The clipboard is read only when you click the button.
 
 In **Screen / window** mode, JShotz also captures settled visual changes in DevTools automatically.
 This covers opening each API request, switching among Headers, Payload, and Response, and scrolling
@@ -234,7 +266,7 @@ If a page was open while JShotz was installed, reloaded, or updated, refresh tha
 recording. Browser internal pages and the extension store cannot be recorded because browsers
 protect them from extensions.
 
-When DevTools is open, the popup preselects **Screen / window (DevTools + taskbar)**. Opening DevTools during a recording offers the share helper; once you share the screen JShotz switches to Screen + DevTools, and keeps capturing in Tab mode until then. Closing DevTools switches back to Tab viewport and keeps capturing; a healthy share is kept for when DevTools reopens.
+When DevTools is detected, the popup preselects **Screen / window (DevTools + taskbar)**. Opening DevTools during a recording offers the share helper; once you share the screen JShotz switches to Screen + DevTools, and keeps capturing in the original Tab or API mode until then. Closing a detected DevTools session switches back to Tab viewport and keeps capturing; a healthy share is kept for when DevTools reopens. No DevTools signal by itself does not revert a manually selected Screen mode.
 
 Every screenshot in the **Screenshots** list starts checked. Clear the checkbox beside any frame
 you do not want in output. **Select all** is checked while every frame is included and clears
@@ -273,11 +305,21 @@ This includes your screenshots, selected PDF and/or Word documents, evidence doc
 `debugLog` inside `flow-manifest.json` for troubleshooting. The log is stored in the extension
 background while you record, so it never interrupts a recording with a separate download prompt.
 
-The custom base name you enter is used for `.pdf` and/or `.docx` files. Checkpoint defaults include
-`_checkpoint_<date-time>` so repeated saves do not replace earlier checkpoints.
+In every save dialog, **Evidence folder** is greyed out and read-only. The separate **File name**
+field is editable and defaults to `<evidence-folder>_<date-time>`. Keep the default or enter your
+own base name; PDF and Word use the same name with `.pdf` and `.docx` extensions.
 
 Evidence output uses the same folder as the stopped recording. If a selected evidence filename already
-exists, JShotz creates a new version by appending `_<date-time>` before its extension.
+exists in either requested format, JShotz appends the same `_<date-time>` suffix to both document
+names instead of replacing existing files.
+
+**Purview labeling:** JShotz does not apply the organization's **Internal** sensitivity label.
+Existing Word metadata saying `Internal` is not a Purview label. Apply the genuine label to both
+documents using an approved organizational labeling tool before sharing. Automatic labeling needs
+an IT-approved native MIP SDK integration, tenant label policy/ID, appropriate licensing, and
+Microsoft Entra app permissions and sign-in; see the user guide for prerequisites.
+If Word asks you to label before editing, select **Internal**, click **Apply**, and save.
+Label the separately generated PDF as well; the Word label is not copied to that PDF.
 
 When you resume from a folder, JShotz writes new files directly beside the earlier screenshots in
 the folder you selected instead of creating a new Downloads session folder.
