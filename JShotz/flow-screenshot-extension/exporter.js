@@ -1,15 +1,26 @@
-import { buildDocx } from './docx.js';
-import { buildPdf } from './pdf.js';
-import { getFrames } from './evidence-store.js';
+import { buildDocxParts } from './docx.js';
+import { buildPdfParts } from './pdf.js';
+import { getFrame, getFrameIndex } from './evidence-store.js';
 import { pageFieldsFor } from './page-fields.js';
 
 const stateEl = document.getElementById('state');
+const BASE64_SLICE_CHARS = 1 << 20;
 
+// atob() builds a binary string as large as the image; slicing keeps that transient copy small.
 function base64ToBytes(base64) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+  const text = String(base64 || '');
+  if (!text || text.length % 4) {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array((text.length / 4) * 3 - padding);
+  let offset = 0;
+  for (let start = 0; start < text.length; start += BASE64_SLICE_CHARS) {
+    const binary = atob(text.slice(start, start + BASE64_SLICE_CHARS));
+    for (let i = 0; i < binary.length; i += 1) bytes[offset++] = binary.charCodeAt(i);
   }
   return bytes;
 }
@@ -72,8 +83,8 @@ function outputFilesFromParams(params) {
   }
 }
 
-function buildOutput(format, pages) {
-  return format === 'docx' ? buildDocx(pages) : buildPdf(pages);
+function buildOutputParts(format, pages) {
+  return format === 'docx' ? buildDocxParts(pages) : buildPdfParts(pages);
 }
 
 function outputMimeType(format) {
@@ -139,7 +150,7 @@ async function run() {
 
   try {
     if (!outputFiles.length) throw new Error('Choose PDF, Word, or both before saving.');
-    const frames = await getFrames();
+    const frames = await getFrameIndex();
     frames.sort(compareCaptureFlow);
     const includedFrames = selectedSequences
       ? frames.filter((frame) => selectedSequences.has(Number(frame.sequence)))
@@ -154,9 +165,14 @@ async function run() {
       );
     }
 
-    stateEl.textContent = `Assembling ${includedFrames.length} page(s)\u2026`;
-    const pages = includedFrames.map((frame) => {
-      const page = {
+    // One screenshot is read and decoded at a time, so the encoded copy of an image never sits in
+    // memory next to the encoded copies of all the others.
+    const pages = [];
+    for (const [position, meta] of includedFrames.entries()) {
+      stateEl.textContent = `Reading page ${position + 1} of ${includedFrames.length}\u2026`;
+      const frame = await getFrame(meta.sequence);
+      if (!frame) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
+      pages.push({
         title: frame.title,
         note: frame.note,
         apiRows: frame.apiRows || [],
@@ -164,18 +180,23 @@ async function run() {
         width: frame.width,
         height: frame.height,
         jpeg: base64ToBytes(frame.base64)
-      };
-      frame.base64 = '';
-      return page;
-    });
+      });
+    }
+    stateEl.textContent = `Assembling ${includedFrames.length} page(s)\u2026`;
     const downloadIds = [];
-    for (const output of outputFiles) {
+    for (const [outputPosition, output] of outputFiles.entries()) {
       currentOutput = output;
       startedAt = Date.now();
       await recordOutput('building');
-      const bytes = buildOutput(output.format, pages);
-      await recordOutput('request', { bytes: bytes.length });
-      const objectUrl = URL.createObjectURL(new Blob([bytes], { type: outputMimeType(output.format) }));
+      let parts = buildOutputParts(output.format, pages);
+      const blob = new Blob(parts, { type: outputMimeType(output.format) });
+      const size = blob.size;
+      // The blob owns the data now; letting go of the chunks (and, after the last document, the
+      // decoded images) lets the memory be reclaimed while the download is still running.
+      parts = null;
+      if (outputPosition === outputFiles.length - 1) pages.length = 0;
+      await recordOutput('request', { bytes: size });
+      const objectUrl = URL.createObjectURL(blob);
       try {
         await hideDownloadUi();
         const downloadId = await chrome.downloads.download({
@@ -185,10 +206,10 @@ async function run() {
           saveAs: false
         });
         const completion = waitForDownload(downloadId);
-        await recordOutput('accepted', { downloadId, bytes: bytes.length });
+        await recordOutput('accepted', { downloadId, bytes: size });
         const outcome = await completion;
         if (outcome !== 'complete') throw new Error(`${output.format.toUpperCase()} download ${outcome}.`);
-        await recordOutput('completed', { downloadId, bytes: bytes.length });
+        await recordOutput('completed', { downloadId, bytes: size });
         downloadIds.push(downloadId);
       } finally {
         URL.revokeObjectURL(objectUrl);

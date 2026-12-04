@@ -103,6 +103,30 @@ test('only hooks page networking while API capture is explicitly enabled', async
   assert.equal(FakeXmlHttpRequest.prototype.setRequestHeader, nativeSetRequestHeader);
 });
 
+test('keeps working when a page wrapped fetch and XHR on top of the hooks before they were removed', async () => {
+  const { FakeXmlHttpRequest, nativeFetch, posted, root, window } = createHookEnvironment();
+
+  root.setAttribute('data-jshotz-api-capture', '1');
+  root.dispatchEvent({ type: 'jshotz-api-capture-change' });
+  const hookedFetch = window.fetch;
+  const hookedSend = FakeXmlHttpRequest.prototype.send;
+  const pageFetch = (...args) => hookedFetch.apply(window, args);
+  const pageSend = function (...args) { return hookedSend.apply(this, args); };
+  window.fetch = pageFetch;
+  FakeXmlHttpRequest.prototype.send = pageSend;
+
+  root.setAttribute('data-jshotz-api-capture', '0');
+  root.dispatchEvent({ type: 'jshotz-api-capture-change' });
+
+  assert.equal(window.fetch, pageFetch);
+  assert.equal(FakeXmlHttpRequest.prototype.send, pageSend);
+  const response = await window.fetch('/api/orders');
+  assert.equal(response.status, 200);
+  assert.doesNotThrow(() => new FakeXmlHttpRequest().send('body'));
+  assert.equal(posted.length, 0);
+  assert.notEqual(window.fetch, nativeFetch);
+});
+
 test('records page failures only while diagnostics are enabled and leaves console methods untouched', () => {
   const { posted, root, window, nativeFetch } = createHookEnvironment();
   const consoleCalls = [];

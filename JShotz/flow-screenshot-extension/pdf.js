@@ -421,10 +421,12 @@ function contentStream(page, table, drawImage, pageNumber, pageCount) {
 }
 
 /**
+ * The document as an ordered list of chunks; JPEG data is referenced rather than copied, so a Blob
+ * built from the chunks needs no second full-size copy of the document in memory.
  * @param {Array<{title: string, url: string, time: string, jpeg: Uint8Array, width: number, height: number}>} pages
- * @returns {Uint8Array} the complete PDF document
+ * @returns {Uint8Array[]}
  */
-export function buildPdf(pages) {
+export function buildPdfParts(pages) {
   const columns = apiColumns();
   // Continuation sheets run from just under the title down to the bottom margin.
   const contPageHeight = PAGE_HEIGHT - MARGIN * 2 - TITLE_SIZE - 10;
@@ -528,5 +530,12 @@ export function buildPdf(pages) {
   xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
   chunks.push(encodeLatin1(xref));
 
-  return concat(chunks);
+  return chunks;
+}
+
+/**
+ * @returns {Uint8Array} the complete PDF document
+ */
+export function buildPdf(pages) {
+  return concat(buildPdfParts(pages));
 }

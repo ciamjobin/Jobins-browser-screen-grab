@@ -872,14 +872,17 @@ function render(state) {
   };
   const screenOption = controls.captureMode.querySelector('option[value="screen"]');
   const screenAvailable = Boolean(state?.devToolsOpen);
+  // Screen is selectable with DevTools open, or while a healthy share is live and usable.
+  const screenSelectable = screenAvailable || Boolean(state?.screenCaptureAvailable);
   if (screenOption) {
-    screenOption.disabled = false;
-    screenOption.textContent = 'Screen / window (DevTools + taskbar)';
+    screenOption.disabled = !screenSelectable;
+    // DevTools opened before JShotz was loaded or reloaded never starts the JShotz DevTools page.
+    screenOption.textContent = screenSelectable
+      ? 'Screen / window (DevTools + taskbar)'
+      : 'Screen / window - close and reopen DevTools (F12) to enable';
   }
-  devToolsStatusEl.hidden = !state;
-  devToolsStatusEl.textContent = screenAvailable
-    ? 'DevTools detected. Screen sharing is available.'
-    : 'Screen sharing is available even without a DevTools signal. Open DevTools with F12 or Ctrl+Shift+I. If already open after updating JShotz, close and reopen it once to restore automatic detection.';
+  devToolsStatusEl.hidden = true;
+  devToolsStatusEl.textContent = '';
   if (!sessionRecording && devToolsJustOpened) captureModeChosenByUser = false;
   apply(controls.captureMode, () => {
     const selectedOption = controls.captureMode.selectedOptions[0];
@@ -888,7 +891,9 @@ function render(state) {
     // recording unless the user has deliberately picked another mode in this popup.
     const preferredMode = !sessionRecording && screenAvailable
       ? 'screen'
-      : !sessionRecording && settings.devToolsCaptureRequested ? 'screen' : settings.captureMode ?? 'tab';
+      : !sessionRecording && settings.devToolsCaptureRequested && screenSelectable
+        ? 'screen'
+        : settings.captureMode ?? 'tab';
     const preferredOption = controls.captureMode.querySelector(`option[value="${preferredMode}"]`);
     if (!sessionRecording && preferredOption?.disabled) {
       controls.captureMode.value = '';

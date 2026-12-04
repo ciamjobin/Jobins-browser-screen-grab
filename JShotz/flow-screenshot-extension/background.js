@@ -8,8 +8,8 @@ import {
   writeCaptureFolderFile
 } from './capture-folder.js';
 import { handlers as localImageWorkerHandlers } from './image-worker.js';
-import { buildDocx } from './docx.js';
-import { buildPdf } from './pdf.js';
+import { buildDocxParts } from './docx.js';
+import { buildPdfParts } from './pdf.js';
 import { pageFieldsFor } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
@@ -20,7 +20,7 @@ import {
   clearLog,
   deleteFrames,
   getFrame,
-  getFrames,
+  getFrameIndex,
   putFrame,
   readLog,
   listSessionLogs,
@@ -740,13 +740,47 @@ async function createScreenShareNotification(options) {
   }
 }
 
-// Screen evidence is never degraded to tab capture, so a missing healthy share must be loud:
-// badge, desktop notification, and the helper window brought to the front.
+const SCREEN_HELPER_RERAISE_MS = 30000;
+let screenHelperRaisedAt = 0;
+let screenShareAlertShown = false;
+
+async function messageTrackedTabs(state, message) {
+  await Promise.all(
+    (state?.trackedTabIds || []).map((tabId) => chrome.tabs.sendMessage(tabId, message).catch(() => null))
+  );
+}
+
+// The helper window can sit behind the browser, so the recorded pages carry their own banner. It
+// expires on its own, and every missed action refreshes it, so it can never outlive the problem.
+async function showScreenShareAlertInPages(state, text) {
+  screenShareAlertShown = true;
+  await messageTrackedTabs(state, { type: 'SCREEN_SHARE_ALERT', text });
+}
+
+async function clearScreenShareAlertInPages() {
+  if (!screenShareAlertShown) return;
+  screenShareAlertShown = false;
+  await messageTrackedTabs(await getState(), { type: 'SCREEN_SHARE_ALERT_CLEAR' });
+}
+
+// Brings the helper forward again while evidence keeps being missed, at most once per interval so
+// it does not steal focus on every action.
+async function raiseScreenHelperIfDue(state) {
+  const now = Date.now();
+  if (!Number.isSafeInteger(state.screenWindowId) || now - screenHelperRaisedAt < SCREEN_HELPER_RERAISE_MS) return;
+  screenHelperRaisedAt = now;
+  await restoreScreenWindow(state.screenWindowId);
+}
+
+// Screen evidence cannot be silently lost, so a missing healthy share must be loud: badge, in-page
+// banner, desktop notification, and the helper window brought to the front.
 async function notifyScreenShareNeeded(message, { missedCapture = false } = {}) {
   if (missedCapture) missedScreenCaptureCount += 1;
   const state = await getState();
   if (!screenShareAlertNeeded(state)) return;
   await updateBadge(state).catch(() => {});
+  await showScreenShareAlertInPages(state, message).catch(() => {});
+  if (missedCapture) await raiseScreenHelperIfDue(state).catch(() => {});
   if (!HAS_NOTIFICATIONS) return;
   const missed = missedScreenCaptureCount
     ? ` ${missedScreenCaptureCount} action(s) were not captured so far.`
@@ -776,6 +810,7 @@ async function notifyScreenShareNeeded(message, { missedCapture = false } = {}) 
 
 async function clearScreenShareNotification() {
   missedScreenCaptureCount = 0;
+  await clearScreenShareAlertInPages().catch(() => {});
   if (!screenShareNotificationVisible || !HAS_NOTIFICATIONS) return;
   screenShareNotificationVisible = false;
   await chrome.notifications.clear(SCREEN_SHARE_NOTIFICATION_ID).catch(() => {});
@@ -933,7 +968,20 @@ async function minimizeScreenWindow(windowId) {
 
 async function restoreScreenWindow(windowId) {
   if (!Number.isSafeInteger(windowId)) return;
+  // Windows often refuses to hand focus to a window the user did not click, so also flash its
+  // taskbar button until it is looked at.
+  await chrome.windows.update(windowId, { drawAttention: true }).catch(() => {});
   await chrome.windows.update(windowId, { state: 'normal', focused: true }).catch(() => {});
+}
+
+// tabs.create() without a window lands in whichever window was focused last. That can be the small
+// sharing helper (a popup), which then ends up hosting a stray tab; target a normal window instead.
+async function normalWindowTarget(preferredWindowId = null) {
+  if (typeof chrome.windows?.getLastFocused !== 'function') return {};
+  const focused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  const windowId = focused?.type === 'normal' || focused?.type === undefined ? focused?.id : null;
+  if (Number.isSafeInteger(windowId)) return { windowId };
+  return Number.isSafeInteger(preferredWindowId) ? { windowId: preferredWindowId } : {};
 }
 
 async function closeScreenWindow() {
@@ -943,14 +991,75 @@ async function closeScreenWindow() {
     // cleanup as an unexpected screen-share failure.
     await setState({ screenWindowId: null });
     await askScreen('SCREEN_STOP');
+    knownHelperWindowIds.delete(screenWindowId);
     await chrome.windows.remove(screenWindowId).catch(() => {});
   }
+  // Also any helper the session no longer tracks, so none is ever left open after capture ends.
+  await closeStrayScreenWindows().catch(() => {});
   screenMemorySnapshot = null;
 }
 
+const SCREEN_HELPER_PAGE = 'capture-window.html';
+const SCREEN_HELPER_REMINDER_MS = 10000;
+
+// Every window currently showing the sharing helper, whether or not the session still knows it.
+async function screenHelperWindowIds() {
+  if (typeof chrome.windows?.getAll !== 'function') return [];
+  const helperUrl = chrome.runtime.getURL(SCREEN_HELPER_PAGE);
+  const windows = await chrome.windows.getAll({ populate: true }).catch(() => []);
+  return (Array.isArray(windows) ? windows : [])
+    .filter((win) => (win.tabs || []).some((tab) => String(tab.url || tab.pendingUrl || '').startsWith(helperUrl)))
+    .map((win) => win.id)
+    .filter(Number.isSafeInteger);
+}
+
+// Helper windows opened by this worker; one whose page was replaced (it no longer shows the helper
+// URL) is still ours to close.
+const knownHelperWindowIds = new Set();
+
+// A second helper holds its own (usually stale) share and confuses which one the recording uses.
+async function closeStrayScreenWindows(keepWindowId = null) {
+  const ids = new Set([...(await screenHelperWindowIds()), ...knownHelperWindowIds]);
+  for (const windowId of ids) {
+    if (windowId === keepWindowId) continue;
+    logLine(`SCREEN_HELPER_DUPLICATE_CLOSED windowId=${windowId}`);
+    knownHelperWindowIds.delete(windowId);
+    await chrome.windows.remove(windowId).catch(() => {});
+  }
+}
+
+let screenWindowOpening = null;
+
 // getDisplayMedia needs a real user click in a real window; a service worker cannot host the picker.
-async function openScreenWindow() {
+// Concurrent requests (DevTools opening, a reshare request, the popup) share one window.
+function openScreenWindow() {
+  if (screenWindowOpening) return screenWindowOpening;
+  screenWindowOpening = openScreenWindowOnce().finally(() => {
+    screenWindowOpening = null;
+  });
+  return screenWindowOpening;
+}
+
+async function openScreenWindowOnce() {
+  // A share the helper still holds is reused; closing its window would throw the selection away.
+  const existing = await getState();
+  if (Number.isSafeInteger(existing.screenWindowId) && (await screenShareStillHeld(existing))) {
+    const ping = await askScreen('SCREEN_PING').catch(() => null);
+    logLine(`SCREEN_WINDOW_REUSED shareId=${existing.screenShareId}`);
+    return {
+      ok: true,
+      screen: {
+        source: 'screen-window',
+        type: 'SCREEN_READY',
+        healthy: true,
+        shareId: existing.screenShareId,
+        displaySurface: existing.screenDiagnostics?.displaySurface,
+        diagnostics: ping?.diagnostics
+      }
+    };
+  }
   await closeScreenWindow();
+  await closeStrayScreenWindows();
 
   let win = null;
   let settled = false;
@@ -989,12 +1098,27 @@ async function openScreenWindow() {
     180000
   );
 
+  // The user has to click inside the helper, and Chrome (or a DevTools panel taking focus) can leave
+  // it behind the browser. While it waits during a recording, keep flashing its taskbar button and
+  // show a reminder in the recorded page.
+  const remindUser = async () => {
+    if (settled || !win || !Number.isSafeInteger(win.id)) return;
+    const current = await getState();
+    if (!current.recording) return;
+    await chrome.windows.update(win.id, { drawAttention: true }).catch(() => {});
+    await showScreenShareAlertInPages(
+      current,
+      'Select Entire Screen in the JShotz sharing window so DevTools and the taskbar are captured.'
+    ).catch(() => {});
+  };
+  let reminderTimer = 0;
+
   // The helper can close or report readiness before create() returns or storage finishes writing.
   chrome.runtime.onMessage.addListener(onMessage);
   chrome.windows.onRemoved.addListener(onRemoved);
   try {
     win = await chrome.windows.create({
-      url: 'capture-window.html',
+      url: SCREEN_HELPER_PAGE,
       type: 'popup',
       width: 520,
       height: 340,
@@ -1003,20 +1127,28 @@ async function openScreenWindow() {
     if (removedWindows.has(win.id)) {
       finish(closedResult());
     } else {
+      knownHelperWindowIds.add(win.id);
       await setState({ screenWindowId: win.id });
       for (const { message, sender } of earlyMessages) onMessage(message, sender);
+      void remindUser();
+      reminderTimer = setInterval(() => void remindUser(), SCREEN_HELPER_REMINDER_MS);
     }
 
     const result = await resultPromise;
-    if (result.ok) await minimizeScreenWindow(win.id);
+    if (result.ok) {
+      await minimizeScreenWindow(win.id);
+      await closeStrayScreenWindows(win.id);
+    }
     return result;
   } catch (error) {
     finish({ error: error.message });
     throw error;
   } finally {
     clearTimeout(timer);
+    clearInterval(reminderTimer);
     chrome.runtime.onMessage.removeListener(onMessage);
     chrome.windows.onRemoved.removeListener(onRemoved);
+    await clearScreenShareAlertInPages().catch(() => {});
   }
 }
 
@@ -1851,6 +1983,9 @@ async function captureVisibleTabWithRetry(windowId, maxRetries = CAPTURE_RETRY_D
   throw lastError;
 }
 
+const SCREEN_CAPTURE_RETRIES = 3;
+const SCREEN_CAPTURE_RETRY_DELAY_MS = 350;
+
 function hasConfirmedScreenShare(state) {
   return Boolean(
     state?.streamActive &&
@@ -1862,6 +1997,42 @@ function screenPingMatchesState(state, screen) {
   if (!screen?.ok || screen.healthy === false) return false;
   if (!state?.screenShareId || !screen.shareId) return false;
   return screen.shareId === state.screenShareId;
+}
+
+const SCREEN_PING_ATTEMPTS = 4;
+const SCREEN_PING_RETRY_MS = 400;
+
+// The helper is a minimized window that Chrome may throttle while the browser is busy (a new tab
+// or window opening, for instance), so one missing answer is not evidence that the share is gone.
+// Only a definite answer - a dead track, no stream, a different share - or a helper window that
+// no longer exists means the handle is lost.
+async function pingScreenShare(state) {
+  let screen = null;
+  for (let attempt = 0; attempt < SCREEN_PING_ATTEMPTS; attempt += 1) {
+    screen = await askScreen('SCREEN_PING').catch(() => null);
+    if (typeof screen?.ok === 'boolean') break;
+    if (attempt < SCREEN_PING_ATTEMPTS - 1) await delay(SCREEN_PING_RETRY_MS);
+  }
+  if (typeof screen?.ok === 'boolean') return { screen, answered: true };
+  let helperExists = false;
+  if (Number.isSafeInteger(state?.screenWindowId)) {
+    helperExists = Boolean(await chrome.windows.get(state.screenWindowId).catch(() => null));
+  }
+  return { screen, answered: false, helperExists };
+}
+
+function pingShowsShareHeld(state, ping) {
+  if (!ping.answered) return Boolean(ping.helperExists);
+  const { screen } = ping;
+  return Boolean(
+    screen.ok && screen.trackLive !== false && state.screenShareId && screen.shareId === state.screenShareId
+  );
+}
+
+// The helper still holds the selected stream, even if the latest frame was blank or unstable.
+async function screenShareStillHeld(state) {
+  if (!hasConfirmedScreenShare(state)) return false;
+  return pingShowsShareHeld(state, await pingScreenShare(state));
 }
 
 function screenMessageMatchesState(state, message) {
@@ -1885,18 +2056,19 @@ async function grabPngDataUrl(captureRequest, tab) {
   }
   const isScreenCapture = captureRequest.settings.captureMode === 'screen';
   const currentState = isScreenCapture ? await getState() : null;
+  // Screen capture failures never lose the action: the tab is captured instead while the user is
+  // prompted to share the screen again.
+  let screenFailure = '';
   if (isScreenCapture && !hasConfirmedScreenShare(currentState)) {
+    screenFailure = 'no healthy screen share is active';
     await notifyScreenShareNeeded(
-      'A screenshot was skipped because no healthy screen share is active.',
+      'A screenshot was captured from the browser tab because no healthy screen share is active.',
       { missedCapture: true }
-    );
-    throw new Error(
-      'Screen evidence capture is paused until a newly selected screen or window is confirmed healthy. The action was not saved as incomplete evidence.'
     );
   }
 
   let bufferedScreenError = '';
-  if (captureRequest.bufferedScreenFrameId) {
+  if (!screenFailure && captureRequest.bufferedScreenFrameId) {
     const buffered = await askScreen('SCREEN_TAKE_BUFFERED', {
       frameId: captureRequest.bufferedScreenFrameId
     });
@@ -1907,25 +2079,47 @@ async function grabPngDataUrl(captureRequest, tab) {
     bufferedScreenError = buffered?.error || '';
     console.warn('Buffered screen frame unavailable, using the live screen capture:', buffered?.error);
   }
-  if (isScreenCapture) {
-    const result = await askScreen('SCREEN_CAPTURE');
+  if (isScreenCapture && !screenFailure) {
+    let result = await askScreen('SCREEN_CAPTURE');
+    // A blank or late frame is transient while the helper still holds the stream, so retry before
+    // falling back; the share itself is never discarded for a single failed frame.
+    for (let retry = 0; !result?.dataUrl && retry < SCREEN_CAPTURE_RETRIES; retry += 1) {
+      if (!(await screenShareStillHeld(await getState()))) break;
+      await new Promise((resolve) => setTimeout(resolve, SCREEN_CAPTURE_RETRY_DELAY_MS));
+      result = await askScreen('SCREEN_CAPTURE');
+      if (result?.dataUrl) logLine(`GRAB_PNG #${captureRequest.requestSequence} screen-retry=${retry + 1}`);
+    }
     if (result?.dataUrl) {
       logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-screen`);
       return result.dataUrl;
     }
-    const screenError = result?.error || bufferedScreenError || 'the shared frame is unavailable';
-    await markScreenUnavailable(
-      `Screen evidence capture stopped (${screenError}). Select Entire Screen again; the action was not saved as incomplete evidence.`,
-      result?.diagnostics || null,
-      'capture-failed'
-    );
-    throw new Error(
-      /blank|unavailable|incomplete/i.test(screenError)
-        ? 'The shared screen remained blank or unavailable. Select Entire Screen again; the action was not saved as incomplete evidence.'
-        : `The shared screen could not be captured (${screenError}). Select Entire Screen again; the action was not saved as incomplete evidence.`
-    );
+    screenFailure = result?.error || bufferedScreenError || 'the shared frame is unavailable';
+    if (await screenShareStillHeld(await getState())) {
+      logLine(`SCREEN_CAPTURE_FRAME_FAILED #${captureRequest.requestSequence} share=kept error=${screenFailure}`);
+    } else {
+      await markScreenUnavailable(
+        `Screen capture stopped (${screenFailure}). Select Entire Screen again; screenshots are taken from the browser tab until then.`,
+        result?.diagnostics || null,
+        'capture-failed'
+      );
+    }
+  }
+  if (screenFailure) {
+    captureRequest.tabFallbackFromScreen = true;
+    logLine(`GRAB_PNG #${captureRequest.requestSequence} source=tab-fallback reason=${screenFailure}`);
   }
   logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-tab-capture`);
+  // The reminder banner must not end up in the evidence.
+  if (!screenShareAlertShown) return captureTabFrame(captureRequest, tab);
+  await chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: true }).catch(() => null);
+  try {
+    return await captureTabFrame(captureRequest, tab);
+  } finally {
+    chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: false }).catch(() => null);
+  }
+}
+
+async function captureTabFrame(captureRequest, tab) {
   try {
     return await captureVisibleTabWithRetry(tab.windowId);
   } catch (error) {
@@ -1956,6 +2150,9 @@ async function markScreenUnavailable(message, diagnostics = null, reason = 'scre
   logLine(`SCREEN_RECOVERY_REQUIRED reason=${reason} message=${message}`);
   if (activeScreenMode && Number.isSafeInteger(state.screenWindowId)) {
     await restoreScreenWindow(state.screenWindowId);
+    screenHelperRaisedAt = Date.now();
+    // The helper keeps its last "Sharing…" text unless told otherwise, which hides why it reappeared.
+    await askScreen('SCREEN_SHOW_STATUS', { text: message, kind: 'error' });
   }
   if (activeScreenMode) await notifyScreenShareNeeded(message);
   return next;
@@ -1978,6 +2175,7 @@ async function acceptHealthyScreenShare(message) {
   );
   await askScreen('SCREEN_SET_ACTIVE', { active: next.settings.captureMode === 'screen' });
   await minimizeScreenWindow(next.screenWindowId);
+  if (Number.isSafeInteger(next.screenWindowId)) await closeStrayScreenWindows(next.screenWindowId);
   await updateBadge(next).catch(() => {});
   return { accepted: true, state: next };
 }
@@ -2512,16 +2710,20 @@ async function anyBrowserWindowFocused() {
 
 async function canCaptureSharedScreen(state) {
   if (!state.recording || !hasConfirmedScreenShare(state)) return false;
-  const screen = await askScreen('SCREEN_PING').catch(() => null);
-  if (!screenPingMatchesState(state, screen)) {
-    await markScreenUnavailable(
-      'Screen sharing is no longer healthy. Select Entire Screen again before recording more screen evidence.',
-      screen?.diagnostics || null,
-      'screen-ping-failed'
-    );
-    return false;
+  const ping = await pingScreenShare(state);
+  if (ping.answered && screenPingMatchesState(state, ping.screen)) return true;
+  // A momentarily unhealthy frame, or a helper that is briefly silent, must not drop the share; the
+  // capture itself validates frames.
+  if (pingShowsShareHeld(state, ping)) {
+    logLine(`SCREEN_PING_SOFT_UNHEALTHY share=kept answered=${ping.answered}`);
+    return true;
   }
-  return true;
+  await markScreenUnavailable(
+    'Screen sharing is no longer healthy. Select Entire Screen again before recording more screen evidence.',
+    ping.screen?.diagnostics || null,
+    'screen-ping-failed'
+  );
+  return false;
 }
 
 async function withDevToolsStatus(state) {
@@ -4148,6 +4350,23 @@ function isSupersededTransition(captureRequest) {
 
 async function performCapture(captureRequest) {
   const startedAt = Date.now();
+  const initialState = await getState();
+  if (captureRequest.settings.captureMode === 'screen' && !hasConfirmedScreenShare(initialState)) {
+    // The shared screen is not usable right now. Keep the screenshot from the browser tab instead of
+    // losing the action, and keep prompting the user to select the screen again.
+    logLine(
+      `CAPTURE_TAB_FALLBACK #${captureRequest.requestSequence} ${captureRequest.reason}: ` +
+        'screen share is not confirmed healthy'
+    );
+    captureRequest.settings = { ...captureRequest.settings, captureMode: 'tab' };
+    captureRequest.screenActionPage = null;
+    captureRequest.tabFallbackFromScreen = true;
+    if (captureRequest.target) captureRequest.target = { ...captureRequest.target, highlight: null };
+    await notifyScreenShareNeeded(
+      'Screenshots are being captured from the browser tab until the screen is shared again.',
+      { missedCapture: false }
+    ).catch(() => {});
+  }
   const {
     reason,
     label,
@@ -4160,14 +4379,6 @@ async function performCapture(captureRequest) {
   const state = await getState();
   const wantsFullPage = settings.fullPage && FULL_PAGE_REASONS.has(reason);
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
-  if (settings.captureMode === 'screen' && !hasConfirmedScreenShare(state)) {
-    if (wantsFullPage) await clearFullPageProgress(target?.tabId ?? state.tabId);
-    logLine(
-      `CAPTURE_SKIPPED #${captureRequest.requestSequence} ${reason}: ` +
-        'screen evidence is paused until a newly selected screen or window is confirmed healthy.'
-    );
-    return;
-  }
   if (isSupersededTransition(captureRequest)) return;
   if (captureRequest.transitionSkip) {
     logLine(
@@ -4367,6 +4578,13 @@ async function performCapture(captureRequest) {
     const settledPage = !usesBufferedViewport && PAGE_TRANSITION_REASONS.has(reason)
       ? await getPageContext(tab.id, await chrome.tabs.get(tab.id).catch(() => tab))
       : null;
+    // A screen capture that fell back to the tab has no screen coordinates to draw highlights on.
+    if (captureRequest.tabFallbackFromScreen) {
+      capture.mode = 'tab';
+      capture.highlight = null;
+      capture.highlightSurface = 'viewport';
+      capture.modal = null;
+    }
     return await persistCapture({
       ...capture,
       ...(settledPage ? { title: settledPage.title, url: settledPage.url } : {}),
@@ -5014,7 +5232,8 @@ async function exportOutputsInWindowOnce(outputFiles, excludedSequences) {
   try {
     const tab = await chrome.tabs.create({
       url: `exporter.html?${params}`,
-      active: false
+      active: false,
+      ...(await normalWindowTarget())
     });
     outputTabId = tab?.id;
     if (!Number.isSafeInteger(outputTabId)) {
@@ -5049,15 +5268,31 @@ async function exportOutputsInWindowOnce(outputFiles, excludedSequences) {
   return result;
 }
 
+const BASE64_SLICE_CHARS = 1 << 20;
+
+// atob() builds a binary string as large as the image; slicing keeps that transient copy small.
 function base64ToBytes(base64) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  const text = String(base64 || '');
+  if (!text || text.length % 4) {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array((text.length / 4) * 3 - padding);
+  let offset = 0;
+  for (let start = 0; start < text.length; start += BASE64_SLICE_CHARS) {
+    const binary = atob(text.slice(start, start + BASE64_SLICE_CHARS));
+    for (let index = 0; index < binary.length; index += 1) bytes[offset++] = binary.charCodeAt(index);
+  }
   return bytes;
 }
 
+// Metadata only, in capture-flow order. Reading every screenshot at once is what exhausts memory on
+// long recordings; image data is read one frame at a time by outputPages().
 async function storedFrames() {
-  return (await getFrames()).sort(compareCaptureFlow);
+  return (await getFrameIndex()).sort(compareCaptureFlow);
 }
 
 function captureActionMilliseconds(capture) {
@@ -5291,11 +5526,13 @@ async function deleteCapturesNow(sessionId, sequences) {
   }
 }
 
-function outputPages(frames) {
-  return frames.map((frame) => {
+async function outputPages(frames) {
+  const pages = [];
+  for (const meta of frames) {
+    const frame = await getFrame(meta.sequence);
+    if (!frame) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
     const jpeg = base64ToBytes(frame.base64);
-    frame.base64 = '';
-    return {
+    pages.push({
       title: frame.title,
       note: frame.note,
       apiRows: frame.apiRows || [],
@@ -5303,12 +5540,20 @@ function outputPages(frames) {
       width: frame.width,
       height: frame.height,
       jpeg
-    };
-  });
+    });
+  }
+  return pages;
 }
 
-function outputBytes(format, pages) {
-  return format === 'docx' ? buildDocx(pages) : buildPdf(pages);
+// A Blob keeps the finished document in browser-managed storage instead of the JavaScript heap, and
+// the folder writer streams it to disk.
+function outputBlob(format, pages) {
+  const parts = format === 'docx' ? buildDocxParts(pages) : buildPdfParts(pages);
+  return new Blob(parts, {
+    type: format === 'docx'
+      ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      : 'application/pdf'
+  });
 }
 
 function interimDownloadFilename(state) {
@@ -5316,7 +5561,10 @@ function interimDownloadFilename(state) {
 }
 
 function shouldQueueInterimOutput(sequence) {
-  const interval = sequence <= 25 ? INTERIM_OUTPUT_CAPTURE_INTERVAL : sequence <= 100 ? 10 : 25;
+  // Every interim PDF re-reads the whole recording, so the interval grows with it.
+  const interval = sequence <= 25
+    ? INTERIM_OUTPUT_CAPTURE_INTERVAL
+    : sequence <= 100 ? 10 : sequence <= 300 ? 25 : 50;
   return sequence % interval === 0;
 }
 
@@ -5353,6 +5601,12 @@ function startInterimOutputWorker() {
         while (queuedInterimOutputRequest) {
           const request = queuedInterimOutputRequest;
           queuedInterimOutputRequest = null;
+          // The interim PDF is only a crash-safety copy; under memory pressure the captures
+          // themselves take priority, and the next interval will write it again.
+          if (currentMemoryStatus().level === 'high') {
+            logLine(`INTERIM_OUTPUT_DEFERRED session=${request.sessionId} reason=memory-pressure`);
+            continue;
+          }
           try {
             await writeInterimOutput(request.sessionId, request.requestedSequence);
           } catch (error) {
@@ -5389,7 +5643,7 @@ async function writeInterimOutput(sessionId, requestedSequence) {
       if (!frames.length) return null;
       latestFrameSequence = Math.max(...frames.map(captureSequence));
       captureCount = frames.length;
-      result = await writeCaptureFolderFile(selectedFolder, filename, outputBytes('pdf', outputPages(frames)));
+      result = await writeCaptureFolderFile(selectedFolder, filename, outputBlob('pdf', await outputPages(frames)));
     } else {
       result = await exportOutputsInWindow([{ format: 'pdf', filename, overwrite: true }]);
     }
@@ -5424,12 +5678,15 @@ async function exportOutputsToSelectedFolder(directoryHandle, outputFiles, exclu
   const frames = (await storedFrames()).filter((frame) => !excluded.has(Number(frame.sequence)));
   if (!frames.length) return { error: 'No selected screenshots are available for the selected output.' };
 
-  const pages = outputPages(frames);
+  let pages = await outputPages(frames);
   let currentOutput = null;
   try {
-    for (const output of outputFiles) {
+    for (const [position, output] of outputFiles.entries()) {
       currentOutput = output;
-      await writeCaptureFolderFile(directoryHandle, output.filename, outputBytes(output.format, pages));
+      const blob = outputBlob(output.format, pages);
+      // The decoded images are not needed once the last document is built.
+      if (position === outputFiles.length - 1) pages = null;
+      await writeCaptureFolderFile(directoryHandle, output.filename, blob);
       logFileSave('completed', output.format, output.filename, 'selected-folder');
     }
   } catch (error) {
@@ -5696,24 +5953,33 @@ async function recoverRecordingSession(preferredTabId, force = false) {
         }
       });
       await replaceSessionTracking(state.sessionId, [tab.id], [tab.windowId]);
+      // The share belongs to the helper window, not to the recorded tab: retargeting the session
+      // (the tab closed, a popup or new tab took over) must not discard a share that is still held.
+      const keepShare = state.settings.captureMode === 'screen' &&
+        Number.isSafeInteger(state.screenWindowId) &&
+        await screenShareStillHeld(state);
       await setState({
         tabId: tab.id,
         windowId: tab.windowId,
         apiHookReady: false,
-        streamActive: false,
-        screenWindowId: null,
-        screenShareStatus: state.settings.captureMode === 'screen' ? 'recovery-required' : 'not-required',
-        screenShareId: null,
         fullPageProgress: null,
-        lastError: state.settings.captureMode === 'screen'
-          ? 'Screen sharing must be selected again before recording more screen evidence.'
-          : null
+        ...(keepShare
+          ? {}
+          : {
+            streamActive: false,
+            screenWindowId: null,
+            screenShareStatus: state.settings.captureMode === 'screen' ? 'recovery-required' : 'not-required',
+            screenShareId: null,
+            lastError: state.settings.captureMode === 'screen'
+              ? 'Screen sharing must be selected again before recording more screen evidence.'
+              : null
+          })
       });
       await injectRecordingScripts(tab.id, state.settings.captureApi);
       sessionRecoveryPending = false;
       recoveredSessionId = state.sessionId;
-      logLine(`SESSION_RECOVERED tabId=${tab.id} url=${shortUrl(tab.url || '')}`);
-      if (state.settings.captureMode === 'screen') {
+      logLine(`SESSION_RECOVERED tabId=${tab.id} url=${shortUrl(tab.url || '')} shareKept=${keepShare}`);
+      if (state.settings.captureMode === 'screen' && !keepShare) {
         await notifyScreenShareNeeded('Screen sharing must be selected again before recording more screen evidence.');
       }
       return refreshRecoveredFolderAccess(await getState());
@@ -6439,7 +6705,10 @@ async function revealSavedFiles(downloadId) {
 
 async function openSelectedCaptureFolder() {
   try {
-    await chrome.tabs.create({ url: chrome.runtime.getURL('folder-viewer.html') });
+    await chrome.tabs.create({
+      url: chrome.runtime.getURL('folder-viewer.html'),
+      ...(await normalWindowTarget())
+    });
     return { opened: true, fallback: false };
   } catch (error) {
     const message = error?.message || String(error);
@@ -7104,12 +7373,21 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
   await untrackSessionTab(state, tabId);
   const latest = await getState();
   if (tabId === latest.tabId) {
-    // The active tab closed but the session has other known tabs - follow to whichever one is
-    // currently on screen instead of ending the recording.
-    const [fallback] = await chrome.tabs.query({ active: true }).catch(() => []);
-    if (fallback && latest.trackedTabIds.includes(fallback.id)) {
+    // The active tab closed (a popup or sign-in window that finished, for instance) but the session
+    // has other known tabs - follow to whichever one is on screen, or any remaining one, instead of
+    // ending the recording and dropping the shared screen with it.
+    const activeTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+    const fallback = activeTabs.find((candidate) => latest.trackedTabIds.includes(candidate.id));
+    if (fallback) {
       await adoptActiveTab(fallback.id);
       return;
+    }
+    for (const candidateId of latest.trackedTabIds) {
+      if (candidateId === tabId) continue;
+      if (await chrome.tabs.get(candidateId).catch(() => null)) {
+        await adoptActiveTab(candidateId);
+        return;
+      }
     }
     await stopRecording();
   }
@@ -7167,12 +7445,24 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
     logLine(`BROWSER_EVENT kind=window-removed windowId=${windowId}`);
   }
   if (state.recording && state.screenWindowId === windowId) {
-    await setState({ screenWindowId: null });
-    await markScreenUnavailable(
-      'The screen sharing helper was closed. Reopen it and select Entire Screen again before recording more screen evidence.',
-      { reason: 'helper-window-closed', at: new Date().toISOString(), windowId },
-      'helper-window-closed'
-    );
+    // Only an actual close of the helper window reaches this point; the extension's own cleanup
+    // clears screenWindowId before it closes the window.
+    const screenSelected = state.settings.captureMode === 'screen' || state.settings.devToolsCaptureRequested;
+    logLine(`SCREEN_HELPER_CLOSED windowId=${windowId} mode=${state.settings.captureMode}`);
+    await setState({
+      screenWindowId: null,
+      streamActive: false,
+      screenShareStatus: 'not-required',
+      screenShareId: null,
+      lastError: null
+    });
+    if (!screenSelected) return;
+    // A new pick needs a click in the helper, so keep capturing in API + Screenshot mode rather
+    // than leaving the recording waiting for a share the user just dismissed.
+    cancelRevertToTab(state.tabId);
+    settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('api'));
+    await settingsUpdateChain;
+    logLine('SCREEN_HELPER_CLOSED switched to=api');
   }
 });
 
@@ -7457,7 +7747,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           (!Number.isSafeInteger(state.screenWindowId) || sender?.tab?.windowId === undefined ||
             sender.tab.windowId === state.screenWindowId)
         );
-        if (accepted) {
+        if (accepted && await screenShareStillHeld(state)) {
+          // The stream is still held and recovers on its own once frames are healthy again, so the
+          // share stays confirmed and each capture validates its own frame (with retries).
+          logLine('SCREEN_UNHEALTHY_SOFT share=kept');
+        } else if (accepted) {
           await markScreenUnavailable(
             'Screen evidence is blank or incomplete. Select Entire Screen again; captures are paused until the shared screen is healthy.',
             message.diagnostics || null,
@@ -7622,6 +7916,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }));
         }
         break;
+
+      case 'SCREEN_SHARE_ALERT_ACTION': {
+        const state = await getState();
+        if (Number.isSafeInteger(state.screenWindowId)) {
+          await restoreScreenWindow(state.screenWindowId);
+          sendResponse({ ok: true });
+        } else {
+          await requestScreenReshare({ source: 'page-banner' });
+          sendResponse({ ok: true });
+        }
+        break;
+      }
 
       case 'REOPEN_SCREEN_SHARE':
         try {

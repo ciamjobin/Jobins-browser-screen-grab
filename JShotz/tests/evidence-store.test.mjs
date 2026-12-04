@@ -75,6 +75,7 @@ function createFakeIndexedDb(databaseOptions = {}) {
             const key = keys[index];
             let continued = false;
             req.result = key === undefined ? null : {
+              value: state.rows.get(key),
               delete: () => { state.rows.delete(key); },
               continue: () => { continued = true; index += 1; queueMicrotask(advance); }
             };
@@ -171,6 +172,24 @@ test('reads legacy frames without getKeys by scanning storage', async () => {
   globalThis.indexedDB = createFakeIndexedDb();
 
   assert.deepEqual((await store.getFrames()).map((frame) => frame.base64), ['legacy']);
+});
+
+test('lists frame metadata without image data, merging legacy and indexed frames', async () => {
+  const store = await loadStore();
+  const { chrome } = createChromeStorage({
+    'flowRecorderFrames:1': { sequence: 1, title: 'legacy', base64: 'legacy-1' },
+    'flowRecorderFrames:2': { sequence: 2, title: 'legacy', base64: 'legacy-2' }
+  });
+  globalThis.chrome = chrome;
+  globalThis.indexedDB = createFakeIndexedDb();
+
+  await store.putFrame({ sequence: 2, title: 'indexed', base64: 'indexed-2' });
+  await store.putFrame({ sequence: 3, title: 'indexed', base64: 'indexed-3' });
+  const index = (await store.getFrameIndex()).sort((a, b) => a.sequence - b.sequence);
+
+  assert.deepEqual(index.map((frame) => [frame.sequence, frame.title]), [[1, 'legacy'], [2, 'indexed'], [3, 'indexed']]);
+  assert.equal(index.some((frame) => 'base64' in frame), false);
+  assert.equal((await store.getFrame(3)).base64, 'indexed-3');
 });
 
 test('deletes chosen frames from IndexedDB, extension storage and the oldest array format', async () => {

@@ -19,22 +19,24 @@ async function runExporter(search, frames = [
   const pageFieldsSource = await readFile(new URL('../flow-screenshot-extension/page-fields.js', import.meta.url), 'utf8');
   const executable = source
     .replace(
-      /import \{ buildDocx \} from '\.\/docx\.js';\s*/,
-      "const buildDocx = (pages) => { recordBuiltPages('docx', pages); return new Uint8Array([4, 5, 6, 7]); };\n"
+      /import \{ buildDocxParts \} from '\.\/docx\.js';\s*/,
+      "const buildDocxParts = (pages) => { recordBuiltPages('docx', pages); return [new Uint8Array([4, 5, 6, 7])]; };\n"
     )
     .replace(
-      /import \{ buildPdf \} from '\.\/pdf\.js';\s*/,
-      "const buildPdf = (pages) => { recordBuiltPages('pdf', pages); return new Uint8Array([0, 1, 2, 3]); };\n"
+      /import \{ buildPdfParts \} from '\.\/pdf\.js';\s*/,
+      "const buildPdfParts = (pages) => { recordBuiltPages('pdf', pages); return [new Uint8Array([0, 1, 2, 3])]; };\n"
     )
     .replace(
       /import \{ pageFieldsFor \} from '\.\/page-fields\.js';\s*/,
       () => pageFieldsSource.replace(/^export /gm, '') + '\n'
     )
     .replace(
-      /import \{ getFrames \} from '\.\/evidence-store\.js';\s*/,
-      "const getFrames = async () => Object.entries(await chrome.storage.local.get(null))\n" +
+      /import \{ getFrame, getFrameIndex \} from '\.\/evidence-store\.js';\s*/,
+      "const storedFrames = async () => Object.entries(await chrome.storage.local.get(null))\n" +
         "  .filter(([key]) => key.startsWith('flowRecorderFrames:'))\n" +
-        "  .map(([, frame]) => frame);\n"
+        "  .map(([, frame]) => frame);\n" +
+        "const getFrameIndex = async () => (await storedFrames()).map(({ base64, ...metadata }) => metadata);\n" +
+        "const getFrame = async (sequence) => (await storedFrames()).find((frame) => frame.sequence === sequence) || null;\n"
     );
   const stateEl = { textContent: '', className: '' };
   const downloadOptions = [];
@@ -65,7 +67,7 @@ async function runExporter(search, frames = [
     atob,
     btoa,
     recordBuiltPages(format, pages) {
-      builtPages.push({ format, pages });
+      builtPages.push({ format, pages: [...pages] });
     },
     document: { getElementById: () => stateEl },
     location: { search },

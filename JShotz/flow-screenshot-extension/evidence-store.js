@@ -119,11 +119,20 @@ export async function getFrame(sequence) {
   return (await chrome.storage.local.get(key))[key] || null;
 }
 
-async function legacyFrames() {
+async function legacyFrames({ metadataOnly = false } = {}) {
   const local = chrome.storage.local;
   if (typeof local.getKeys === 'function') {
     const keys = (await local.getKeys()).filter(isLegacyFrameKey);
     if (!keys.length) return [];
+    if (metadataOnly) {
+      // One record at a time keeps only its metadata alive once the image data is dropped.
+      const frames = [];
+      for (const key of keys.filter((entry) => entry.startsWith(FRAME_PREFIX))) {
+        const { base64, ...metadata } = (await local.get(key))[key] || {};
+        frames.push(metadata);
+      }
+      if (frames.length) return frames;
+    }
     const stored = await local.get(keys);
     const frames = keys.filter((key) => key.startsWith(FRAME_PREFIX)).map((key) => stored[key]);
     if (!frames.length && Array.isArray(stored[FRAMES_KEY])) frames.push(...stored[FRAMES_KEY]);
@@ -135,6 +144,46 @@ async function legacyFrames() {
     .map(([, frame]) => frame);
   if (!frames.length && Array.isArray(stored[FRAMES_KEY])) frames.push(...stored[FRAMES_KEY]);
   return frames;
+}
+
+// Frame metadata without the image data. A recording can hold hundreds of multi-megabyte frames, so
+// anything that only needs to order, count or filter them must not pull every image into memory at
+// once; the image of one frame is then read with getFrame() only when it is needed.
+export async function getFrameIndex() {
+  const db = await openDatabase();
+  const byIndexedSequence = new Map();
+  if (db) {
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(FRAME_STORE, 'readonly');
+        const request = tx.objectStore(FRAME_STORE).openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          const { base64, ...metadata } = cursor.value;
+          byIndexedSequence.set(Number(metadata.sequence), metadata);
+          cursor.continue();
+        };
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('The evidence database transaction was aborted.'));
+      });
+    } catch {
+      byIndexedSequence.clear();
+      try {
+        const all = (await transaction(db, FRAME_STORE, 'readonly', (store) => store.getAll())) || [];
+        for (const { base64, ...metadata } of all) byIndexedSequence.set(Number(metadata.sequence), metadata);
+      } catch {}
+    }
+  }
+  const legacy = await legacyFrames({ metadataOnly: true });
+  const merged = new Map();
+  for (const frame of legacy) {
+    const { base64, ...metadata } = frame || {};
+    merged.set(Number(metadata.sequence), metadata);
+  }
+  for (const [sequence, metadata] of byIndexedSequence) merged.set(sequence, metadata);
+  return [...merged.values()];
 }
 
 // Unsorted. Frames written to extension storage by an earlier version or by the fallback path are

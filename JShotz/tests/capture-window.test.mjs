@@ -67,6 +67,51 @@ function eventTarget() {
   };
 }
 
+test('accepts a mostly white page when fine text spans the screen but rejects header-only text', () => {
+  // Coarse 128x72 view of a white form: thin text averages away, leaving content on under 35% of rows.
+  const coarse = new Uint8ClampedArray(128 * 72 * 4).fill(252);
+  for (let row = 0; row < 21; row += 1) {
+    for (let column = 40; column < 44; column += 1) coarse.fill(120, (row * 128 + column) * 4, (row * 128 + column) * 4 + 3);
+  }
+  const fineWithTextRows = (rows) => {
+    const fine = new Uint8ClampedArray(640 * 360 * 4).fill(255);
+    for (const row of rows) {
+      for (let column = 100; column < 140; column += 4) fine.fill(40, (row * 640 + column) * 4, (row * 640 + column) * 4 + 3);
+    }
+    return fine;
+  };
+  let fine = null;
+  const element = () => ({
+    ...eventTarget(),
+    width: 0,
+    height: 0,
+    getContext() {
+      const canvas = this;
+      return { drawImage() {}, getImageData: () => ({ data: canvas.width === 640 ? fine : coarse }) };
+    }
+  });
+  const context = {
+    Math,
+    Uint8ClampedArray,
+    WeakMap,
+    document: { getElementById: element, createElement: element },
+    window: eventTarget(),
+    chrome: { runtime: { onMessage: { addListener() {} } } }
+  };
+  vm.runInNewContext(captureWindowSource, context);
+  const video = { videoWidth: 1920, videoHeight: 1080 };
+
+  fine = fineWithTextRows(Array.from({ length: 36 }, (_, index) => index * 10));
+  const textPage = context.screenSampleHealth(context.sampleSource(video, 1920, 1080));
+  assert.ok(textPage.contentRowCoverage < 0.35);
+  assert.equal(textPage.textBandCoverage, 1);
+  assert.equal(textPage.usable, true);
+
+  fine = fineWithTextRows([2, 8, 14]);
+  const headerOnly = context.screenSampleHealth(context.sampleSource(video, 1920, 1080));
+  assert.equal(headerOnly.usable, false);
+});
+
 test('buffers a screen frame after a meaningful visual change settles', async () => {
   const share = { ...eventTarget(), disabled: false, textContent: '' };
   const state = { textContent: '', className: '' };
@@ -591,6 +636,14 @@ test('buffers a screen frame after a meaningful visual change settles', async ()
   const allReadyMessages = runtimeMessages.filter(({ type }) => type === 'SCREEN_READY');
   assert.equal(allReadyMessages.length, readyCount + 2);
   assert.equal(allReadyMessages.at(-1).displaySurface, 'unknown');
+
+  // A track that ended without its event firing is still reported, so the user is prompted to reshare.
+  unknownTrack.readyState = 'ended';
+  memoryIntervalCallback();
+  const watchdogEnded = runtimeMessages.at(-1);
+  assert.equal(watchdogEnded.type, 'SCREEN_ENDED');
+  assert.equal(watchdogEnded.diagnostics.reason, 'track-ended');
+  assert.equal(video.srcObject, null);
 
   await new Promise((resolveResponse) => {
     runtimeListeners[0]({ target: 'screen', type: 'SCREEN_STOP' }, {}, resolveResponse);

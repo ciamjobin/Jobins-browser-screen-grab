@@ -5,7 +5,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe.configure({ mode: 'serial' });
 
-const extensionDirectory = path.resolve('flow-screenshot-extension');
+const extensionDirectory = path.resolve(process.env.JSHOTZ_EXTENSION_DIR || 'flow-screenshot-extension');
 const contentTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -458,7 +458,7 @@ test('disables shared-screen capture until screen sharing is available', async (
   await openPopup(page, { ...reconnectedFolderState, trackedTabIds: [7] }, 7);
 
   await expect(page.getByRole('button', { name: 'Capture shared screen (Alt+Shift+D)' })).toBeDisabled();
-  await expect(page.locator('#captureMode option[value="screen"]')).toBeEnabled();
+  await expect(page.locator('#captureMode option[value="screen"]')).toHaveJSProperty('disabled', true);
 });
 
 test('enables shared-screen capture when screen sharing is live even with DevTools closed', async ({ page }) => {
@@ -805,6 +805,7 @@ test('clears Starting after screen-selection cancellation and enables a new reco
     captures: [],
     outputFolder: null,
     lifecycleBusy: 'starting',
+    devToolsOpen: true,
     settings: { ...reconnectedFolderState.settings, captureMode: 'screen' }
   });
   await expect(page.locator('#status')).toContainText('Starting a new recording');
@@ -1115,11 +1116,11 @@ test('preselects Screen + DevTools when DevTools is open, unless the user picks 
   await page.waitForTimeout(1500);
   await expect(captureMode).toHaveValue('tab');
 
-  // Screen remains selectable even when Chrome provides no DevTools signal.
+  // Screen is not selectable again until DevTools is open or a healthy share is live.
   await page.evaluate(() => window.__updatePopupState({ devToolsOpen: false }));
   await page.waitForTimeout(1500);
   await expect(captureMode).toHaveValue('tab');
-  await expect(page.locator('#captureMode option[value="screen"]')).toBeEnabled();
+  await expect(page.locator('#captureMode option[value="screen"]')).toHaveJSProperty('disabled', true);
   await captureMode.selectOption('api');
   await page.evaluate(() => window.__updatePopupState({ devToolsOpen: true }));
   await page.locator('#status').click();
@@ -1230,7 +1231,7 @@ test('continues a crash-interrupted Downloads recording in its original folder w
   expect(pickerOpened).toBe(false);
 });
 
-test('keeps Screen selectable and preserves its preference without a DevTools presence signal', async ({ page }) => {
+test('disables Screen without a DevTools presence signal and does not preselect it', async ({ page }) => {
   await openPopup(page, {
     ...completedEvidenceState,
     devToolsOpen: false,
@@ -1245,16 +1246,14 @@ test('keeps Screen selectable and preserves its preference without a DevTools pr
   const tabOption = captureMode.locator('option[value="tab"]');
   const apiOption = captureMode.locator('option[value="api"]');
   const screenOption = captureMode.locator('option[value="screen"]');
-  await expect(captureMode).toHaveValue('screen');
+  await expect(captureMode).toHaveValue('tab');
   await expect(page.locator('#status')).toHaveText('Idle');
-  await expect(page.locator('#devToolsStatus')).toContainText('even without a DevTools signal');
   await expect(tabOption).toHaveCSS('color', 'rgb(13, 71, 161)');
   await expect(apiOption).toHaveCSS('color', 'rgb(13, 71, 161)');
   await expect(tabOption).toHaveCSS('font-weight', '700');
   await expect(apiOption).toHaveCSS('font-weight', '700');
-  await expect(screenOption).toBeEnabled();
-  await expect(screenOption).toHaveCSS('color', 'rgb(13, 71, 161)');
-  await expect(screenOption).toHaveCSS('font-weight', '700');
+  await expect(screenOption).toHaveJSProperty('disabled', true);
+  await expect(screenOption).toHaveText(/close and reopen DevTools/);
 
   await page.getByRole('button', { name: 'Start new recording' }).click();
   await expect(page.locator('#sessionFolderPrompt')).toBeVisible();

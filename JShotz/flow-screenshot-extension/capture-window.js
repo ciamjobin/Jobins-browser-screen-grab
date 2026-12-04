@@ -31,6 +31,8 @@ let bufferedBytes = 0;
 let frameEncodeChain = Promise.resolve();
 const bufferedFrames = new Map();
 const sampleCanvas = document.createElement('canvas');
+const textSampleCanvas = document.createElement('canvas');
+const sampleTextSources = new WeakMap();
 const SAMPLE_WIDTH = 128;
 const SAMPLE_HEIGHT = 72;
 const MONITOR_INTERVAL_MS = 250;
@@ -44,7 +46,18 @@ const MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO = 0.006;
 const MAX_DOMINANT_COLOR_RATIO = 0.9;
 // A near-white page with DevTools can exceed the dominant ratio; a header-only blank frame cannot spread its content.
 const MIN_CONTENT_ROW_COVERAGE = 0.35;
+// Thin text on a mostly white page averages away at the coarse sample size. A finer sample still shows
+// its sharp edges; requiring them across several horizontal bands keeps blank and header-only frames out.
+const TEXT_SAMPLE_WIDTH = 640;
+const TEXT_SAMPLE_HEIGHT = 360;
+const TEXT_EDGE_LUMA_DELTA = 40;
+const MIN_TEXT_EDGES_PER_ROW = 4;
+const TEXT_BAND_COUNT = 12;
+const MIN_TEXT_BAND_COVERAGE = 0.3;
 const UNHEALTHY_SAMPLE_LIMIT = 8;
+// A small window (often the helper itself or a popup) cannot hold the page plus DevTools.
+const MIN_SHARE_WIDTH = 800;
+const MIN_SHARE_HEIGHT = 500;
 const FRAME_HEAL_ATTEMPTS = 5;
 const FRAME_HEAL_WAIT_MS = 250;
 const MAX_BUFFERED_FRAMES = 100;
@@ -99,7 +112,47 @@ function clearBufferedCaptureState() {
   reportScreenMemoryStatus();
 }
 
+// A held Web Lock marks this page as in use, so the browser does not discard or freeze the helper
+// (and with it the shared stream) while it is minimized in the background.
+let shareLockRelease = null;
+
+function holdShareLock() {
+  if (shareLockRelease || !navigator.locks?.request) return;
+  const held = new Promise((resolve) => {
+    shareLockRelease = resolve;
+  });
+  navigator.locks.request('jshotz-screen-share', () => held).catch(() => {});
+}
+
+function releaseShareLock() {
+  shareLockRelease?.();
+  shareLockRelease = null;
+}
+
+function handleShareEnded(sharedStream) {
+  if (stream !== sharedStream) return;
+  const diagnostics = screenDiagnostics('track-ended');
+  stopStream();
+  notifyScreenLoss(diagnostics);
+  setState('Sharing stopped. Screen evidence is paused until a healthy screen is selected again.', 'error');
+  shareButton.disabled = false;
+  shareButton.textContent = 'Share again';
+}
+
+// Keeps the stream attached and playing, and catches a track that ended without its event firing.
+function watchShareHandle() {
+  const track = activeVideoTrack();
+  if (!stream || !track) return;
+  if (track.readyState === 'ended') {
+    handleShareEnded(stream);
+    return;
+  }
+  if (video.srcObject !== stream) video.srcObject = stream;
+  if (video.paused) video.play().catch(() => {});
+}
+
 function stopStream() {
+  releaseShareLock();
   clearBufferedCaptureState();
   if (stream) {
     stream.getTracks().forEach((track) => track.stop());
@@ -241,9 +294,48 @@ function sampleSource(source, width, height) {
     const sourceTop = Math.round(height * 0.1);
     const sourceHeight = Math.max(1, Math.round(height * 0.84));
     context.drawImage(source, 0, sourceTop, width, sourceHeight, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
-    return context.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
+    const sample = context.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
+    sampleTextSources.set(sample, { source, width, height });
+    return sample;
   } catch {
     return null;
+  }
+}
+
+// Fraction of horizontal bands holding text-like edges, measured from the same region as the coarse
+// sample. Only runs when the coarse check rejects a frame, so the monitor stays cheap on busy screens.
+function textBandCoverage(sample) {
+  const origin = sample && sampleTextSources.get(sample);
+  if (!origin) return 0;
+  try {
+    textSampleCanvas.width = TEXT_SAMPLE_WIDTH;
+    textSampleCanvas.height = TEXT_SAMPLE_HEIGHT;
+    const context = textSampleCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    const sourceTop = Math.round(origin.height * 0.1);
+    const sourceHeight = Math.max(1, Math.round(origin.height * 0.84));
+    context.drawImage(
+      origin.source, 0, sourceTop, origin.width, sourceHeight, 0, 0, TEXT_SAMPLE_WIDTH, TEXT_SAMPLE_HEIGHT
+    );
+    const data = context.getImageData(0, 0, TEXT_SAMPLE_WIDTH, TEXT_SAMPLE_HEIGHT).data;
+    if (data?.length !== TEXT_SAMPLE_WIDTH * TEXT_SAMPLE_HEIGHT * 4) return 0;
+    const bandsWithText = new Set();
+    const rowsPerBand = TEXT_SAMPLE_HEIGHT / TEXT_BAND_COUNT;
+    for (let row = 0; row < TEXT_SAMPLE_HEIGHT; row += 1) {
+      const band = Math.floor(row / rowsPerBand);
+      if (bandsWithText.has(band)) continue;
+      let edges = 0;
+      let previousLuma = -1;
+      for (let column = 0; column < TEXT_SAMPLE_WIDTH; column += 1) {
+        const index = (row * TEXT_SAMPLE_WIDTH + column) * 4;
+        const luma = (data[index] * 299 + data[index + 1] * 587 + data[index + 2] * 114) / 1000;
+        if (previousLuma >= 0 && Math.abs(luma - previousLuma) >= TEXT_EDGE_LUMA_DELTA) edges += 1;
+        previousLuma = luma;
+      }
+      if (edges >= MIN_TEXT_EDGES_PER_ROW) bandsWithText.add(band);
+    }
+    return bandsWithText.size / TEXT_BAND_COUNT;
+  } catch {
+    return 0;
   }
 }
 
@@ -275,15 +367,18 @@ function screenSampleHealth(sample, reference = null) {
   const detailRatio = detailedPixelRatio(sample);
   const dominantRatio = dominantColorRatio(sample);
   const contentRowCoverage = dominantRatio < MAX_DOMINANT_COLOR_RATIO ? 1 : nonDominantRowCoverage(sample);
+  const coarseUsable = Boolean(
+    sample?.length &&
+    detailRatio >= MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO &&
+    (dominantRatio < MAX_DOMINANT_COLOR_RATIO || contentRowCoverage >= MIN_CONTENT_ROW_COVERAGE)
+  );
+  const textCoverage = coarseUsable || !sample?.length ? null : textBandCoverage(sample);
   return {
-    usable: Boolean(
-      sample?.length &&
-      detailRatio >= MIN_AUTOMATIC_CAPTURE_DETAIL_RATIO &&
-      (dominantRatio < MAX_DOMINANT_COLOR_RATIO || contentRowCoverage >= MIN_CONTENT_ROW_COVERAGE)
-    ),
+    usable: coarseUsable || (textCoverage ?? 0) >= MIN_TEXT_BAND_COVERAGE,
     detailRatio,
     dominantColorRatio: dominantRatio,
     contentRowCoverage,
+    textBandCoverage: textCoverage,
     changedPixelRatio: reference ? changedPixelRatio(reference, sample) : null
   };
 }
@@ -588,7 +683,10 @@ function startVisualMonitor() {
 function startMemoryMonitor() {
   clearInterval(memoryReportTimer);
   reportScreenMemoryStatus();
-  memoryReportTimer = setInterval(reportScreenMemoryStatus, MEMORY_REPORT_INTERVAL_MS);
+  memoryReportTimer = setInterval(() => {
+    reportScreenMemoryStatus();
+    watchShareHandle();
+  }, MEMORY_REPORT_INTERVAL_MS);
 }
 
 function createShareId() {
@@ -650,6 +748,12 @@ shareButton.addEventListener('click', async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (!video.videoWidth) throw new Error('The shared surface produced no video frames.');
+    if (video.videoWidth < MIN_SHARE_WIDTH || video.videoHeight < MIN_SHARE_HEIGHT) {
+      throw new Error(
+        `The selected source is only ${video.videoWidth}\u00d7${video.videoHeight}, too small to show the application. ` +
+        'Choose Entire Screen (or the Chrome window when DevTools is docked).'
+      );
+    }
 
     clearBufferedCaptureState();
     stream = nextStream;
@@ -666,15 +770,8 @@ shareButton.addEventListener('click', async () => {
 
     previousStream?.getTracks().forEach((track) => track.stop());
     const sharedStream = stream;
-    stream.getVideoTracks()[0].addEventListener('ended', () => {
-      if (stream !== sharedStream) return;
-      const diagnostics = screenDiagnostics('track-ended');
-      stopStream();
-      notifyScreenLoss(diagnostics);
-      setState('Sharing stopped. Screen evidence is paused until a healthy screen is selected again.', 'error');
-      shareButton.disabled = false;
-      shareButton.textContent = 'Share again';
-    });
+    stream.getVideoTracks()[0].addEventListener('ended', () => handleShareEnded(sharedStream));
+    holdShareLock();
 
     setState(`Sharing ${video.videoWidth}\u00d7${video.videoHeight}. The helper will minimize while the screen is healthy.`, 'recording');
     shareButton.textContent = 'Change what is shared';
@@ -761,6 +858,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const health = currentShareHealth();
       sendResponse({
         ok: Boolean(stream),
+        // The handle itself is alive even when a frame is momentarily blank or the size is settling.
+        trackLive: activeVideoTrack()?.readyState === 'live',
         healthy: health.healthy,
         shareId,
         diagnostics: health.diagnostics
@@ -830,6 +929,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         visualChangeStartedAt = 0;
       }
       sendResponse({ ok: true, active: captureActive });
+      break;
+    case 'SCREEN_SHOW_STATUS':
+      setState(String(message.text || '').slice(0, 300), message.kind === 'error' ? 'error' : 'idle');
+      if (message.kind === 'error') shareButton.textContent = 'Share again';
+      sendResponse({ ok: true });
       break;
     case 'SCREEN_STOP':
       stopStream();

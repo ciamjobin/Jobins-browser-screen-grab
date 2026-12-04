@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildDocx } from '../flow-screenshot-extension/docx.js';
-import { buildPdf, textWidth } from '../flow-screenshot-extension/pdf.js';
+import { buildDocx, buildDocxParts } from '../flow-screenshot-extension/docx.js';
+import { buildPdf, buildPdfParts, textWidth } from '../flow-screenshot-extension/pdf.js';
 
 function readUint16(bytes, offset) {
   return bytes[offset] | (bytes[offset + 1] << 8);
@@ -34,6 +34,44 @@ function zipEntries(bytes) {
 
   return entries;
 }
+
+test('builds documents as chunks that reference the images and match the one-piece output', async () => {
+  const jpeg = new Uint8Array(512 * 1024).map((_, index) => (index * 31) & 0xff);
+  const pages = [{ title: 'Step', width: 100, height: 100, jpeg }];
+
+  const pdfParts = buildPdfParts(pages);
+  assert.ok(pdfParts.includes(jpeg), 'the PDF chunks reference the image instead of copying it');
+  const docxParts = buildDocxParts(pages);
+  assert.ok(docxParts.includes(jpeg), 'the Word chunks reference the image instead of copying it');
+
+  const pdfBlob = Buffer.from(await new Blob(pdfParts).arrayBuffer());
+  assert.equal(Buffer.compare(pdfBlob, Buffer.from(buildPdf(pages))), 0);
+  // Word stamps the current time in whole seconds, so only the size is compared byte for byte.
+  const docxBlob = new Uint8Array(await new Blob(docxParts).arrayBuffer());
+  assert.equal(docxBlob.length, buildDocx(pages).length);
+  assert.deepEqual([...docxBlob.subarray(0, 4)], [0x50, 0x4b, 0x03, 0x04]);
+});
+
+test('stores the CRC-32 of embedded images that Word validates', () => {
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0xff, 0xd9]);
+  const bytes = buildDocx([{ title: 'Step', width: 10, height: 10, jpeg }]);
+  let offset = 0;
+  let stored = null;
+  while (readUint32(bytes, offset) === 0x04034b50) {
+    const nameLength = readUint16(bytes, offset + 26);
+    const length = readUint32(bytes, offset + 22);
+    const name = new TextDecoder().decode(bytes.subarray(offset + 30, offset + 30 + nameLength));
+    if (name === 'word/media/image1.jpg') stored = readUint32(bytes, offset + 14);
+    offset += 30 + nameLength + length;
+  }
+  // CRC-32 (IEEE) of the nine bytes above, computed independently.
+  let value = 0xffffffff;
+  for (const byte of jpeg) {
+    value ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
+  }
+  assert.equal(stored, (value ^ 0xffffffff) >>> 0);
+});
 
 test('builds a Word document with screenshot headings, bracketed notes, and embedded JPEGs', () => {
   const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0xff, 0xd9]);

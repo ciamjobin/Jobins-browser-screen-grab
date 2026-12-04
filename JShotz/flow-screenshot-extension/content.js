@@ -1150,7 +1150,67 @@ function clearFullPageProgress() {
   document.getElementById(FULL_PAGE_PROGRESS_STYLE_ID)?.remove();
 }
 
+const SCREEN_ALERT_ID = 'jshotz-screen-share-alert';
+const SCREEN_ALERT_LIFETIME_MS = 20000;
+let screenAlertTimer = 0;
+
+function removeScreenShareAlert() {
+  clearTimeout(screenAlertTimer);
+  screenAlertTimer = 0;
+  document.getElementById(SCREEN_ALERT_ID)?.remove();
+}
+
+// A reminder in the recorded page itself: the sharing helper window can sit behind the browser.
+function showScreenShareAlert(text) {
+  if (window !== window.top) return;
+  let banner = document.getElementById(SCREEN_ALERT_ID);
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = SCREEN_ALERT_ID;
+    banner.setAttribute('role', 'alert');
+    banner.style.cssText = 'position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+      'display:flex;align-items:center;gap:12px;max-width:min(720px,94vw);padding:10px 14px;' +
+      'border-radius:0 0 8px 8px;background:#b71c1c;color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.4);' +
+      'font:600 13px/1.4 "Segoe UI",sans-serif';
+    const label = document.createElement('span');
+    label.className = 'jshotz-screen-alert-text';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Share screen now';
+    button.style.cssText = 'flex:none;padding:6px 12px;border:0;border-radius:4px;background:#fff;color:#b71c1c;' +
+      'font:700 12px "Segoe UI",sans-serif;cursor:pointer';
+    button.addEventListener('click', () => sendRuntimeMessage({ type: 'SCREEN_SHARE_ALERT_ACTION' }));
+    banner.append(label, button);
+    document.documentElement.append(banner);
+  }
+  banner.querySelector('.jshotz-screen-alert-text').textContent =
+    `JShotz: ${String(text || 'Screen sharing needs to be selected again.').slice(0, 220)}`;
+  clearTimeout(screenAlertTimer);
+  screenAlertTimer = setTimeout(removeScreenShareAlert, SCREEN_ALERT_LIFETIME_MS);
+}
+
+async function setScreenShareAlertVisibility(hidden) {
+  const banner = document.getElementById(SCREEN_ALERT_ID);
+  if (!banner) return;
+  banner.style.display = hidden ? 'none' : 'flex';
+  if (hidden) await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'SCREEN_SHARE_ALERT') {
+    showScreenShareAlert(message.text);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === 'SCREEN_SHARE_ALERT_CLEAR') {
+    removeScreenShareAlert();
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === 'SCREEN_SHARE_ALERT_VISIBILITY') {
+    setScreenShareAlertVisibility(Boolean(message.hidden)).then(() => sendResponse({ ok: true }));
+    return true;
+  }
   if (message?.type === 'DIAGNOSTIC_HOOK_CONFIG') {
     setDiagnosticsEnabled(Boolean(message.enabled));
     sendResponse({ ok: true });

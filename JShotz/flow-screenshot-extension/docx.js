@@ -36,13 +36,22 @@ function writeUint32(bytes, offset, value) {
   bytes[offset + 3] = (value >>> 24) & 0xff;
 }
 
-function crc32(bytes) {
-  let value = 0xffffffff;
-  for (const byte of bytes) {
-    value ^= byte;
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
     for (let bit = 0; bit < 8; bit += 1) {
       value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
     }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let value = 0xffffffff;
+  for (let index = 0; index < bytes.length; index += 1) {
+    value = CRC_TABLE[(value ^ bytes[index]) & 0xff] ^ (value >>> 8);
   }
   return (value ^ 0xffffffff) >>> 0;
 }
@@ -55,7 +64,7 @@ function dosDateTime(date = new Date()) {
   };
 }
 
-function zip(entries) {
+function zipParts(entries) {
   const timestamp = dosDateTime();
   const prepared = entries.map(([name, value]) => {
     const nameBytes = encoder.encode(name);
@@ -119,7 +128,7 @@ function zip(entries) {
   writeUint32(end, 12, offset - centralDirectoryOffset);
   writeUint32(end, 16, centralDirectoryOffset);
   writeUint16(end, 20, 0);
-  return concat([...localFiles, ...centralFiles, end]);
+  return [...localFiles, ...centralFiles, end];
 }
 
 function xml(value, maxLength = 4000) {
@@ -377,7 +386,9 @@ function appProperties() {
   ].join('');
 }
 
-export function buildDocx(pages) {
+// The document as an ordered list of chunks. Images are referenced, not copied, so a Blob built from
+// these never needs a second full-size copy of the document in memory.
+export function buildDocxParts(pages) {
   const records = Array.isArray(pages) ? pages : [];
   const images = [];
   const documentPages = records.map((page) => {
@@ -405,7 +416,11 @@ export function buildDocx(pages) {
     ['word/_rels/document.xml.rels', documentRelationships(images, headerRelationshipId, footerRelationshipId)]
   ];
   for (const image of images) entries.push([`word/media/image${image.id}.jpg`, image.jpeg]);
-  return zip(entries);
+  return zipParts(entries);
+}
+
+export function buildDocx(pages) {
+  return concat(buildDocxParts(pages));
 }
 
 export function docxText(bytes) {

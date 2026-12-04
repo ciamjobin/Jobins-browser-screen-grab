@@ -143,12 +143,26 @@
   let wrappedSend;
   let originalSetRequestHeader;
   let wrappedSetRequestHeader;
+  // Page scripts may wrap fetch/XHR on top of these wrappers, so they stay callable forever: the
+  // originals are never discarded and removing the hooks only switches them to plain pass-through.
+  let apiHooksActive = false;
 
   function installApiHooks() {
-    if (wrappedFetch || typeof window.fetch !== 'function') return;
+    apiHooksActive = true;
+    if (wrappedFetch) {
+      if (window.fetch === originalFetch) window.fetch = wrappedFetch;
+      if (XMLHttpRequest.prototype.open === originalOpen) XMLHttpRequest.prototype.open = wrappedOpen;
+      if (XMLHttpRequest.prototype.send === originalSend) XMLHttpRequest.prototype.send = wrappedSend;
+      if (XMLHttpRequest.prototype.setRequestHeader === originalSetRequestHeader) {
+        XMLHttpRequest.prototype.setRequestHeader = wrappedSetRequestHeader;
+      }
+      return;
+    }
+    if (typeof window.fetch !== 'function') return;
 
     originalFetch = window.fetch;
     wrappedFetch = async function (input, init) {
+      if (!apiHooksActive) return originalFetch.apply(this, arguments);
       const options = init || {};
       const url = typeof input === 'string' ? input : input?.url;
       const method = String(options.method || input?.method || 'GET').toUpperCase();
@@ -206,7 +220,7 @@
     };
     wrappedSend = function (body) {
       const info = this.__flowRecorder;
-      if (info) {
+      if (info && apiHooksActive) {
         info.payload = typeof body === 'string' ? trim(body) : body ? '(non-text body)' : '(no request body)';
 
         this.addEventListener('loadend', () => {
@@ -240,6 +254,7 @@
   }
 
   function removeApiHooks() {
+    apiHooksActive = false;
     if (!wrappedFetch) return;
     if (window.fetch === wrappedFetch) window.fetch = originalFetch;
     if (XMLHttpRequest.prototype.open === wrappedOpen) XMLHttpRequest.prototype.open = originalOpen;
@@ -247,14 +262,6 @@
     if (XMLHttpRequest.prototype.setRequestHeader === wrappedSetRequestHeader) {
       XMLHttpRequest.prototype.setRequestHeader = originalSetRequestHeader;
     }
-    originalFetch = null;
-    wrappedFetch = null;
-    originalOpen = null;
-    wrappedOpen = null;
-    originalSend = null;
-    wrappedSend = null;
-    originalSetRequestHeader = null;
-    wrappedSetRequestHeader = null;
   }
 
   function refreshApiHooks() {
