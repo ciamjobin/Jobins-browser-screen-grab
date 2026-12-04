@@ -610,7 +610,9 @@ function createChrome() {
     },
     webRequest: {
       onCompleted: createEvent(),
-      onErrorOccurred: createEvent()
+      onErrorOccurred: createEvent(),
+      onBeforeSendHeaders: createEvent(),
+      onHeadersReceived: createEvent()
     },
     commands: { onCommand: createEvent() },
     scripting: {
@@ -3883,6 +3885,78 @@ test('captures a snapshot of an endless redirect loop instead of superseding eve
     assert.ok(
       fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('TRANSITION_LOOP_SNAPSHOT'))
     );
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('API mode puts the complete request and response headers in the API table row', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+
+    const url = 'https://example.test/api/send-code';
+    for (const listener of fixture.chrome.webRequest.onBeforeSendHeaders.listeners) {
+      listener({
+        tabId: fixture.liveTab.id,
+        requestId: 'req-1',
+        method: 'POST',
+        url,
+        requestHeaders: [
+          { name: 'Origin', value: 'https://example.test' },
+          { name: 'Cookie', value: 'session=abc' },
+          { name: 'User-Agent', value: 'Test/1.0' }
+        ]
+      });
+    }
+    for (const listener of fixture.chrome.webRequest.onHeadersReceived.listeners) {
+      listener({
+        requestId: 'req-1',
+        statusLine: 'HTTP/1.1 200 OK',
+        responseHeaders: [
+          { name: 'Content-Type', value: 'application/json' },
+          { name: 'Set-Cookie', value: 'session=new; HttpOnly' }
+        ]
+      });
+    }
+    await sendMessage(
+      messageListener,
+      {
+        type: 'API_CAPTURE',
+        detail: {
+          outcome: 'success',
+          url,
+          method: 'POST',
+          status: 200,
+          payload: '{"to":"a@b.test"}',
+          body: '{"sent":true}',
+          requestHeaders: 'content-type: application/json',
+          responseHeaders: 'content-type: application/json'
+        }
+      },
+      { tab: fixture.liveTab, url: fixture.liveTab.url }
+    );
+    await sendMessage(messageListener, { type: 'CLICK_CAPTURE', reason: 'click', label: 'Send code' }, {
+      tab: fixture.liveTab
+    });
+    await waitForCondition(
+      () => fixture.offscreenMessages.some((message) => message.apiRows?.length),
+      'The API rows never reached image processing.'
+    );
+    const row = fixture.offscreenMessages.find((message) => message.apiRows?.length).apiRows[0];
+    assert.match(row.headers, /Request headers:/);
+    assert.match(row.headers, /Cookie: session=abc/);
+    assert.match(row.headers, /User-Agent: Test\/1\.0/);
+    assert.match(row.headers, /Response headers:\nHTTP\/1\.1 200 OK/);
+    assert.match(row.headers, /Set-Cookie: session=new; HttpOnly/);
+    assert.equal(row.payload, '{"to":"a@b.test"}');
+    assert.equal(row.response, '{"sent":true}');
   } finally {
     globalThis.chrome = originalChrome;
   }

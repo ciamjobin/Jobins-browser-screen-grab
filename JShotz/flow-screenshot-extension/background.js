@@ -586,11 +586,16 @@ function rememberApiRequestHeaders(details) {
 
   const record = {
     tabId: details.tabId,
+    requestId: details.requestId,
     method: String(details.method || 'GET').toUpperCase(),
     url: details.url,
     requestUrl: details.url,
     origin: headerListValue(details.requestHeaders, 'origin'),
     referer: headerListValue(details.requestHeaders, 'referer'),
+    // The complete set the browser actually sent, including headers page scripts cannot see.
+    requestHeaders: Array.isArray(details.requestHeaders) ? details.requestHeaders : [],
+    responseHeaders: null,
+    statusLine: '',
     at: Date.now()
   };
 
@@ -598,21 +603,30 @@ function rememberApiRequestHeaders(details) {
   pruneApiHeaderRecords(record.at);
 }
 
-function registerWebRequestHeaderCapture() {
-  if (!chrome.webRequest?.onBeforeSendHeaders) return;
-  try {
-    chrome.webRequest.onBeforeSendHeaders.addListener(
-      rememberApiRequestHeaders,
-      { urls: ['<all_urls>'] },
-      ['requestHeaders', 'extraHeaders']
-    );
-  } catch {
-    chrome.webRequest.onBeforeSendHeaders.addListener(
-      rememberApiRequestHeaders,
-      { urls: ['<all_urls>'] },
-      ['requestHeaders']
-    );
+// Page scripts only see the CORS-exposed response headers; the browser sees all of them.
+function rememberApiResponseHeaders(details) {
+  if (!details.requestId) return;
+  for (let index = apiHeaderRecords.length - 1; index >= 0; index -= 1) {
+    const record = apiHeaderRecords[index];
+    if (record.requestId !== details.requestId) continue;
+    record.responseHeaders = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
+    record.statusLine = String(details.statusLine || '');
+    return;
   }
+}
+
+function addWebRequestListener(event, listener, extraInfo) {
+  if (!event?.addListener) return;
+  try {
+    event.addListener(listener, { urls: ['<all_urls>'] }, [...extraInfo, 'extraHeaders']);
+  } catch {
+    event.addListener(listener, { urls: ['<all_urls>'] }, extraInfo);
+  }
+}
+
+function registerWebRequestHeaderCapture() {
+  addWebRequestListener(chrome.webRequest?.onBeforeSendHeaders, rememberApiRequestHeaders, ['requestHeaders']);
+  addWebRequestListener(chrome.webRequest?.onHeadersReceived, rememberApiResponseHeaders, ['responseHeaders']);
 }
 
 registerWebRequestHeaderCapture();
@@ -5111,6 +5125,42 @@ function originDetails({ tabId, url, method, pageUrl, pageOrigin, requestHeaders
   return lines.join('\n');
 }
 
+const MAX_HEADER_TEXT = 12000;
+
+function headerListText(headers) {
+  return (Array.isArray(headers) ? headers : [])
+    .map((header) => `${header.name}: ${header.value ?? ''}`)
+    .join('\n');
+}
+
+function boundedHeaderText(text) {
+  const value = String(text || '');
+  return value.length > MAX_HEADER_TEXT
+    ? `${value.slice(0, MAX_HEADER_TEXT)}\n... truncated (${value.length} chars total)`
+    : value;
+}
+
+// Request URL, Origin and Referer first, then every request and response header. What the browser
+// itself saw is preferred; the page-reported text is the fallback when it could not be observed.
+function headerDetails({ tabId, url, method, pageUrl, pageOrigin, requestHeaders, responseHeaders, status }) {
+  const observed = matchingRequestHeaders({ tabId, url, method });
+  const request = observed?.requestHeaders?.length
+    ? headerListText(observed.requestHeaders)
+    : requestHeaders || '(none)';
+  const response = observed?.responseHeaders?.length
+    ? [observed.statusLine, headerListText(observed.responseHeaders)].filter(Boolean).join('\n')
+    : responseHeaders || (status ? `HTTP ${status}` : '(none)');
+  return [
+    originDetails({ tabId, url, method, pageUrl, pageOrigin, requestHeaders }),
+    '',
+    'Request headers:',
+    boundedHeaderText(request),
+    '',
+    'Response headers:',
+    boundedHeaderText(response)
+  ].join('\n');
+}
+
 // Calls are buffered and attached to the next screenshot rather than becoming pages of their own.
 async function queueApiCall({
   outcome,
@@ -5138,6 +5188,16 @@ async function queueApiCall({
       pageUrl,
       pageOrigin,
       requestHeaders
+    }),
+    headers: headerDetails({
+      tabId,
+      url,
+      method,
+      pageUrl,
+      pageOrigin,
+      requestHeaders,
+      responseHeaders,
+      status
     }),
     payload: payload || '(no request body)',
     response: body || '(empty response)'

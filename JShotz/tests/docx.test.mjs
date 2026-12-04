@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildDocx, buildDocxParts } from '../flow-screenshot-extension/docx.js';
 import { buildPdf, buildPdfParts, textWidth } from '../flow-screenshot-extension/pdf.js';
+import { styledLines, wrapStyled } from '../flow-screenshot-extension/api-text.js';
 
 function readUint16(bytes, offset) {
   return bytes[offset] | (bytes[offset + 1] << 8);
@@ -232,6 +233,126 @@ test('builds a 300-page PDF without dropping buffered screenshots', () => {
 
   assert.match(pdfText, /\/Count 300\b/);
   assert.equal((pdfText.match(/\/Subtype \/Image/g) || []).length, 300);
+});
+
+const completeHeaders = [
+  'Request URL: https://example.test/api/orders',
+  'Origin: https://example.test',
+  'Referer: https://example.test/checkout',
+  '',
+  'Request headers:',
+  'Accept: application/json',
+  'Authorization: Bearer abc123',
+  'Cookie: session=xyz; theme=dark',
+  'User-Agent: JShotz-Test/1.0',
+  '',
+  'Response headers:',
+  'HTTP/1.1 200 OK',
+  'Content-Type: application/json',
+  'Set-Cookie: session=new; HttpOnly',
+  'X-Request-Id: req-42'
+].join('\n');
+
+test('shows the complete request and response headers in the PDF and Word API tables', () => {
+  const page = {
+    title: 'Orders',
+    width: 1,
+    height: 1,
+    jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+    apiRows: [{
+      name: 'GET /api/orders\n[200]',
+      origin: 'Request URL: https://example.test/api/orders',
+      headers: completeHeaders,
+      payload: '(no request body)',
+      response: '{"orders":[]}',
+      outcome: 'success'
+    }]
+  };
+
+  const pdfText = Buffer.from(buildPdf([page])).toString('latin1');
+  assert.match(pdfText, /\(Headers\)/);
+  // Names are set in bold Verdana (F4) and their values in regular Verdana (F3), both black.
+  assert.match(pdfText, /\/F4 7\.5 Tf \(Set-Cookie:\) Tj \/F3 7\.5 Tf \( session=new; HttpOnly\) Tj/);
+  assert.match(pdfText, /\/F4 7\.5 Tf \(X-Request-Id:\) Tj \/F3 7\.5 Tf \( req-42\) Tj/);
+  assert.match(pdfText, /\/F4 7\.5 Tf \(Authorization:\) Tj \/F3 7\.5 Tf \( Bearer abc123\) Tj/);
+  assert.match(pdfText, /\/F4 7\.5 Tf \("orders":\) Tj \/F3 7\.5 Tf \(\[\]\}\) Tj/);
+  assert.match(pdfText, /\/BaseFont \/Verdana-Bold/);
+  assert.match(pdfText, /BT 0 0 0 rg 1 0 0 1 [\d.]+ [\d.]+ Tm \/F4 7\.5 Tf \(Request headers:\)/);
+
+  const documentXml = new TextDecoder().decode(zipEntries(buildDocx([page])).get('word/document.xml'));
+  assert.match(documentXml, /Request headers:/);
+  assert.match(documentXml, /Response headers:/);
+  assert.ok(documentXml.includes('<w:br/>'), 'each header sits on its own line');
+  const boldName = /<w:rFonts w:ascii="Verdana"[^>]*\/><w:b\/><w:color w:val="000000"\/><w:sz w:val="16"\/><\/w:rPr><w:t xml:space="preserve">X-Request-Id:<\/w:t><\/w:r>/;
+  const regularValue = /<w:rFonts w:ascii="Verdana"[^>]*\/><w:color w:val="000000"\/><w:sz w:val="16"\/><\/w:rPr><w:t xml:space="preserve"> req-42<\/w:t>/;
+  assert.match(documentXml, boldName);
+  assert.match(documentXml, regularValue);
+  assert.match(documentXml, /<w:b\/><w:color w:val="000000"\/><w:sz w:val="16"\/><\/w:rPr><w:t xml:space="preserve">&quot;orders&quot;:<\/w:t>/);
+  assert.match(documentXml, /Payload:/);
+  assert.match(documentXml, /Response:/);
+});
+
+test('still renders API rows saved before full headers were captured', () => {
+  const page = {
+    title: 'Older step',
+    width: 1,
+    height: 1,
+    jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+    apiRows: [{
+      name: 'GET /old',
+      origin: 'Origin: https://legacy.test',
+      payload: '(none)',
+      response: 'ok'
+    }]
+  };
+  assert.match(
+    Buffer.from(buildPdf([page])).toString('latin1'),
+    /\(Origin:\) Tj \/F3 7\.5 Tf \( https:\/\/legacy\.test\) Tj/
+  );
+  assert.match(
+    new TextDecoder().decode(zipEntries(buildDocx([page])).get('word/document.xml')),
+    /Origin:<\/w:t>/
+  );
+});
+
+test('marks header names, JSON keys and form fields as bold and keeps values regular', () => {
+  const flat = (text, kind) => styledLines(text, kind).map((line) => line.map((part) => `${part.bold ? '*' : ''}${part.text}`).join('|'));
+  assert.deepEqual(flat('Content-Type: application/json\nHTTP/1.1 200 OK\nRequest headers:', 'headers'), [
+    '*Content-Type:| application/json',
+    'HTTP/1.1 200 OK',
+    '*Request headers:'
+  ]);
+  assert.deepEqual(flat('Referer: https://example.test/a:b', 'headers'), ['*Referer:| https://example.test/a:b']);
+  assert.deepEqual(flat('{"a":1,"b":{"c":"x: y"}}', 'body'), ['{|*"a":|1,|*"b":|{|*"c":|"x: y"}}']);
+  assert.deepEqual(flat('user=jo&code=123', 'body'), ['*user=|jo&|*code=|123']);
+  assert.deepEqual(flat('plain text: kept', 'body'), ['plain text: kept']);
+});
+
+test('wraps styled API text without losing characters or styles', () => {
+  const lines = styledLines('Authorization: ' + 'x'.repeat(50), 'headers');
+  const wrapped = wrapStyled(lines, (text) => text.length * 6, 120);
+  assert.ok(wrapped.length > 1);
+  assert.equal(wrapped.flat().map((part) => part.text).join('').replace(/\s/g, ''), 'Authorization:' + 'x'.repeat(50));
+  assert.equal(wrapped[0][0].bold, true);
+  assert.ok(wrapped.slice(1).every((line) => line.every((part) => !part.bold)));
+});
+
+test('long headers never move or duplicate the screenshot on its PDF page', () => {
+  const pages = [0, 1].map((index) => ({
+    title: `Step ${index + 1}`,
+    width: 1,
+    height: 1,
+    jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+    apiRows: Array.from({ length: 6 }, (_, row) => ({
+      name: `Call ${row}`,
+      headers: Array.from({ length: 60 }, (_, line) => `X-Header-${line}: ${'value'.repeat(12)}`).join('\n'),
+      payload: 'payload',
+      response: 'response'
+    }))
+  }));
+  const pdfText = Buffer.from(buildPdf(pages)).toString('latin1');
+  assert.equal((pdfText.match(/\/Im0 Do/g) || []).length, pages.length);
+  assert.equal((pdfText.match(/\/Subtype \/Image/g) || []).length, pages.length);
 });
 
 test('numbers every physical PDF sheet including API continuation pages', () => {

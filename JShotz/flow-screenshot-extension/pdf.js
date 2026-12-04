@@ -1,5 +1,7 @@
 // Minimal PDF writer: one page per screenshot, each with a title heading and an embedded JPEG.
 
+import { apiColumnKind, styledLines, verdanaWidth, wrapStyled } from './api-text.js';
+
 const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
 const MARGIN = 28;
@@ -59,11 +61,16 @@ const API_MIN_SPLIT_LINES = 4;
 // Cap the table on the screenshot page so the image keeps a usable share; the rest spills over.
 const API_FIRST_PAGE_HEIGHT = PAGE_HEIGHT * 0.4;
 const API_COLUMNS = [
-  { title: 'API Name', key: 'name', ratio: 0.2 },
-  { title: 'Origin and Referer', key: 'origin', ratio: 0.22 },
-  { title: 'Payload', key: 'payload', ratio: 0.28 },
+  { title: 'API Name', key: 'name', ratio: 0.16 },
+  { title: 'Headers', key: 'headers', ratio: 0.3 },
+  { title: 'Payload', key: 'payload', ratio: 0.24 },
   { title: 'Response', key: 'response', ratio: 0.3 }
 ];
+
+// Rows saved before full headers were captured only have the short origin/referer text.
+function apiCell(row, key) {
+  return row?.[key] ?? (key === 'headers' ? row?.origin : '');
+}
 
 function apiColumns() {
   const usable = PAGE_WIDTH - MARGIN * 2;
@@ -76,23 +83,18 @@ function apiColumns() {
   });
 }
 
-// Helvetica alphanumerics run about 0.6 em wide; erring high keeps dense payloads inside their column.
-function wrapToWidth(text, width) {
-  const perLine = Math.max(8, Math.floor(width / (API_FONT * 0.6)));
-  const lines = [];
-  for (const raw of String(text ?? '').split('\n')) {
-    if (!raw) {
-      lines.push('');
-      continue;
-    }
-    for (let i = 0; i < raw.length; i += perLine) lines.push(raw.slice(i, i + perLine));
-  }
-  return lines.length ? lines : [''];
+// Cells are lists of lines, each line a list of styled segments (bold parameter names, regular values).
+function wrapCell(text, width, key) {
+  return wrapStyled(
+    styledLines(text, apiColumnKind(key)),
+    (piece, bold) => verdanaWidth(piece, API_FONT, bold),
+    width
+  );
 }
 
 function wrapApiRows(rows, columns) {
   return rows.map((row) => {
-    const cells = columns.map((column) => wrapToWidth(row[column.key], column.textWidth));
+    const cells = columns.map((column) => wrapCell(apiCell(row, column.key), column.textWidth, column.key));
     return { cells, outcome: row.outcome, lineCount: Math.max(...cells.map((lines) => lines.length)) };
   });
 }
@@ -166,10 +168,15 @@ function apiTableOps(table, bottom, heading) {
     row.cells.forEach((lines, index) => {
       const column = table.columns[index];
       lines.forEach((line, lineIndex) => {
+        if (!line.length) return;
         const baseline = y - (lineIndex + 1) * API_LINE + 2.5;
+        // One text object per line; switching fonts inside it lets the viewer place each piece
+        // after the previous one with the real font metrics.
+        const shown = line
+          .map((part) => `/${part.bold ? 'F4' : 'F3'} ${API_FONT} Tf ${pdfText(part.text, 400)} Tj`)
+          .join(' ');
         ops.push(
-          `BT /F2 ${API_FONT} Tf 0.15 0.2 0.3 rg 1 0 0 1 ${(column.x + cellPad).toFixed(2)} ` +
-            `${baseline.toFixed(2)} Tm ${pdfText(line, 400)} Tj ET`
+          `BT 0 0 0 rg 1 0 0 1 ${(column.x + cellPad).toFixed(2)} ${baseline.toFixed(2)} Tm ${shown} ET`
         );
       });
     });
@@ -434,7 +441,7 @@ export function buildPdfParts(pages) {
   // Every screenshot yields one sheet plus however many continuation sheets its API rows need.
   const sheets = [];
   const imageNums = [];
-  let next = 5;
+  let next = 7;
 
   pages.forEach(() => imageNums.push(next++));
 
@@ -474,6 +481,10 @@ export function buildPdfParts(pages) {
   );
   objects[2] = encodeLatin1('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
   objects[3] = encodeLatin1('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  // Verdana is not one of the 14 built-in PDF fonts, so the viewer supplies it (with a similar
+  // sans-serif if the system lacks it); API table text is laid out with Verdana metrics.
+  objects[4] = encodeLatin1('<< /Type /Font /Subtype /TrueType /BaseFont /Verdana /Encoding /WinAnsiEncoding >>');
+  objects[5] = encodeLatin1('<< /Type /Font /Subtype /TrueType /BaseFont /Verdana-Bold /Encoding /WinAnsiEncoding >>');
 
   pages.forEach((page, index) => {
     objects[imageNums[index] - 1] = [
@@ -494,7 +505,7 @@ export function buildPdfParts(pages) {
 
     objects[sheet.pageNum - 1] = encodeLatin1(
       `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] ` +
-        `/Resources << ${xobject}/Font << /F1 3 0 R /F2 4 0 R >> >> ` +
+        `/Resources << ${xobject}/Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> ` +
         `/Contents ${sheet.contentNum} 0 R >>`
     );
 

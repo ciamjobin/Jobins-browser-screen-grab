@@ -1,3 +1,5 @@
+import { styledLines } from './api-text.js';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EMU_PER_PIXEL = 9525;
@@ -186,14 +188,30 @@ function imageParagraph(page, image) {
   ].join('');
 }
 
+// Parameter names (bold) and their values (regular Verdana, normal colour) in one paragraph. Word
+// ignores raw newlines inside a text run, so each line break is written explicitly.
+function styledRun(text, bold) {
+  const fonts = '<w:rFonts w:ascii="Verdana" w:hAnsi="Verdana" w:cs="Verdana"/>';
+  return `<w:r><w:rPr>${fonts}${bold ? '<w:b/>' : ''}<w:color w:val="000000"/><w:sz w:val="16"/></w:rPr>` +
+    `<w:t xml:space="preserve">${xml(text, 20000)}</w:t></w:r>`;
+}
+
+function apiTextParagraph(label, value, kind, maxLength) {
+  const lines = styledLines(String(value ?? '').slice(0, maxLength), kind);
+  const runs = lines.map((segments, index) =>
+    `${index ? '<w:r><w:br/></w:r>' : ''}${segments.map((part) => styledRun(part.text, part.bold)).join('')}`
+  );
+  return `<w:p><w:pPr><w:spacing w:after="100"/></w:pPr>${styledRun(label, true)}<w:r><w:br/></w:r>${runs.join('')}</w:p>`;
+}
+
 function apiParagraphs(rows) {
   if (!Array.isArray(rows) || !rows.length) return '';
   const paragraphs = [textParagraph('API calls in this step', { bold: true, size: 18 })];
   for (const row of rows) {
     paragraphs.push(textParagraph(row?.name || 'API call', { bold: true, size: 18 }));
-    paragraphs.push(textParagraph(`Origin: ${row?.origin || '(unknown)'}`, { size: 16 }));
-    paragraphs.push(textParagraph(`Payload: ${row?.payload || '(none)'}`, { size: 16 }));
-    paragraphs.push(textParagraph(`Response: ${row?.response || '(empty)'}`, { size: 16 }));
+    paragraphs.push(apiTextParagraph('Headers:', row?.headers ?? row?.origin ?? '(unknown)', 'headers', 12000));
+    paragraphs.push(apiTextParagraph('Payload:', row?.payload || '(none)', 'body', 4000));
+    paragraphs.push(apiTextParagraph('Response:', row?.response || '(empty)', 'body', 4000));
   }
   return paragraphs.join('');
 }

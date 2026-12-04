@@ -1,6 +1,8 @@
 // Pure canvas work, shared by the Chromium offscreen document and the Firefox background page.
 // Must not touch any extension API so both hosts can load it.
 
+import { apiColumnKind, styledLines, wrapStyled } from './api-text.js';
+
 function drawCapturedTitleBar(canvas, title, url) {
   const ctx = canvas.getContext('2d');
   const height = titleBarHeight(canvas.width);
@@ -198,22 +200,34 @@ async function scoreCapture(dataUrl) {
   }
 }
 
-const TABLE_FONT = 14;
+const TABLE_FONT = 13;
 const TABLE_LINE = 19;
 const TABLE_PAD = 10;
 const TABLE_TITLE_HEIGHT = 34;
 const TABLE_HEADER_HEIGHT = 30;
+const TABLE_TEXT_COLOR = '#000000';
+
+function tableFont(bold) {
+  return `${bold ? '700 ' : ''}${TABLE_FONT}px Verdana, Geneva, "Segoe UI", sans-serif`;
+}
 
 const TABLE_COLUMNS = [
-  { title: 'API Name', key: 'name', ratio: 0.2 },
-  { title: 'Origin and Referer', key: 'origin', ratio: 0.22 },
-  { title: 'Payload', key: 'payload', ratio: 0.28 },
+  { title: 'API Name', key: 'name', ratio: 0.16 },
+  { title: 'Headers', key: 'headers', ratio: 0.3 },
+  { title: 'Payload', key: 'payload', ratio: 0.24 },
   { title: 'Response', key: 'response', ratio: 0.3 }
 ];
 
+// Rows saved before full headers were captured only have the short origin/referer text.
+function apiCell(row, key) {
+  return row?.[key] ?? (key === 'headers' ? row?.origin : '');
+}
+
+const MAX_TABLE_HEIGHT = 14000;
+const MAX_CELL_LINES = 120;
+
 function layoutApiTable(rows, width) {
   const ctx = document.createElement('canvas').getContext('2d');
-  ctx.font = `${TABLE_FONT}px Consolas, "Courier New", monospace`;
 
   let x = TABLE_PAD;
   const columns = TABLE_COLUMNS.map((column) => {
@@ -223,17 +237,40 @@ function layoutApiTable(rows, width) {
     return laid;
   });
 
-  const laidRows = rows.map((row) => {
-    const cells = columns.map((column) => wrapLines(ctx, row[column.key], column.width - TABLE_PAD * 2));
-    const lineCount = Math.max(...cells.map((lines) => lines.length));
-    return { cells, outcome: row.outcome, height: lineCount * TABLE_LINE + TABLE_PAD * 2 };
+  // Each cell is a list of lines; each line a list of styled segments (bold names, regular values).
+  const measure = (text, bold) => {
+    ctx.font = tableFont(bold);
+    return ctx.measureText(text).width;
+  };
+  const wrapped = rows.map((row) => ({
+    row,
+    cells: columns.map((column) => wrapStyled(
+      styledLines(apiCell(row, column.key), apiColumnKind(column.key)),
+      measure,
+      column.width - TABLE_PAD * 2
+    ))
+  }));
+  // Browsers cannot draw a canvas past a fixed height, and complete headers can be long, so only
+  // the Headers column of this picture is bounded (the PDF and Word documents carry every line).
+  // Payload and response are never shortened.
+  const lay = (lineCap) => wrapped.map(({ row, cells }) => {
+    const capped = cells.map((lines, index) => (
+      columns[index].key === 'headers' && lines.length > lineCap
+        ? [...lines.slice(0, lineCap - 1), [{ text: '\u2026 (shortened here; complete in PDF/Word)', bold: false }]]
+        : lines
+    ));
+    const lineCount = Math.max(...capped.map((lines) => lines.length));
+    return { cells: capped, outcome: row.outcome, height: lineCount * TABLE_LINE + TABLE_PAD * 2 };
   });
+  const tableHeight = (laid) =>
+    TABLE_TITLE_HEIGHT + TABLE_HEADER_HEIGHT + laid.reduce((total, row) => total + row.height, 0) + TABLE_PAD * 2;
 
-  const height =
-    TABLE_TITLE_HEIGHT +
-    TABLE_HEADER_HEIGHT +
-    laidRows.reduce((total, row) => total + row.height, 0) +
-    TABLE_PAD * 2;
+  let laidRows = lay(MAX_CELL_LINES);
+  let height = tableHeight(laidRows);
+  if (height > MAX_TABLE_HEIGHT) {
+    laidRows = lay(Math.max(12, Math.floor((MAX_CELL_LINES * MAX_TABLE_HEIGHT) / height)));
+    height = tableHeight(laidRows);
+  }
 
   return { columns, rows: laidRows, height };
 }
@@ -266,7 +303,6 @@ function drawApiTable(ctx, table, top, width) {
   }
   y += TABLE_HEADER_HEIGHT;
 
-  ctx.font = `${TABLE_FONT}px Consolas, "Courier New", monospace`;
   const bodyTop = y;
   for (const row of table.rows) {
     if (row.outcome !== 'success') {
@@ -289,9 +325,14 @@ function drawApiTable(ctx, table, top, width) {
 
     row.cells.forEach((lines, index) => {
       const column = table.columns[index];
-      ctx.fillStyle = index === 0 ? '#1f2933' : '#243b53';
+      ctx.fillStyle = TABLE_TEXT_COLOR;
       lines.forEach((line, lineIndex) => {
-        ctx.fillText(line, column.x + TABLE_PAD, y + TABLE_PAD + lineIndex * TABLE_LINE);
+        let textX = column.x + TABLE_PAD;
+        for (const part of line) {
+          ctx.font = tableFont(part.bold);
+          ctx.fillText(part.text, textX, y + TABLE_PAD + lineIndex * TABLE_LINE);
+          textX += ctx.measureText(part.text).width;
+        }
       });
     });
 

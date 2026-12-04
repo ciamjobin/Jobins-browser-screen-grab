@@ -111,6 +111,66 @@ test('reuses one full-size canvas when an API table is not needed', async () => 
   }
 });
 
+test('draws API table parameter names in bold Verdana and their values in regular black Verdana', async () => {
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const drawn = [];
+
+  globalThis.fetch = async () => ({ blob: async () => ({}) });
+  globalThis.createImageBitmap = async () => ({ width: 1280, height: 720, close() {} });
+  globalThis.document = {
+    createElement() {
+      const ctx = {
+        font: '',
+        fillStyle: '',
+        measureText: (text) => ({ width: text.length * 7 }),
+        fillText(text) {
+          drawn.push({ text, font: this.font, color: this.fillStyle });
+        },
+        drawImage() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}
+      };
+      return { width: 0, height: 0, getContext: () => ctx, toDataURL: () => 'data:image/png;base64,cG5n' };
+    }
+  };
+
+  try {
+    const table = {
+      name: 'POST /api/login\n[200]',
+      headers: 'Request headers:\nContent-Type: application/json',
+      payload: '{"user":"jo"}',
+      response: '{"ok":true}',
+      outcome: 'success'
+    };
+    const result = await processCapture({
+      dataUrl: 'data:image/png;base64,c291cmNl',
+      wantPng: true,
+      wantJpeg: false,
+      apiRows: [table],
+      titleBar: null,
+      modal: null,
+      trimBlankMargins: false
+    });
+    assert.equal(result.pngDataUrl, 'data:image/png;base64,cG5n');
+
+    const cell = (text) => drawn.find((entry) => entry.text === text);
+    for (const name of ['Request headers:', 'Content-Type:', '"user":', '"ok":']) {
+      assert.match(cell(name).font, /^700 \d+px Verdana/, `${name} is bold Verdana`);
+      assert.equal(cell(name).color, '#000000');
+    }
+    for (const value of [' application/json', '{', '"jo"}', 'true}']) {
+      const entry = drawn.find((item) => item.text.includes(value));
+      assert.ok(entry, `${value} is drawn`);
+      assert.match(entry.font, /^\d+px Verdana/, `${value} is regular Verdana`);
+      assert.equal(entry.color, '#000000');
+    }
+  } finally {
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+  }
+});
+
 test('maps compact modal CSS bounds to screenshot pixels with a surrounding gutter', () => {
   const crop = modalCropRect(
     {
