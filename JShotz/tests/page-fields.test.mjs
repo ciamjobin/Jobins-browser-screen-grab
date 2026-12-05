@@ -22,6 +22,10 @@ test('shows on every page how long after (or before) its action the screenshot w
     'click "Save" (screenshot taken 0.1 s before the action)'
   );
   assert.equal(pageFieldsFor({ ...frame, action: '', imageLagMs: 4200 }).action, '');
+  assert.equal(
+    pageFieldsFor({ ...frame, imageLagMs: 3400, pageChanged: true }).action,
+    'click "Save" (screenshot taken 3.4 s after the action; shows the page that loaded after the action, not the page it was done on)'
+  );
 });
 
 test('decides Clean Document availability from the screenshot role', () => {

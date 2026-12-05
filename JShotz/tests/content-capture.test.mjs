@@ -533,6 +533,55 @@ test('records a modal click as the modal looked at the click and adds a step onl
   assert.match(environment.captures().at(-1).label, /^Next: Step 2 of 2/);
 });
 
+test('an open cookie banner does not stop edits, scrolls and selections on the page from being recorded', () => {
+  const environment = createContentEnvironment();
+  const { body, document, window } = environment;
+  new FakeElement('section', {
+    parent: body,
+    text: 'In addition to cookies that are strictly necessary, reject optional cookies or manage cookies.',
+    rect: { left: 0, top: 635, width: 1280, height: 165 }
+  });
+  const field = new FakeInputElement('input', { attributes: { 'aria-label': 'First name' }, parent: body });
+  environment.notifyMutations();
+  environment.runTimers();
+  assert.equal(environment.captures().at(-1).reason, 'dialog-opened');
+  const before = environment.captures().length;
+
+  window.dispatch('input', { target: field });
+  environment.runTimers();
+  assert.equal(environment.captures().length, before + 1);
+  assert.equal(environment.captures().at(-1).reason, 'field-edited');
+  assert.equal(environment.captures().at(-1).label, 'First name edited');
+
+  environment.setNow(20_000);
+  window.scrollY = 0;
+  document.dispatch('scroll', { target: document });
+  window.scrollY = 900;
+  document.dispatch('scroll', { target: document });
+  environment.runTimers();
+  assert.equal(environment.captures().at(-1).reason, 'scrolled');
+});
+
+test('answers where the marked element is now, so the marker can follow a page that moved', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const button = new FakeElement('button', { parent: body, text: 'Get a new code', rect: { left: 300, top: 400, width: 120, height: 32 } });
+
+  window.dispatch('click', { target: button });
+  const click = environment.captures().at(-1);
+  assert.equal(click.highlight.top, 400);
+  assert.equal(click.highlightElement, undefined, 'the element itself is never sent');
+
+  button.rect = { left: 300, top: 470, width: 120, height: 32 };
+  const moved = environment.dispatchRuntimeMessage({ type: 'GET_ACTION_HIGHLIGHT', actionAt: click.actionAt });
+  assert.equal(moved.found, true);
+  assert.equal(moved.highlight.top, 470);
+
+  button.rect = { left: 300, top: 5000, width: 120, height: 32 };
+  assert.equal(environment.dispatchRuntimeMessage({ type: 'GET_ACTION_HIGHLIGHT', actionAt: click.actionAt }).highlight, null);
+  assert.equal(environment.dispatchRuntimeMessage({ type: 'GET_ACTION_HIGHLIGHT', actionAt: 12345 }).found, false);
+});
+
 test('asks for a picture when a pointer goes down inside a dialog, not elsewhere', () => {
   const environment = createContentEnvironment();
   const { body, window } = environment;

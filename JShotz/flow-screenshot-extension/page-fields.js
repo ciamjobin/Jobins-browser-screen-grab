@@ -75,9 +75,10 @@ export function pageFieldsFor(frame) {
   const baseAction = typeof frame.action === 'string' && frame.action.trim()
     ? frame.action.trim()
     : embeddedAction;
-  const action = baseAction && typeof frame.imageLagMs === 'number' && Number.isFinite(frame.imageLagMs)
-    ? `${baseAction} (${lagNote(frame.imageLagMs)})`
-    : baseAction;
+  const notes = [];
+  if (typeof frame.imageLagMs === 'number' && Number.isFinite(frame.imageLagMs)) notes.push(lagNote(frame.imageLagMs));
+  if (frame.pageChanged) notes.push('shows the page that loaded after the action, not the page it was done on');
+  const action = baseAction && notes.length ? `${baseAction} (${notes.join('; ')})` : baseAction;
   return {
     url: url || '(URL not recorded)',
     time: time || '(time not recorded)',

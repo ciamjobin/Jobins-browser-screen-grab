@@ -196,6 +196,10 @@ shows how many flags are selected; expand the list to review or change individua
 - **Capture every 60% of a screen scrolled, and at the end** — automatically screenshot as you
   scroll, roughly every 60% of a screenful (so consecutive shots overlap), plus one at the very
   bottom of the page.
+- **Capture field edits** — on by default. Takes a screenshot after each field you edit, with the
+  field marked, as soon as you leave it (click, Tab, Enter) or scroll. Untick it to record clicks,
+  scrolls and page changes only. A cookie banner left open does not stop edits, scrolls or
+  selections elsewhere on the page from being recorded.
 - **Whole-page shots for manual captures** — see [Section 6](#6-full-page-whole-page-capture).
 - **Save individual PNG files** — save each screenshot as its own PNG in the session folder.
 - **Preselect PDF in output dialogs** — starts each output dialog with PDF selected; you can
@@ -226,7 +230,12 @@ inside a dialog (Done, Close, Confirm) is recorded as the dialog looked at the c
 marked; JShotz takes the picture when the mouse button goes down, so a dialog that closes on click is
 still shown. If the same dialog stays open and its content changes, that result is added as a
 following step. A field edit is recorded as soon as you leave the field or scroll, so the marker is
-always on the field that was edited; if the field is no longer on screen, no marker is drawn.
+always on the field that was edited; if the field is no longer on screen, no marker is drawn. If the
+page moves between the action and the picture (for example a message appears above a button), the
+marker follows the element to its new position. A page you used while it was still loading is kept
+even if the next page loads right after your click. If a step's own picture could not be taken before
+the page was replaced, its "Action performed" line says it shows the page that loaded after the
+action, and no marker is drawn.
 
 During a recording, the behavior checkboxes are locked so the session stays consistent. The
 **Capture source** menu remains available, allowing you to switch modes without ending the

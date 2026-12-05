@@ -350,6 +350,8 @@ const defaultState = {
     devToolsCaptureRequested: false,
     captureOnClick: true,
     captureOnScroll: true,
+    // Record a screenshot after each edited field (field-edited / modal-edited steps).
+    captureFieldEdits: true,
     captureApi: false,
     fullPage: true,
     savePng: true,
@@ -1478,6 +1480,37 @@ function createCaptureRequest(reason, label, state, modal, target, actionAt, req
   };
 }
 
+// The page can move between an action and the picture of it (a message appears above the button).
+// Right after a picture is taken, the page is asked where the marked element is now, so the marker
+// follows the element. A marked element that is no longer on screen gets no marker.
+async function refreshActionHighlight(captureTarget) {
+  if (!captureTarget?.highlight || !Number.isSafeInteger(captureTarget.tabId)) return;
+  try {
+    const answer = await chrome.tabs.sendMessage(
+      captureTarget.tabId,
+      { type: 'GET_ACTION_HIGHLIGHT', actionAt: captureTarget.actionAt },
+      { frameId: 0 }
+    );
+    if (!answer?.found) return;
+    const next = sanitizeHighlight(answer.highlight);
+    if (!next) {
+      logLine(`HIGHLIGHT_DROPPED actionAt=${captureTarget.actionAt}: the marked element is not on screen`);
+      captureTarget.highlight = null;
+      return;
+    }
+    const was = captureTarget.highlight;
+    if (Math.abs(next.top - was.top) > 3 || Math.abs(next.left - was.left) > 3) {
+      logLine(
+        `HIGHLIGHT_MOVED actionAt=${captureTarget.actionAt} dx=${Math.round(next.left - was.left)} ` +
+          `dy=${Math.round(next.top - was.top)}`
+      );
+    }
+    captureTarget.highlight = next;
+  } catch {
+    // The page may be gone or have no recorder; the marker measured at the action stays.
+  }
+}
+
 // A click inside a dialog often closes the dialog before a picture requested by the click can be
 // taken. The page tells the recorder when the pointer goes down, so the picture can be taken then and
 // used for the click that follows - but only if it was taken before that click.
@@ -1577,6 +1610,7 @@ function bufferActionViewport(captureState, captureTarget, reason) {
       // captureVisibleTab per-second quota when the queue is grabbing frames at the same time.
       const dataUrl = await captureVisibleTabWithRetry(captureTarget.windowId, 2).catch(() => null);
       if (!dataUrl) return fallback('grab-failed');
+      await refreshActionHighlight(captureTarget);
       const after = await chrome.tabs.get(tabId).catch(() => null);
       // Without the source page URL, a URL change during the grab makes the frame ambiguous. With it,
       // the tab still showed that page when the grab started, and Chrome keeps painting the old page
@@ -1647,14 +1681,14 @@ function bufferTransitionViewport(captureState, captureTarget, reason, actionAt)
         expectedUrl: captureTarget.expectedUrl,
         interrupted
       });
-    if (captureTarget.supersededBy) return null;
+    if (transitionSuperseded(captureTarget)) return null;
     if (settle?.aborted === 'url-changed' || settle?.aborted === 'tab-closed') {
       return { skip: 'stale', url: settle.url || '' };
     }
     const grab = viewportBufferChain
       .catch(() => {})
       .then(async () => {
-        if (captureTarget.supersededBy) return null;
+        if (transitionSuperseded(captureTarget)) return null;
         const before = await chrome.tabs.get(tabId).catch(() => null);
         if (!before) return { skip: 'stale', url: '' };
         if (!loopSnapshot && !samePageUrl(captureTarget.expectedUrl, before.url)) {
@@ -1665,16 +1699,25 @@ function bufferTransitionViewport(captureState, captureTarget, reason, actionAt)
         if (!dataUrl) return null;
         const after = await chrome.tabs.get(tabId).catch(() => null);
         if (!after || !after.active) return null;
-        if (after.url !== before.url && !loopSnapshot) return null;
+        // The user already acted on this page, and the tab showed it when the grab started (Chrome
+        // keeps painting the old page until the next one renders), so a navigation that committed
+        // while the grab was running does not make the frame wrong.
+        const leftDuringGrab = after.url !== before.url;
+        if (leftDuringGrab && !loopSnapshot && !captureTarget.userInterrupted) return null;
         // In a redirect loop the page context may describe yet another hop; the tab's own data is
         // what was on screen when the frame was taken.
-        const page = loopSnapshot ? { url: before.url, title: before.title } : await getPageContext(tabId, after);
-        return {
+        const useTabData = loopSnapshot || leftDuringGrab;
+        const page = useTabData ? { url: before.url, title: before.title } : await getPageContext(tabId, after);
+        const frame = {
           dataUrl,
           at: Date.now(),
-          url: loopSnapshot ? before.url : after.url,
-          title: page.url === (loopSnapshot ? before.url : after.url) ? page.title : after.title || ''
+          url: useTabData ? before.url : after.url,
+          title: page.url === (useTabData ? before.url : after.url) ? page.title : after.title || ''
         };
+        // Remembered at once, so an action on this page that arrives while the page is being
+        // replaced can still use this frame instead of a picture of the next page.
+        rememberTabFrame(tabId, frame);
+        return frame;
       });
     viewportBufferChain = grab.then(() => {}, () => {});
     const frame = await grab;
@@ -1697,6 +1740,13 @@ function bufferTransitionViewport(captureState, captureTarget, reason, actionAt)
     });
 }
 
+// A newer transition normally replaces an older one (a redirect chain shows only its last page). A
+// page the user already interacted with was seen and used, so it is kept even when a later page
+// replaces it; only a pipeline reset (-1) drops it regardless.
+function transitionSuperseded(target) {
+  return Boolean(target?.supersededBy) && !(target.userInterrupted && target.supersededBy > 0);
+}
+
 // The page-load shot must not wait past the user's first interaction: the in-page settle script can
 // miss it (or keep waiting on background DOM churn), and the frame would then show typed values.
 function interruptTransitionWaitForInput(tabId, pageUrl, input) {
@@ -1704,6 +1754,7 @@ function interruptTransitionWaitForInput(tabId, pageUrl, input) {
   if (!target?.interruptRenderWait || target.loopSnapshot) return false;
   if (target.expectedUrl && pageUrl && !samePageUrl(target.expectedUrl, pageUrl)) return false;
   logLine(`RENDER_SETTLE_USER_INPUT_REPORTED tabId=${tabId} input=${input} url=${shortUrl(pageUrl)}: taking the page-load shot now`);
+  target.userInterrupted = true;
   target.interruptRenderWait();
   return true;
 }
@@ -1895,7 +1946,7 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
       captureRequest.screenActionPage = captureRequest.bufferedScreenFrameId ? await screenActionPage : null;
       // A superseded transition is dropped in performCapture; don't hold the queue for its frame.
       const bufferedViewport =
-        PAGE_TRANSITION_REASONS.has(reason) && captureTarget.supersededBy ? null : await bufferedViewportFrame;
+        PAGE_TRANSITION_REASONS.has(reason) && transitionSuperseded(captureTarget) ? null : await bufferedViewportFrame;
       captureRequest.transitionSkip = bufferedViewport?.skip || '';
       captureRequest.transitionSkipUrl = bufferedViewport?.skip ? bufferedViewport.url : '';
       captureRequest.bufferedViewportDataUrl = bufferedViewport?.dataUrl || null;
@@ -4465,7 +4516,7 @@ async function isCaptureRequestActive(captureRequest) {
 
 function isSupersededTransition(captureRequest) {
   const supersededBy = captureRequest.target?.supersededBy;
-  if (!PAGE_TRANSITION_REASONS.has(captureRequest.reason) || !supersededBy) return false;
+  if (!PAGE_TRANSITION_REASONS.has(captureRequest.reason) || !transitionSuperseded(captureRequest.target)) return false;
   logLine(
     `CAPTURE_SUPERSEDED #${captureRequest.requestSequence} ${captureRequest.reason} ` +
       `by #${supersededBy} expectedUrl=${shortUrl(captureRequest.expectedUrl)}`
@@ -4690,6 +4741,10 @@ async function performCapture(captureRequest) {
         rawDataUrl = await grabPngDataUrl(captureRequest, tab);
         rawDataUrl = await grabSettledTransitionFrame(captureRequest, tab, rawDataUrl);
         logLine(`PERFORM_CAPTURE #${captureRequest.requestSequence} grab-complete rawDataUrlLength=${rawDataUrl ? rawDataUrl.length : 0}`);
+        if (!usesBufferedViewport && capture.highlight && settings.captureMode !== 'screen') {
+          await refreshActionHighlight(target);
+          capture.highlight = target?.highlight || null;
+        }
       } finally {
         if (wantsFullPage) await setFullPageProgressVisibility(tab.id, false);
       }
@@ -4718,11 +4773,19 @@ async function performCapture(captureRequest) {
       capture.highlightSurface = 'viewport';
       capture.modal = null;
     }
+    // An action with no picture from its own moment, grabbed after the page had already changed,
+    // shows the page that loaded afterwards. The document says so instead of passing it off.
+    const actionPageUrl = target?.pageUrl || '';
+    const pageChanged = !usesBufferedViewport && ACTION_FRAME_REASONS.has(reason) &&
+      settings.captureMode !== 'screen' && Boolean(actionPageUrl) && Boolean(capture.url) &&
+      !samePageUrl(actionPageUrl, capture.url);
     return await persistCapture({
       ...capture,
       ...(settledPage ? { title: settledPage.title, url: settledPage.url } : {}),
       orderAt,
       imageLagMs,
+      pageChanged,
+      ...(pageChanged ? { highlight: null } : {}),
       rawDataUrl,
       cleanDataUrl: capture.mode === 'screen' && !capture.viewportOnly
         ? captureRequest.cleanViewportDataUrl || null
@@ -4952,6 +5015,7 @@ async function persistCapture({
   jpegQuality,
   viewportOnly = false,
   imageLagMs = null,
+  pageChanged = false,
   cleanDataUrl = null,
   cleanModal = null
 }) {
@@ -5164,6 +5228,7 @@ async function persistCapture({
       requestEpoch,
       reason,
       ...(Number.isFinite(imageLagMs) ? { imageLagMs } : {}),
+      ...(pageChanged ? { pageChanged: true } : {}),
       apiRows,
       base64: jpeg.base64,
       width: jpeg.width,
@@ -5191,6 +5256,7 @@ async function persistCapture({
     requestEpoch,
     action: `${reason}${label ? ` "${label}"` : ''}`,
     ...(Number.isFinite(imageLagMs) ? { imageLagMs } : {}),
+      ...(pageChanged ? { pageChanged: true } : {}),
     capturedAt: capturedAt.toISOString(),
     filename: settings.savePng ? filename : null,
     ...(Number.isSafeInteger(pngDownloadId) ? { downloadId: pngDownloadId } : {}),
@@ -6470,6 +6536,7 @@ async function restoreFolderFrames(captures) {
       ...(entry.orderAt ? { orderAt: entry.orderAt } : {}),
       ...(entry.reason ? { reason: entry.reason } : {}),
       ...(Number.isFinite(entry.imageLagMs) ? { imageLagMs: entry.imageLagMs } : {}),
+      ...(entry.pageChanged ? { pageChanged: true } : {}),
       apiRows: [],
       base64: processed.jpeg.base64,
       width: processed.jpeg.width,
@@ -8528,11 +8595,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'CLICK_CAPTURE': {
         const state = await recoverRecordingSession(sender.tab?.id);
         const reason = message.reason || 'click';
+        const isFieldEdit = reason === 'field-edited' || reason === 'modal-edited';
         const allowed =
           reason === 'manual-hotkey' ||
           (reason === 'scrolled' || reason === 'modal-scrolled'
             ? state.settings.captureOnScroll
-            : state.settings.captureOnClick);
+            : state.settings.captureOnClick && (!isFieldEdit || state.settings.captureFieldEdits !== false));
         const tabId = sender.tab?.id;
         if (state.recording && allowed && tabId !== undefined && state.trackedTabIds.includes(tabId)) {
           const capture = !state.paused

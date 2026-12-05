@@ -1474,11 +1474,18 @@ test('shows Feature Flags in a collapsed checkable listbox', async ({ page }) =>
   await expect(page.locator('#captureOptions')).not.toHaveAttribute('open', '');
   await expect(page.locator('#captureOptions > summary')).toContainText('Feature Flags');
   await expect(page.locator('#captureOptions [role="listbox"]')).toHaveAttribute('aria-label', 'Feature Flags');
-  await expect(page.locator('#captureOptionsSummary')).toHaveText('4 selected');
+  await expect(page.locator('#captureOptionsSummary')).toHaveText('5 selected');
   await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#captureFieldEdits')).toBeChecked();
   await page.locator('#captureOnScroll').uncheck();
-  await expect(page.locator('#captureOptionsSummary')).toHaveText('3 selected');
+  await expect(page.locator('#captureOptionsSummary')).toHaveText('4 selected');
   await expect(page.locator('#captureOnScroll').locator('xpath=..')).toHaveAttribute('aria-selected', 'false');
+  await page.locator('#captureFieldEdits').uncheck();
+  await expect(page.locator('#captureOptionsSummary')).toHaveText('3 selected');
+  const sent = await page.evaluate(() =>
+    window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS' && message.settings.captureFieldEdits === false).length
+  );
+  expect(sent).toBeGreaterThan(0);
   await expect(page.locator('#cleanDocument')).not.toBeChecked();
 });
 
@@ -1511,13 +1518,14 @@ test('sends the Clean Document choice when a recording starts', async ({ page })
 });
 
 test('changes every capture-option combination during a running session', async ({ page }) => {
+  test.setTimeout(180_000);
   await openPopup(page, { ...reconnectedFolderState, trackedTabIds: [7] }, 7);
   await page.locator('#captureOptions > summary').click();
 
-  const optionIds = ['captureOnClick', 'captureOnScroll', 'fullPage', 'savePng', 'savePdf', 'cleanDocument'];
+  const optionIds = ['captureOnClick', 'captureOnScroll', 'captureFieldEdits', 'fullPage', 'savePng', 'savePdf', 'cleanDocument'];
   for (const optionId of optionIds) await expect(page.locator(`#${optionId}`)).toBeEnabled();
 
-  for (let index = 0; index < 64; index += 1) {
+  for (let index = 0; index < 128; index += 1) {
     const mask = index ^ (index >> 1);
     for (const [bit, optionId] of optionIds.entries()) {
       const option = page.locator(`#${optionId}`);
@@ -1533,7 +1541,7 @@ test('changes every capture-option combination during a running session', async 
 
   await expect.poll(() => page.evaluate(() =>
     window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS').length
-  )).toBeGreaterThanOrEqual(63);
+  )).toBeGreaterThanOrEqual(127);
   const settingsMessages = await page.evaluate(() =>
     window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS')
   );

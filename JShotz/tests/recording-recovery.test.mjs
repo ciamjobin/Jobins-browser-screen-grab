@@ -310,6 +310,7 @@ function createChrome() {
   let screenShareSequence = 0;
   let screenPingOverride = null;
   let captureError = null;
+  let tabMessageResponder = null;
   let screenFrameError = null;
   let downloadShowError = null;
   let offscreenProcessFailure = null;
@@ -545,7 +546,7 @@ function createChrome() {
       },
       async sendMessage(tabId, message) {
         tabMessages.push({ tabId, message });
-        return {};
+        return tabMessageResponder?.(tabId, message) ?? {};
       },
       async captureVisibleTab(windowId) {
         assert.equal(windowId, liveTab.windowId);
@@ -693,6 +694,9 @@ function createChrome() {
           () => {}
         );
       }
+    },
+    setTabMessageResponder(responder) {
+      tabMessageResponder = responder;
     },
     setCaptureError(error) {
       captureError = error;
@@ -4742,6 +4746,64 @@ test('captures a bookmark-loaded page as soon as the user starts using it while 
   }
 });
 
+test('keeps the page-load frame of a page the user already used when the next page commits during the grab', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+
+  try {
+    globalThis.chrome = fixture.chrome;
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const pageA = 'https://landing.example.test/us/en';
+    const pageB = 'https://landing.example.test/auth/login';
+    fixture.liveTab.title = 'Landing';
+    fixture.liveTab.url = pageA;
+    fixture.setRenderSettlePending(true);
+
+    const originalCapture = fixture.chrome.tabs.captureVisibleTab;
+    let leftPage = false;
+    fixture.chrome.tabs.captureVisibleTab = async (windowId) => {
+      const image = await originalCapture(windowId);
+      if (!leftPage) {
+        // The user's click navigates away while this grab is still running.
+        leftPage = true;
+        fixture.liveTab.url = pageB;
+        fixture.liveTab.title = 'Sign in';
+        fixture.chrome.webNavigation.onCommitted.listeners[0]({
+          tabId: fixture.liveTab.id, frameId: 0, url: pageB, transitionType: 'link', transitionQualifiers: []
+        });
+      }
+      return image;
+    };
+
+    const committed = fixture.chrome.webNavigation.onCommitted.listeners[0]({
+      tabId: fixture.liveTab.id, frameId: 0, url: pageA, transitionType: 'link', transitionQualifiers: ['client_redirect']
+    });
+    await fixture.waitForRenderSettle();
+    await sendMessage(
+      messageListener,
+      { type: 'USER_INPUT_STARTED', input: 'pointerdown', pageUrl: pageA },
+      { tab: { id: fixture.liveTab.id }, frameId: 0 }
+    );
+    await committed;
+
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    for (let attempt = 0; attempt < 100 && !state.captures.some(({ url }) => url === pageA); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    }
+    const kept = state.captures.find(({ url }) => url === pageA);
+    assert.ok(kept, 'the page the user used is in the flow');
+    assert.ok(leftPage, 'the page really changed during the grab');
+    fixture.resolveRenderSettle();
+    await sendMessage(messageListener, { type: 'STOP', keepFiles: false, createPdf: false });
+  } finally {
+    fixture.resolveRenderSettle();
+    globalThis.chrome = originalChrome;
+  }
+});
+
 test('uses one visible frame when a manual responsive capture cannot use CDP', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
@@ -7964,6 +8026,109 @@ test('records how far from its action every screenshot was taken', async () => {
     await sendMessage(listener, { type: 'CAPTURE_NOW' });
     const manual = fixture.storageSnapshot()['flowRecorderFrames:42'];
     assert.ok(Number.isFinite(manual.imageLagMs), 'a manual capture records its lag');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('the marker follows the clicked element to where the page moved it before the picture was taken', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'GET_STATE' });
+    const rect = (top) => ({
+      left: 300, top, width: 120, height: 32, viewportWidth: 1280, viewportHeight: 720, dpr: 1
+    });
+    fixture.setTabMessageResponder((_tabId, message) =>
+      message.type === 'GET_ACTION_HIGHLIGHT' ? { found: true, highlight: rect(470) } : {});
+    await sendMessage(
+      listener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Get a new code', actionAt: Date.now(), highlight: rect(400) },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The click was not stored.');
+    assert.equal(fixture.offscreenMessages.at(-1).highlight.top, 470);
+
+    // An element that is no longer on screen gets no marker.
+    fixture.setTabMessageResponder((_tabId, message) =>
+      message.type === 'GET_ACTION_HIGHLIGHT' ? { found: true, highlight: null } : {});
+    await sendMessage(
+      listener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Next', actionAt: Date.now(), highlight: rect(400) },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:42'], 'The second click was not stored.');
+    assert.equal(fixture.offscreenMessages.at(-1).highlight, null);
+
+    // A page with no answer keeps the marker measured at the action.
+    fixture.setTabMessageResponder(null);
+    await sendMessage(
+      listener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Save', actionAt: Date.now(), highlight: rect(400) },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:43'], 'The third click was not stored.');
+    assert.equal(fixture.offscreenMessages.at(-1).highlight.top, 400);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('Capture field edits is on by default and, when off, field edits are not recorded', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    let state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.notEqual(state.settings.captureFieldEdits, false);
+    const before = state.captures.length;
+
+    await sendMessage(listener, { type: 'CLICK_CAPTURE', reason: 'field-edited', label: 'First name edited', actionAt: Date.now() }, { tab: fixture.liveTab });
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The field edit was not stored.');
+
+    await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureFieldEdits: false } });
+    await sendMessage(listener, { type: 'CLICK_CAPTURE', reason: 'field-edited', label: 'Last name edited', actionAt: Date.now() }, { tab: fixture.liveTab });
+    await sendMessage(listener, { type: 'CLICK_CAPTURE', reason: 'modal-edited', label: 'Comment edited', actionAt: Date.now() }, { tab: fixture.liveTab });
+    await sendMessage(listener, { type: 'CLICK_CAPTURE', reason: 'click', label: 'Continue', actionAt: Date.now() }, { tab: fixture.liveTab });
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:42'], 'The click was not stored.');
+    state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.deepEqual(state.captures.slice(before).map(({ reason }) => reason), ['field-edited', 'click']);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a step that could only be grabbed after its page was replaced says so and carries no marker', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'GET_STATE' });
+    const highlight = { left: 10, top: 10, width: 100, height: 30, viewportWidth: 1280, viewportHeight: 720, dpr: 1 };
+    await sendMessage(
+      listener,
+      {
+        type: 'CLICK_CAPTURE', reason: 'link', label: 'Sign in or register', actionAt: Date.now(), highlight,
+        pageUrl: 'https://example.test/the-page-with-the-link'
+      },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The link step was not stored.');
+    const frame = fixture.storageSnapshot()['flowRecorderFrames:41'];
+    assert.equal(frame.pageChanged, true);
+    assert.equal(fixture.offscreenMessages.at(-1).highlight, null);
+    const state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.captures.find(({ sequence }) => sequence === 41).pageChanged, true);
   } finally {
     globalThis.chrome = originalChrome;
   }

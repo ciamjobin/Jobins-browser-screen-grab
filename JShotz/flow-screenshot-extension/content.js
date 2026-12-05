@@ -177,7 +177,7 @@ function highlightRectOf(element) {
 
 function rememberActionElement(element) {
   const rect = highlightRectOf(element);
-  if (rect) lastActionHighlight = { at: Date.now(), rect };
+  if (rect) lastActionHighlight = { at: Date.now(), rect, element };
 }
 
 function recentActionHighlight(reason, sourceActionAt) {
@@ -187,12 +187,38 @@ function recentActionHighlight(reason, sourceActionAt) {
     : undefined;
 }
 
+// The page can move between the action and the moment the picture is taken (a banner appears above
+// the button, a field is revalidated). The recorder asks where the marked element is right after it
+// takes the picture, so the marker follows the element instead of staying where it was at the click.
+const actionElements = new Map();
+const ACTION_ELEMENT_MAX_AGE_MS = 15000;
+
+function bindActionElement(actionAt, element) {
+  const now = Date.now();
+  for (const [key, entry] of actionElements) {
+    if (now - entry.at > ACTION_ELEMENT_MAX_AGE_MS || actionElements.size > 40) actionElements.delete(key);
+  }
+  actionElements.set(actionAt, { element, at: now });
+}
+
+function currentActionHighlight(actionAt) {
+  const entry = actionElements.get(Number(actionAt));
+  if (!entry) return { found: false };
+  const element = entry.element;
+  if (!element?.isConnected && element?.isConnected !== undefined) return { found: false };
+  return { found: true, highlight: onScreenHighlightRectOf(element) || null };
+}
+
 function requestCapture(reason, label, options = {}, actionAt) {
   const key = `${reason}:${label}`;
   const requestedAt = Date.now();
   const sourceActionAt = actionTimestamp(actionAt, requestedAt);
   if (key === lastSent.key && requestedAt - lastSent.at < 800) return;
   lastSent = { key, at: requestedAt };
+  const { highlightElement, ...sendOptions } = options;
+  const markedElement = highlightElement ||
+    (recentActionHighlight(reason, sourceActionAt) ? lastActionHighlight.element : null);
+  if (markedElement) bindActionElement(sourceActionAt, markedElement);
 
   // Chromium can briefly resize the visible viewport while it displays a debugger notice during
   // ordinary full-page capture; that must not read as a user scroll.
@@ -204,7 +230,7 @@ function requestCapture(reason, label, options = {}, actionAt) {
     label,
     pageUrl: String(window.location?.href || ''),
     highlight: recentActionHighlight(reason, sourceActionAt),
-    ...options,
+    ...sendOptions,
     actionAt: sourceActionAt
   });
 }
@@ -301,7 +327,7 @@ async function requestCaptureAfterSettle(reason, label, actionAt) {
   // Dialogs often mount after their click handler's async state update or entrance animation.
   // Give that small window to appear so its opening frame replaces the underlying page-click frame.
   await new Promise((resolve) => setTimeout(resolve, MODAL_OPEN_GRACE_MS));
-  if (activeModal()) {
+  if (blockingModal()) {
     finishSettledCapture(entry);
     return;
   }
@@ -312,7 +338,7 @@ async function requestCaptureAfterSettle(reason, label, actionAt) {
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
   if (!finishSettledCapture(entry)) return;
-  if (activeModal()) return;
+  if (blockingModal()) return;
   requestCapture(reason, label, undefined, actionAt);
 }
 
@@ -387,7 +413,7 @@ function watchForActionMessage() {
   const poll = () => {
     if (messageWatch !== watch) return;
     // A new route is recorded as a page transition; its banners are part of that page, not a reply.
-    if (watch.polls-- <= 0 || activeModal() || String(window.location?.href || '') !== startUrl) {
+    if (watch.polls-- <= 0 || blockingModal() || String(window.location?.href || '') !== startUrl) {
       messageWatch = null;
       return;
     }
@@ -416,7 +442,7 @@ function describeEditedField(element) {
 
 function requestEditCapture(element, actionAt) {
   const dialog = modalForElement(element);
-  if (activeModal() && !dialog) return;
+  if (blockingModal() && !dialog) return;
   rememberActionElement(element);
   pendingEdit = { element, dialog, actionAt, inputAt: Date.now() };
   clearTimeout(editTimer);
@@ -448,14 +474,18 @@ function flushPendingEdit({ keepScrollGate = false } = {}) {
   pendingEdit = null;
   if (!pending) return;
   const { element, dialog, actionAt } = pending;
-  const currentDialog = activeModal();
+  const currentDialog = blockingModal();
   if (currentDialog && currentDialog !== dialog) return;
   const activeDialog = dialog && isVisible(dialog) ? dialog : null;
   const scrollGate = suppressScrollUntil;
   requestCapture(
     activeDialog ? 'modal-edited' : 'field-edited',
     describeEditedField(element),
-    { ...(activeDialog ? modalCaptureOptions(activeDialog) : {}), highlight: onScreenHighlightRectOf(element) },
+    {
+      ...(activeDialog ? modalCaptureOptions(activeDialog) : {}),
+      highlight: onScreenHighlightRectOf(element),
+      highlightElement: element
+    },
     actionAt
   );
   if (keepScrollGate) suppressScrollUntil = scrollGate;
@@ -475,7 +505,7 @@ function requestSelectionCapture() {
   const actionAt = Date.now();
   clearTimeout(selectionTimer);
   selectionTimer = setTimeout(() => {
-    if (activeModal()) return;
+    if (blockingModal()) return;
     const text = selectedTextFromActiveElement().trim().replace(/\s+/g, ' ');
     if (text) requestCapture('text-selected', text.slice(0, 80), undefined, actionAt);
   }, 500);
@@ -558,6 +588,13 @@ function visibleDialogs() {
 
 function activeModal() {
   const dialogs = visibleDialogs();
+  return dialogs[dialogs.length - 1] || null;
+}
+
+// A consent banner stays on screen while the page is used, so unlike a blocking dialog it must not
+// stop edits, scrolls, selections or clicks on the page from being recorded.
+function blockingModal() {
+  const dialogs = visibleDialogs().filter((dialog) => !isCookieConsentSurface(dialog));
   return dialogs[dialogs.length - 1] || null;
 }
 
@@ -893,7 +930,7 @@ window.addEventListener(
     const target = clickPathElements(event)[0];
     if (!target) return;
     const actionAt = Date.now();
-    const openDialog = activeModal();
+    const openDialog = blockingModal();
 
     // Links can start unloading the document before a delayed settled-click capture gets sent.
     // Record their intent immediately; the normal navigation listener still records the result.
@@ -1025,7 +1062,7 @@ document.addEventListener(
       return;
     }
 
-    const openDialog = activeModal();
+    const openDialog = blockingModal();
     const dialog = isDocument ? null : modalForElement(scroller);
     const modalScroller = dialog && dialog === openDialog && isLargeModalScroller(scroller, dialog);
     if (openDialog && !modalScroller) {
@@ -1079,7 +1116,7 @@ document.addEventListener(
     clearTimeout(scrollTimer);
     scrollTimer = setTimeout(() => {
       scrollTimer = 0;
-      const currentModal = activeModal();
+      const currentModal = blockingModal();
       if (modalScroller ? currentModal !== dialog : currentModal) return;
       const settled = isDocument ? window.scrollY : scroller.scrollTop;
       scrollAnchors.set(key, settled);
@@ -1096,7 +1133,7 @@ window.addEventListener(
     reportPageVisualActivity();
     const actionAt = Date.now();
     const element = event.target;
-    const openDialog = activeModal();
+    const openDialog = blockingModal();
     const dialog = modalForElement(element);
     if (openDialog && !dialog) return;
     rememberActionElement(element);
@@ -1300,6 +1337,10 @@ async function setScreenShareAlertVisibility(hidden) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'GET_ACTION_HIGHLIGHT') {
+    sendResponse(currentActionHighlight(message.actionAt));
+    return false;
+  }
   if (message?.type === 'SCREEN_SHARE_ALERT') {
     showScreenShareAlert(message.text);
     sendResponse({ ok: true });

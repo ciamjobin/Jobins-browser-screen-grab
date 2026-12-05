@@ -282,6 +282,7 @@ export async function scanCaptureFolder(directoryHandle) {
           ? { orderAt: saved.orderAt }
           : {}),
         ...(Number.isFinite(saved?.imageLagMs) ? { imageLagMs: saved.imageLagMs } : {}),
+        ...(saved?.pageChanged ? { pageChanged: true } : {}),
         filename: fileHandle.name,
         ...(saved?.role ? { role: saved.role } : {}),
         ...(cleanFilename && cleanHandles.has(cleanFilename) ? { cleanFilename } : {})
