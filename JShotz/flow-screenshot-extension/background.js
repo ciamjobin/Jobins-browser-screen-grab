@@ -1,4 +1,5 @@
 import {
+  actionSequenceRecords,
   getSavedCaptureFolder,
   imageFileToDataUrl,
   removeCaptureFolderFiles,
@@ -7,10 +8,11 @@ import {
   writeCaptureFolderManifest,
   writeCaptureFolderFile
 } from './capture-folder.js';
+import { LATE_IMAGE_MS, orderCaptureFlow, verifyStepLedger } from './capture-order.js';
 import { handlers as localImageWorkerHandlers } from './image-worker.js';
 import { buildDocxParts } from './docx.js';
 import { buildPdfParts } from './pdf.js';
-import { pageFieldsFor } from './page-fields.js';
+import { cleanFrameAvailable, cleanFrameView, pageFieldsFor } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
   appendLogLine,
@@ -351,9 +353,29 @@ const defaultState = {
     captureApi: false,
     fullPage: true,
     savePng: true,
-    savePdf: true
+    savePdf: true,
+    // Also write a Clean_ copy of the evidence made only of tab-viewport screenshots.
+    cleanDocument: false,
+    // Set when the user unchecks Clean Document by hand; blocks the automatic default until stop.
+    cleanDocumentOptOut: false
   }
 };
+
+// API and Screen (DevTools) capture switch Clean Document on; it stays on until the recording stops.
+const CLEAN_DOCUMENT_DEFAULT_MODES = new Set(['api', 'screen']);
+const CLEAN_FILENAME_PREFIX = 'Clean_';
+
+function resolveCleanDocumentSetting(merged, requested) {
+  // A manual uncheck is remembered (cleanDocumentOptOut) so no automatic default turns it back on
+  // until the recording stops.
+  if (typeof requested?.cleanDocument === 'boolean') {
+    merged.cleanDocument = requested.cleanDocument;
+    merged.cleanDocumentOptOut = !requested.cleanDocument;
+    return;
+  }
+  merged.cleanDocument = !merged.cleanDocumentOptOut &&
+    (CLEAN_DOCUMENT_DEFAULT_MODES.has(merged.captureMode) || Boolean(merged.cleanDocument));
+}
 
 async function getState() {
   const stored = await chrome.storage.local.get([
@@ -1456,8 +1478,56 @@ function createCaptureRequest(reason, label, state, modal, target, actionAt, req
   };
 }
 
+// A click inside a dialog often closes the dialog before a picture requested by the click can be
+// taken. The page tells the recorder when the pointer goes down, so the picture can be taken then and
+// used for the click that follows - but only if it was taken before that click.
+const PRE_CLICK_MAX_AGE_MS = 2500;
+const preClickGrabs = new Map();
+
+function startPreClickGrab(tabId, windowId) {
+  const grab = { startedAt: Date.now(), frame: null };
+  grab.frame = viewportBufferChain
+    .catch(() => {})
+    .then(async () => {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab?.active || !tab.url) return null;
+      const grabbedAt = Date.now();
+      const dataUrl = await captureVisibleTabWithRetry(windowId ?? tab.windowId, 1).catch(() => null);
+      if (!dataUrl) return null;
+      const page = await getPageContext(tabId, tab).catch(() => null);
+      return {
+        dataUrl,
+        url: tab.url,
+        title: page && page.url === tab.url ? page.title : tab.title || '',
+        at: grabbedAt,
+        preClick: true
+      };
+    });
+  viewportBufferChain = grab.frame.then(() => {}, () => {});
+  preClickGrabs.set(tabId, grab);
+  setTimeout(() => {
+    if (preClickGrabs.get(tabId) === grab) preClickGrabs.delete(tabId);
+  }, PRE_CLICK_MAX_AGE_MS + 500);
+}
+
+async function takePreClickFrame(captureTarget, reason) {
+  if (!String(reason).startsWith('modal-')) return null;
+  const grab = preClickGrabs.get(captureTarget.tabId);
+  if (!grab) return null;
+  preClickGrabs.delete(captureTarget.tabId);
+  const actionAt = Number(captureTarget.actionAt) || 0;
+  if (!actionAt || actionAt - grab.startedAt > PRE_CLICK_MAX_AGE_MS) return null;
+  const frame = await grab.frame.catch(() => null);
+  if (!frame || frame.at > actionAt) return null;
+  if (captureTarget.pageUrl && !samePageUrl(captureTarget.pageUrl, frame.url)) return null;
+  return frame;
+}
+
 function bufferActionViewport(captureState, captureTarget, reason) {
-  if (pendingViewportBufferCount >= MAX_PENDING_VIEWPORT_BUFFERS) return Promise.resolve(null);
+  if (pendingViewportBufferCount >= MAX_PENDING_VIEWPORT_BUFFERS) {
+    logLine(`BUFFER_CAP_REACHED reason=${reason} pending=${pendingViewportBufferCount}: this step's picture is taken when the queue reaches it`);
+    return Promise.resolve(null);
+  }
   pendingViewportBufferCount += 1;
   const viewportEpoch = capturePipelineEpoch;
   const buffered = viewportBufferChain
@@ -1476,6 +1546,15 @@ function bufferActionViewport(captureState, captureTarget, reason) {
       ) return null;
       const tabId = captureTarget.tabId;
       const pageUrl = captureTarget.pageUrl || '';
+      const preClick = await takePreClickFrame(captureTarget, reason);
+      if (preClick) {
+        logLine(
+          `BUFFER_PRE_CLICK reason=${reason} url=${shortUrl(preClick.url)} ` +
+            `beforeActionMs=${Math.round(Number(captureTarget.actionAt) - preClick.at)}`
+        );
+        rememberTabFrame(tabId, preClick);
+        return preClick;
+      }
       const fallback = (why) => {
         // An older frame of the page would show a different scroll position or a page without
         // the message being recorded; a live grab later is closer evidence than that.
@@ -1486,7 +1565,7 @@ function bufferActionViewport(captureState, captureTarget, reason) {
           `BUFFER_FALLBACK_LAST_FRAME reason=${reason} why=${why} pageUrl=${shortUrl(pageUrl)} ` +
             `frameAgeMs=${Date.now() - last.at}`
         );
-        return { dataUrl: last.dataUrl, url: last.url, title: last.title, fallback: true };
+        return { dataUrl: last.dataUrl, url: last.url, title: last.title, at: last.at, fallback: true };
       };
       const before = await chrome.tabs.get(tabId).catch(() => null);
       if (!before) return fallback('tab-gone');
@@ -1507,7 +1586,7 @@ function bufferActionViewport(captureState, captureTarget, reason) {
       // The page heading describes the step; the tab title is often a generic site/host name.
       const page = after.url === frameUrl ? await getPageContext(tabId, after) : null;
       const title = page && page.url === frameUrl ? page.title : before.title || '';
-      const frame = { dataUrl, url: frameUrl, title };
+      const frame = { dataUrl, url: frameUrl, title, at: Date.now() };
       rememberTabFrame(tabId, frame);
       return frame;
     })
@@ -1728,21 +1807,31 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
           state.screenShareStatus !== 'healthy' ||
           PAGE_TRANSITION_REASONS.has(reason)
         ) return null;
-        return askScreen('SCREEN_BUFFER_CAPTURE');
+        return askScreen('SCREEN_BUFFER_CAPTURE').then((frame) => (frame?.frameId ? { ...frame, at: Date.now() } : frame));
       })
       : Promise.resolve(null);
   pendingCaptureCount += 1;
   const pipelineEpoch = capturePipelineEpoch;
   // Screen frames include DevTools and browser chrome, so the tab's own pixels are what lets the
-  // image worker find where the page sits inside the shared screen.
+  // image worker find where the page sits inside the shared screen, and what Clean Document shows.
+  // One grab serves both. Page transitions are grabbed once the live screen frame is taken instead.
+  const tabViewportForScreen = captureState
+    .then((state) => {
+      if (state.settings.captureMode !== 'screen') return null;
+      const windowId = Number.isSafeInteger(captureTarget.windowId) ? captureTarget.windowId : state.windowId;
+      if (!Number.isSafeInteger(windowId)) return null;
+      const needsReference = Boolean(captureTarget.highlight) && ACTION_FRAME_REASONS.has(reason);
+      const needsClean = Boolean(state.settings.cleanDocument) && !PAGE_TRANSITION_REASONS.has(reason);
+      if (!needsReference && !needsClean) return null;
+      if (!needsReference && currentMemoryStatus().level === 'high') {
+        logLine(`CLEAN_VIEWPORT_SKIPPED #${requestSequence} reason=memory-pressure`);
+        return null;
+      }
+      return captureVisibleTabWithRetry(windowId, 2);
+    })
+    .catch(() => null);
   const highlightReference = captureTarget.highlight && ACTION_FRAME_REASONS.has(reason)
-    ? captureState
-      .then((state) => {
-        const windowId = Number.isSafeInteger(captureTarget.windowId) ? captureTarget.windowId : state.windowId;
-        if (state.settings.captureMode !== 'screen' || !Number.isSafeInteger(windowId)) return null;
-        return captureVisibleTabWithRetry(windowId, 2);
-      })
-      .catch(() => null)
+    ? tabViewportForScreen
     : Promise.resolve(null);
   // The shared-screen frame is taken now, so the title and URL on its header must be read now too;
   // a queued capture would otherwise label the old page's pixels with the page it navigated to.
@@ -1797,7 +1886,12 @@ function captureNow(reason, label, requestedState, modal, target, allowDuringDra
         requestSequence
       );
       captureRequest.bufferedScreenFrameId = bufferedFrame?.frameId || null;
+      captureRequest.bufferedScreenFrameAt = bufferedFrame?.at || 0;
       captureRequest.highlightReferenceDataUrl = await highlightReference;
+      captureRequest.cleanViewportDataUrl = captureRequest.settings.cleanDocument &&
+        captureRequest.settings.captureMode === 'screen' && !PAGE_TRANSITION_REASONS.has(reason)
+        ? await tabViewportForScreen
+        : null;
       captureRequest.screenActionPage = captureRequest.bufferedScreenFrameId ? await screenActionPage : null;
       // A superseded transition is dropped in performCapture; don't hold the queue for its frame.
       const bufferedViewport =
@@ -2055,6 +2149,20 @@ function screenMessageMatchesState(state, message) {
   return typeof messageShareId === 'string' && messageShareId === state.screenShareId;
 }
 
+// Clean Document needs the tab's own viewport next to each shared-screen frame. Frames taken at
+// action time bring theirs along; a live frame (a page transition, or a capture nothing buffered
+// for) is paired with a grab made right after it.
+async function grabCleanViewportBesideScreen(captureRequest, tab) {
+  if (
+    !captureRequest.settings.cleanDocument ||
+    captureRequest.cleanViewportDataUrl ||
+    (captureRequest.bufferedScreenFrameId && !PAGE_TRANSITION_REASONS.has(captureRequest.reason)) ||
+    !Number.isSafeInteger(tab?.windowId) ||
+    currentMemoryStatus().level === 'high'
+  ) return;
+  captureRequest.cleanViewportDataUrl = await captureVisibleTabWithRetry(tab.windowId, 2).catch(() => null);
+}
+
 async function grabPngDataUrl(captureRequest, tab) {
   // Once the action frame exists it stays authoritative. Falling back to a live frame here would
   // illustrate the action with whichever page the queue has since caught up to.
@@ -2105,6 +2213,7 @@ async function grabPngDataUrl(captureRequest, tab) {
     }
     if (result?.dataUrl) {
       logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-screen`);
+      await grabCleanViewportBesideScreen(captureRequest, tab);
       return result.dataUrl;
     }
     screenFailure = result?.error || bufferedScreenError || 'the shared frame is unavailable';
@@ -4205,6 +4314,7 @@ function interruptedCompletedEvidence(state, target = recoveryAnchorFor(state)) 
     outputFolderName: savedToFolder ? target.outputFolderName : null,
     downloadDirectory: savedToFolder ? null : target.downloadDirectory || sessionDownloadDirectory(state),
     completedAt: new Date().toISOString(),
+    cleanDocument: Boolean(state.settings?.cleanDocument),
     interrupted: true
   };
 }
@@ -4270,6 +4380,7 @@ async function interruptRecordingAfterBrowserRestart() {
     pendingResumeFolder: null,
     sessionFolderName: resumeTarget.sessionFolderName || state.sessionFolderName,
     completedEvidence: interruptedCompletedEvidence(state, resumeTarget),
+    settings: { cleanDocument: false, cleanDocumentOptOut: false },
     interruptedRecording: {
       sessionId: state.sessionId,
       captureCount: state.captures.length,
@@ -4552,7 +4663,9 @@ async function performCapture(captureRequest) {
       modal: !wantsFullPage && (settings.captureMode === 'tab' || settings.captureMode === 'api') ? modal : null,
       highlight: wantsFullPage ? null : target?.highlight || null,
       highlightSurface: settings.captureMode === 'screen' ? 'screen' : 'viewport',
-      highlightReference: wantsFullPage ? null : captureRequest.highlightReferenceDataUrl || null
+      highlightReference: wantsFullPage ? null : captureRequest.highlightReferenceDataUrl || null,
+      // A full-page render is the page itself, so it is already a viewport-only image.
+      viewportOnly: Boolean(fullPage)
     };
 
     if (fullPage?.parts?.length) {
@@ -4585,10 +4698,16 @@ async function performCapture(captureRequest) {
     // was actually kept rather than the ones collected before the wait.
     const frameTakenAt = usesBufferedViewport && captureRequest.bufferedViewportAt
       ? captureRequest.bufferedViewportAt
-      : Date.now();
+      : captureRequest.bufferedScreenFrameId && captureRequest.bufferedScreenFrameAt
+        ? captureRequest.bufferedScreenFrameAt
+        : Date.now();
     const orderAt = PAGE_TRANSITION_REASONS.has(reason)
       ? Math.max(frameTakenAt, Number(captureRequest.actionAt) || 0)
       : null;
+    // Signed: a picture grabbed just before the click (or an earlier frame of the same page) is
+    // before the action, one grabbed after a backlog is later. Shown on every page of the document.
+    const actionMs = Number(captureRequest.actionAt) || 0;
+    const imageLagMs = actionMs ? Math.round(frameTakenAt - actionMs) : null;
     const settledPage = !usesBufferedViewport && PAGE_TRANSITION_REASONS.has(reason)
       ? await getPageContext(tab.id, await chrome.tabs.get(tab.id).catch(() => tab))
       : null;
@@ -4603,7 +4722,12 @@ async function performCapture(captureRequest) {
       ...capture,
       ...(settledPage ? { title: settledPage.title, url: settledPage.url } : {}),
       orderAt,
-      rawDataUrl
+      imageLagMs,
+      rawDataUrl,
+      cleanDataUrl: capture.mode === 'screen' && !capture.viewportOnly
+        ? captureRequest.cleanViewportDataUrl || null
+        : null,
+      cleanModal: wantsFullPage ? null : modal
     });
   } finally {
     if (wantsFullPage) await clearFullPageProgress(tab.id);
@@ -4679,6 +4803,7 @@ async function persistFullPageParts({
 const MANIFEST_CHECKPOINT_MAX_GAP_MS = 5000;
 const DOWNLOADS_MANIFEST_MAX_GAP_MS = 30000;
 const MANIFEST_FILENAME = 'flow-manifest.json';
+const ACTIONS_FILENAME = 'flow-actions.json';
 
 function shouldCheckpointManifest() {
   return pendingCaptureCount <= 1 ||
@@ -4691,7 +4816,7 @@ function shouldCheckpointDownloadsManifest(sequence) {
 }
 
 async function checkpointManifestMetadata(state, entries) {
-  const earliest = [...entries].sort(compareCaptureFlow)[0];
+  const earliest = orderCaptureFlow(entries)[0];
   return {
     startedAt: earliest?.actionAt ?? earliest?.capturedAt ?? new Date().toISOString(),
     endedAt: null,
@@ -4703,7 +4828,7 @@ async function checkpointManifestMetadata(state, entries) {
 
 // Browser download ids are only meaningful in this browser session, so they stay out of the file.
 function manifestEntry(capture) {
-  const { downloadId, ...entry } = capture;
+  const { downloadId, cleanDownloadId, ...entry } = capture;
   return entry;
 }
 
@@ -4748,10 +4873,9 @@ function queueDownloadsManifestCheckpoint() {
       downloadsManifestQueued = false;
       const state = await getState();
       if (!manifestLivesInDownloads(state)) return;
-      const screenshots = state.captures
-        .filter((capture) => capture.filename)
-        .map(manifestEntry)
-        .sort(compareCaptureFlow);
+      const screenshots = orderCaptureFlow(
+        state.captures.filter((capture) => capture.filename).map(manifestEntry)
+      );
       const evidence = completedEvidenceFor(state);
       await writeDownloadsManifestFile(state, {
         sessionId: state.sessionId,
@@ -4788,6 +4912,23 @@ async function writeInitialManifest(state, entries = []) {
   }
 }
 
+// Screenshot numbers are the key of every stored frame, saved file and manifest entry, so each one
+// is claimed exactly once per session, in a single synchronous step.
+let sequenceReservation = { sessionId: null, value: 0 };
+
+function reserveSequence(state, provisional) {
+  if (sequenceReservation.sessionId !== state.sessionId) {
+    sequenceReservation = { sessionId: state.sessionId, value: 0 };
+  }
+  const next = Math.max(provisional, state.sequence + 1, sequenceReservation.value + 1);
+  sequenceReservation.value = next;
+  return next;
+}
+
+// Counted per service-worker lifetime, so a step's arrival id stays comparable after a restart.
+const requestEpoch = Date.now();
+
+
 async function persistCapture({
   rawDataUrl,
   title,
@@ -4808,7 +4949,11 @@ async function persistCapture({
   orderAt = null,
   apiRows: suppliedApiRows,
   titleBar = true,
-  jpegQuality
+  jpegQuality,
+  viewportOnly = false,
+  imageLagMs = null,
+  cleanDataUrl = null,
+  cleanModal = null
 }) {
   const state = await getState();
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
@@ -4834,7 +4979,7 @@ async function persistCapture({
   const capturedAt = new Date();
   const actionTime = new Date(actionAt);
   const actionOccurredAt = Number.isNaN(actionTime.getTime()) ? capturedAt : actionTime;
-  const sequence = state.sequence + 1;
+  let sequence = state.sequence + 1;
   const usesQueuedApiRows = suppliedApiRows === undefined;
   const apiRows = usesQueuedApiRows ? apiQueue : suppliedApiRows;
   if (usesQueuedApiRows) apiQueue = [];
@@ -4847,6 +4992,7 @@ async function persistCapture({
     dataUrl: rawDataUrl,
     titleBar: titleBar ? { title, url } : null,
     wantPng: settings.savePng,
+    wantCleanPng: Boolean(settings.cleanDocument && settings.savePng && mode === 'api'),
     wantJpeg: true,
     apiRows,
     jpegQuality,
@@ -4888,37 +5034,51 @@ async function persistCapture({
     return null;
   }
   lastRawCaptureHash = rawHash;
+  // Claimed here, in one synchronous step, so a capture that is still being saved after the queue
+  // watchdog moved on can never hand its number to the next capture (two frames, one number).
+  sequence = reserveSequence(state, sequence);
   logLine(`PERSIST_CAPTURE #${requestSequence} stored hash=${rawHash} newSequence=${sequence}`);
 
-  const pngDataUrl = processed.pngDataUrl || rawDataUrl;
+  let pngDataUrl = processed.pngDataUrl || rawDataUrl;
+  let apiCleanPngDataUrl = processed.cleanPngDataUrl || null;
   const jpeg = processed.jpeg;
 
-  const slug = sanitize(label ? `${title}-${label}` : title);
-  const imageFileName = `${String(sequence).padStart(3, '0')}_${fileTimestamp(capturedAt)}_${slug}.png`;
-  const downloadsFilename = `${sessionDownloadDirectory(state)}/${imageFileName}`;
-  let filename = savesToSelectedFolder(state)
-    ? imageFileName
-    : downloadsFilename;
-  let pngDownloadId = null;
+  // Clean Document naming: a step whose picture is the same in both documents is "Common"; one with
+  // a richer picture (API table, or the shared screen) is "Detailed" and has a Clean twin beside it.
+  const cleanFlow = Boolean(settings.cleanDocument);
+  const role = !cleanFlow
+    ? null
+    : mode === 'api' && apiRows.length
+      ? 'detailedAPI'
+      : mode === 'screen' && !viewportOnly
+        ? 'detailedDT'
+        : 'common';
+  const rolePrefix = { common: 'Common_', detailedAPI: 'DetailedAPI_', detailedDT: 'DetailedDT_' }[role] || '';
+  const sequenceName = `${String(sequence).padStart(3, '0')}_${fileTimestamp(capturedAt)}_` +
+    `${sanitize(label ? `${title}-${label}` : title)}.png`;
 
   logScreenshotFrame(sequence, title, url, reason, label, 'persisting');
 
-  if (settings.savePng) {
+  // One PNG to the capture folder (or Downloads), with the existing fall back to Downloads when the
+  // folder cannot be written. Written one at a time so only one picture is ever held for saving.
+  const writePng = async (imageFileName, dataUrl) => {
+    const downloadsFilename = `${sessionDownloadDirectory(state)}/${imageFileName}`;
+    let name = savesToSelectedFolder(state) ? imageFileName : downloadsFilename;
+    let downloadId = null;
     if (savesToSelectedFolder(state)) {
-      const pngBlob = await (await fetch(pngDataUrl)).blob();
+      const pngBlob = await (await fetch(dataUrl)).blob();
       try {
-        await writeSelectedCaptureFolderFile(filename, pngBlob);
-        logFileSave('completed', 'png', filename, 'selected-folder');
+        await writeSelectedCaptureFolderFile(name, pngBlob);
+        logFileSave('completed', 'png', name, 'selected-folder');
         logScreenshotFrame(sequence, title, url, reason, label, 'stored_folder');
         const latest = await getState();
-        await setState({ folderWrittenFiles: [...latest.folderWrittenFiles, filename] });
+        await setState({ folderWrittenFiles: [...latest.folderWrittenFiles, name] });
       } catch (error) {
-        logFileSave('failed', 'png', filename, 'selected-folder');
-        filename = downloadsFilename;
-        logFileSave('requested', 'png', filename, 'downloads');
+        logFileSave('failed', 'png', name, 'selected-folder');
+        name = downloadsFilename;
+        logFileSave('requested', 'png', name, 'downloads');
         logScreenshotFrame(sequence, title, url, reason, label, 'fallback_download');
-        const downloadId = await downloadWithHiddenUi({ url: pngDataUrl, filename, saveAs: false });
-        pngDownloadId = downloadId;
+        downloadId = await downloadWithHiddenUi({ url: dataUrl, filename: name, saveAs: false });
         const latest = await getState();
         await setState({
           downloadIds: [...latest.downloadIds, downloadId],
@@ -4928,12 +5088,65 @@ async function persistCapture({
         logLine(`FOLDER_FALLBACK #${sequence} ${error.message}`);
       }
     } else {
-      logFileSave('requested', 'png', filename, 'downloads');
+      logFileSave('requested', 'png', name, 'downloads');
       logScreenshotFrame(sequence, title, url, reason, label, 'stored_downloads');
-      const downloadId = await downloadWithHiddenUi({ url: pngDataUrl, filename, saveAs: false });
-      pngDownloadId = downloadId;
+      downloadId = await downloadWithHiddenUi({ url: dataUrl, filename: name, saveAs: false });
       await setState({ downloadIds: [...(await getState()).downloadIds, downloadId] });
     }
+    return { filename: name, downloadId };
+  };
+
+  let filename = savesToSelectedFolder(state)
+    ? `${rolePrefix}${sequenceName}`
+    : `${sessionDownloadDirectory(state)}/${rolePrefix}${sequenceName}`;
+  let pngDownloadId = null;
+  if (settings.savePng) {
+    const written = await writePng(`${rolePrefix}${sequenceName}`, pngDataUrl);
+    filename = written.filename;
+    pngDownloadId = written.downloadId;
+  }
+  pngDataUrl = null;
+
+  // Clean Document: this step's tab viewport, for the Clean copy of the evidence. API steps already
+  // have it (the picture without its table); Screen steps get a second, small image-worker pass.
+  let cleanJpeg = null;
+  let cleanFilename = null;
+  let cleanDownloadId = null;
+  const savesCleanPng = settings.savePng && (role === 'detailedAPI' || role === 'detailedDT');
+  if (role === 'detailedAPI' && apiCleanPngDataUrl && savesCleanPng) {
+    const written = await writePng(`Clean_${sequenceName}`, apiCleanPngDataUrl);
+    cleanFilename = written.filename;
+    cleanDownloadId = written.downloadId;
+  }
+  apiCleanPngDataUrl = null;
+  if (cleanDataUrl && jpeg) {
+    try {
+      const cleanProcessed = await askOffscreen('OFFSCREEN_PROCESS', {
+        dataUrl: cleanDataUrl,
+        titleBar: titleBar ? { title, url } : null,
+        wantPng: savesCleanPng,
+        wantJpeg: true,
+        apiRows: [],
+        jpegQuality,
+        modal: cleanModal,
+        highlight: null,
+        highlightSurface: 'viewport',
+        highlightReference: null,
+        trimBlankMargins: false
+      });
+      cleanJpeg = cleanProcessed?.error ? null : cleanProcessed?.jpeg || null;
+      if (cleanProcessed?.error) logLine(`CLEAN_VIEWPORT_FAILED #${requestSequence} error=${cleanProcessed.error}`);
+      if (savesCleanPng && cleanJpeg && cleanProcessed.pngDataUrl) {
+        const written = await writePng(`Clean_${sequenceName}`, cleanProcessed.pngDataUrl);
+        cleanFilename = written.filename;
+        cleanDownloadId = written.downloadId;
+      }
+    } catch (error) {
+      logLine(`CLEAN_VIEWPORT_FAILED #${requestSequence} error=${error?.message || error}`);
+    }
+    cleanDataUrl = null;
+  } else if (jpeg && mode === 'screen' && !viewportOnly && cleanFlow) {
+    logLine(`CLEAN_VIEWPORT_MISSING #${requestSequence} seq=${sequence}: left out of the Clean Document`);
   }
 
   if (jpeg) {
@@ -4948,10 +5161,18 @@ async function persistCapture({
       actionAt: actionOccurredAt.toISOString(),
       ...(orderAt ? { orderAt: new Date(orderAt).toISOString() } : {}),
       requestSequence,
+      requestEpoch,
+      reason,
+      ...(Number.isFinite(imageLagMs) ? { imageLagMs } : {}),
       apiRows,
       base64: jpeg.base64,
       width: jpeg.width,
-      height: jpeg.height
+      height: jpeg.height,
+      ...(viewportOnly ? { viewportOnly: true } : {}),
+      ...(role ? { role } : {}),
+      ...(cleanJpeg
+        ? { cleanBase64: cleanJpeg.base64, cleanWidth: cleanJpeg.width, cleanHeight: cleanJpeg.height }
+        : {})
     });
   }
 
@@ -4967,9 +5188,15 @@ async function persistCapture({
     actionAt: actionOccurredAt.toISOString(),
     ...(orderAt ? { orderAt: new Date(orderAt).toISOString() } : {}),
     requestSequence,
+    requestEpoch,
+    action: `${reason}${label ? ` "${label}"` : ''}`,
+    ...(Number.isFinite(imageLagMs) ? { imageLagMs } : {}),
     capturedAt: capturedAt.toISOString(),
     filename: settings.savePng ? filename : null,
-    ...(Number.isSafeInteger(pngDownloadId) ? { downloadId: pngDownloadId } : {})
+    ...(Number.isSafeInteger(pngDownloadId) ? { downloadId: pngDownloadId } : {}),
+    ...(role ? { role } : {}),
+    ...(cleanFilename ? { cleanFilename } : {}),
+    ...(Number.isSafeInteger(cleanDownloadId) ? { cleanDownloadId } : {})
   };
 
   // Re-read the list: a screenshot deleted while this capture was being processed must stay deleted.
@@ -4994,7 +5221,7 @@ async function persistCapture({
   }
 
   const next = await setState({
-    sequence,
+    sequence: Math.max(sequence, (await getState()).sequence),
     captures: [...(await getState()).captures, entry].slice(-300),
     lastError: null
   });
@@ -5349,40 +5576,28 @@ function base64ToBytes(base64) {
   return bytes;
 }
 
+// Compares the saved steps with the stored frames the documents are built from and records any
+// disagreement, so a step whose action and screenshot have drifted apart is visible, not silent.
+async function auditStepLedger(state, when) {
+  try {
+    const result = verifyStepLedger(await getFrameIndex(), state.captures);
+    logLine(
+      result.problemCount
+        ? `LEDGER_PROBLEMS ${when} steps=${result.steps} frames=${result.frames} ${result.problems.join('; ')}`
+        : `LEDGER_OK ${when} steps=${result.steps} frames=${result.frames}`
+    );
+    if (result.lateSteps.length) logLine(`LEDGER_LATE_IMAGES ${when} steps=${result.lateSteps.join(',')}`);
+    return result;
+  } catch (error) {
+    logLine(`LEDGER_CHECK_FAILED ${when} error=${error?.message || error}`);
+    return null;
+  }
+}
+
 // Metadata only, in capture-flow order. Reading every screenshot at once is what exhausts memory on
 // long recordings; image data is read one frame at a time by outputPages().
 async function storedFrames() {
-  return (await getFrameIndex()).sort(compareCaptureFlow);
-}
-
-function captureActionMilliseconds(capture) {
-  // A page transition is shown as it looked once it settled, long after the event itself.
-  const milliseconds = Date.parse(capture?.orderAt || capture?.actionAt || '');
-  return Number.isFinite(milliseconds) ? milliseconds : null;
-}
-
-function captureSequence(capture) {
-  const sequence = Number(capture?.sequence);
-  return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : 0;
-}
-
-function captureRequestOrder(capture) {
-  const requestSequence = Number(capture?.requestSequence);
-  return Number.isSafeInteger(requestSequence) && requestSequence > 0 ? requestSequence : null;
-}
-
-function compareCaptureFlow(left, right) {
-  const leftActionAt = captureActionMilliseconds(left);
-  const rightActionAt = captureActionMilliseconds(right);
-  if (leftActionAt !== null && rightActionAt !== null && leftActionAt !== rightActionAt) {
-    return leftActionAt - rightActionAt;
-  }
-  const leftRequestOrder = captureRequestOrder(left);
-  const rightRequestOrder = captureRequestOrder(right);
-  if (leftRequestOrder !== null && rightRequestOrder !== null && leftRequestOrder !== rightRequestOrder) {
-    return leftRequestOrder - rightRequestOrder;
-  }
-  return captureSequence(left) - captureSequence(right);
+  return orderCaptureFlow(await getFrameIndex());
 }
 
 function captureNote(value) {
@@ -5504,6 +5719,7 @@ async function deleteCapturesNow(sessionId, sequences) {
         }
         try {
           await removeFolderFileStrict(directory, capture.filename);
+          if (capture.cleanFilename) await removeFolderFileStrict(directory, capture.cleanFilename);
           removed.push(capture);
         } catch (error) {
           failure = error;
@@ -5511,6 +5727,10 @@ async function deleteCapturesNow(sessionId, sequences) {
         }
       } else {
         if (!(await removeScreenshotDownload(capture))) leftoverFiles.push(capture.filename);
+        if (capture.cleanFilename) {
+          const cleanTarget = { filename: capture.cleanFilename, downloadId: capture.cleanDownloadId };
+          if (!(await removeScreenshotDownload(cleanTarget))) leftoverFiles.push(capture.cleanFilename);
+        }
         removed.push(capture);
       }
     }
@@ -5521,7 +5741,10 @@ async function deleteCapturesNow(sessionId, sequences) {
 
     const removedSequences = new Set(removed.map((capture) => capture.sequence));
     const removedFilenames = removed.map((capture) => capture.filename).filter(Boolean);
-    const removedDownloadIds = new Set(removed.map((capture) => capture.downloadId).filter(Number.isSafeInteger));
+    const removedFiles = [...removedFilenames, ...removed.map((capture) => capture.cleanFilename).filter(Boolean)];
+    const removedDownloadIds = new Set(
+      removed.flatMap((capture) => [capture.downloadId, capture.cleanDownloadId]).filter(Number.isSafeInteger)
+    );
     await deleteFrames(removedSequences);
 
     const latest = await getState();
@@ -5536,7 +5759,7 @@ async function deleteCapturesNow(sessionId, sequences) {
     let next = await setState({
       captures: remaining,
       downloadIds: latest.downloadIds.filter((id) => !removedDownloadIds.has(id)),
-      folderWrittenFiles: latest.folderWrittenFiles.filter((name) => !removedFilenames.includes(name)),
+      folderWrittenFiles: latest.folderWrittenFiles.filter((name) => !removedFiles.includes(name)),
       ...(evidence
         ? { completedEvidence: remaining.length ? { ...evidence, captureCount: remaining.length } : null }
         : {}),
@@ -5586,11 +5809,12 @@ async function deleteCapturesNow(sessionId, sequences) {
   }
 }
 
-async function outputPages(frames) {
+async function outputPages(frames, { clean = false } = {}) {
   const pages = [];
   for (const meta of frames) {
-    const frame = await getFrame(meta.sequence);
-    if (!frame) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
+    const stored = await getFrame(meta.sequence);
+    if (!stored) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
+    const frame = clean ? cleanFrameView(stored) : stored;
     const jpeg = base64ToBytes(frame.base64);
     pages.push({
       title: frame.title,
@@ -5738,17 +5962,31 @@ async function exportOutputsToSelectedFolder(directoryHandle, outputFiles, exclu
   const frames = (await storedFrames()).filter((frame) => !excluded.has(Number(frame.sequence)));
   if (!frames.length) return { error: 'No selected screenshots are available for the selected output.' };
 
-  let pages = await outputPages(frames);
+  const regularFiles = outputFiles.filter((output) => !output.clean);
+  const cleanFiles = outputFiles.filter((output) => output.clean);
+  const cleanFrames = cleanFiles.length ? frames.filter(cleanFrameAvailable) : [];
+  if (cleanFiles.length && !cleanFrames.length) {
+    logLine('CLEAN_DOCUMENT_SKIPPED the selected screenshots have no tab-viewport version');
+  }
   let currentOutput = null;
-  try {
-    for (const [position, output] of outputFiles.entries()) {
-      currentOutput = output;
-      const blob = outputBlob(output.format, pages);
-      // The decoded images are not needed once the last document is built.
-      if (position === outputFiles.length - 1) pages = null;
-      await writeCaptureFolderFile(directoryHandle, output.filename, blob);
-      logFileSave('completed', output.format, output.filename, 'selected-folder');
+  const writeAll = async (files, framesToUse, clean) => {
+    let pages = await outputPages(framesToUse, { clean });
+    try {
+      for (const [position, output] of files.entries()) {
+        currentOutput = output;
+        const blob = outputBlob(output.format, pages);
+        // The decoded images are not needed once the last document of this kind is built.
+        if (position === files.length - 1) pages = null;
+        await writeCaptureFolderFile(directoryHandle, output.filename, blob);
+        logFileSave('completed', output.format, output.filename, 'selected-folder');
+      }
+    } finally {
+      pages = null;
     }
+  };
+  try {
+    if (regularFiles.length) await writeAll(regularFiles, frames, false);
+    if (cleanFiles.length && cleanFrames.length) await writeAll(cleanFiles, cleanFrames, true);
   } catch (error) {
     if (currentOutput) {
       logFileSave('failed', currentOutput.format, currentOutput.filename, 'selected-folder');
@@ -5788,7 +6026,10 @@ async function switchCaptureMode(newMode) {
       ...state.settings,
       captureMode: newMode,
       captureApi: newMode === 'api',
-      devToolsCaptureRequested: newMode === 'screen'
+      devToolsCaptureRequested: newMode === 'screen',
+      ...(CLEAN_DOCUMENT_DEFAULT_MODES.has(newMode) && !state.settings.cleanDocumentOptOut
+        ? { cleanDocument: true }
+        : {})
     }
   });
   await configureApiHooks(next.trackedTabIds, next.settings.captureApi);
@@ -6086,6 +6327,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
 
   const merged = { ...defaultState.settings, ...(await getState()).settings, ...settings };
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  resolveCleanDocumentSetting(merged, settings);
   // DevTools already open when recording starts was weighed in the mode the user chose (the popup
   // preselects Screen); only a DevTools that opens later should trigger an automatic switch.
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
@@ -6171,9 +6413,10 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
 async function restoreFolderFrames(captures) {
   const restoredCaptures = [];
   const skippedFiles = [];
-  for (const { fileHandle, entry } of captures) {
+  for (const { fileHandle, cleanFileHandle, entry } of captures) {
     let dataUrl;
     let processed;
+    let cleanJpeg = null;
     try {
       dataUrl = await imageFileToDataUrl(fileHandle);
       processed = await askOffscreen('OFFSCREEN_PROCESS', {
@@ -6194,6 +6437,24 @@ async function restoreFolderFrames(captures) {
       dataUrl = null;
     }
 
+    // The Clean twin of a Detailed screenshot, loaded after the main one so only one is in memory.
+    if (cleanFileHandle) {
+      try {
+        let cleanUrl = await imageFileToDataUrl(cleanFileHandle);
+        const cleanProcessed = await askOffscreen('OFFSCREEN_PROCESS', {
+          dataUrl: cleanUrl,
+          titleBar: null,
+          wantPng: false,
+          wantJpeg: true,
+          apiRows: []
+        });
+        cleanUrl = null;
+        cleanJpeg = cleanProcessed?.error ? null : cleanProcessed?.jpeg || null;
+      } catch (error) {
+        logLine(`FOLDER_RESTORE_CLEAN_SKIPPED file=${cleanFileHandle.name} error=${error?.message || 'unreadable image'}`);
+      }
+    }
+
     const restoredAt = new Date(entry.actionAt || entry.capturedAt);
     await storeFrame({
       sequence: entry.sequence,
@@ -6205,10 +6466,18 @@ async function restoreFolderFrames(captures) {
       mode: 'folder',
       actionAt: entry.actionAt || entry.capturedAt,
       requestSequence: entry.requestSequence || entry.sequence,
+      ...(entry.requestEpoch ? { requestEpoch: entry.requestEpoch } : {}),
+      ...(entry.orderAt ? { orderAt: entry.orderAt } : {}),
+      ...(entry.reason ? { reason: entry.reason } : {}),
+      ...(Number.isFinite(entry.imageLagMs) ? { imageLagMs: entry.imageLagMs } : {}),
       apiRows: [],
       base64: processed.jpeg.base64,
       width: processed.jpeg.width,
-      height: processed.jpeg.height
+      height: processed.jpeg.height,
+      ...(entry.role ? { role: entry.role } : {}),
+      ...(cleanJpeg
+        ? { cleanBase64: cleanJpeg.base64, cleanWidth: cleanJpeg.width, cleanHeight: cleanJpeg.height }
+        : {})
     });
     restoredCaptures.push({ fileHandle, entry });
   }
@@ -6235,7 +6504,7 @@ async function mergeStoredFolderCaptureMetadata(folder, restored, sourceState) {
 
   const metadataFields = [
     'reason', 'label', 'url', 'title', 'note', 'mode', 'apiCalls',
-    'capturedAt', 'actionAt', 'requestSequence'
+    'capturedAt', 'actionAt', 'requestSequence', 'requestEpoch', 'orderAt'
   ];
   let changed = false;
   const captures = restored.captures.map((capture) => {
@@ -6335,6 +6604,7 @@ async function resumeRecordingFromFolder(tab, settings) {
     savePdf: true
   };
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  resolveCleanDocumentSetting(merged, settings);
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
   merged.captureApi = merged.captureMode === 'api';
   let screenShare = null;
@@ -6486,6 +6756,7 @@ async function continueInterruptedRecording(tab, settings) {
     ...(savesToFolder ? { savePng: true } : {})
   };
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
+  resolveCleanDocumentSetting(merged, settings);
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
   merged.captureApi = merged.captureMode === 'api';
   let screenShare = null;
@@ -6701,7 +6972,9 @@ function evidenceFolderName(directory) {
   return String(directory || '').replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || 'evidence';
 }
 
-async function chooseOutputFiles(requestedFilename, folderName, formats, directoryHandle, downloadDirectory) {
+async function chooseOutputFiles(
+  requestedFilename, folderName, formats, directoryHandle, downloadDirectory, withClean = false
+) {
   const customName = typeof requestedFilename === 'string' && requestedFilename.trim().length > 0;
   const base = customName ? outputFilenameBase(requestedFilename, folderName) : sanitize(folderName, 100);
   const timestamp = fileTimestamp(new Date());
@@ -6709,7 +6982,9 @@ async function chooseOutputFiles(requestedFilename, folderName, formats, directo
     const candidate = customName && index === 0
       ? base
       : versionedEvidenceBase(base, timestamp, customName ? index - 1 : index);
-    const outputFiles = outputFilesFor(candidate, base, formats);
+    const regularFiles = outputFilesFor(candidate, base, formats);
+    // The Clean copy carries the same name behind a prefix, and must not overwrite an older one.
+    const outputFiles = withClean ? [...regularFiles, ...regularFiles.map(cleanOutputFile)] : regularFiles;
     const exists = await Promise.all(outputFiles.map((output) => (
       directoryHandle
         ? folderOutputFileExists(directoryHandle, output.filename)
@@ -6720,14 +6995,27 @@ async function chooseOutputFiles(requestedFilename, folderName, formats, directo
   throw new Error('Could not choose an unused evidence document name.');
 }
 
-async function evidenceOutputFiles(evidence, formats, directoryHandle, requestedFilename) {
+function cleanOutputFile(output) {
+  return { ...output, filename: `${CLEAN_FILENAME_PREFIX}${output.filename}`, clean: true };
+}
+
+// A Clean Document needs at least one tab-viewport screenshot to be worth writing.
+function cleanDocumentWanted(enabled, frames) {
+  if (!enabled) return false;
+  if (frames.some(cleanFrameAvailable)) return true;
+  logLine('CLEAN_DOCUMENT_SKIPPED no tab-viewport screenshots are available');
+  return false;
+}
+
+async function evidenceOutputFiles(evidence, formats, directoryHandle, requestedFilename, withClean = false) {
   const downloadDirectory = evidenceDownloadDirectory(evidence);
   return chooseOutputFiles(
     requestedFilename,
     directoryHandle?.name || evidence.outputFolderName || evidenceFolderName(downloadDirectory),
     formats,
     directoryHandle,
-    downloadDirectory
+    downloadDirectory,
+    withClean
   );
 }
 
@@ -6882,6 +7170,7 @@ async function generateEvidence(requestedOutputFilename, excludedSequences, outp
     return setState({ lastError: 'There is no completed recording available for evidence generation.' });
   }
   const formats = normalizeOutputFormats(outputFormats, state.settings);
+  await auditStepLedger(state, 'evidence');
   if (!hasOutputFormat(formats)) {
     return setState({ lastError: 'Choose PDF, Word, or both before generating evidence.' });
   }
@@ -6924,7 +7213,13 @@ async function generateEvidence(requestedOutputFilename, excludedSequences, outp
     return setState({ lastError: 'The completed screenshots are no longer available for evidence generation.' });
   }
 
-  const outputFiles = await evidenceOutputFiles(evidence, formats, selectedFolder, requestedOutputFilename);
+  const outputFiles = await evidenceOutputFiles(
+    evidence,
+    formats,
+    selectedFolder,
+    requestedOutputFilename,
+    cleanDocumentWanted(Boolean(evidence.cleanDocument), frames)
+  );
   logLine(`EVIDENCE_EXPORT formats=${Object.entries(formats).filter(([, enabled]) => enabled).map(([format]) => format).join(',')} excluded=${excluded.length}`);
 
   // Evidence is generated after the recording ended, when the normal recording-level download
@@ -7069,7 +7364,8 @@ async function stopRecording(
         captureCount: state.captures.length,
         outputFolderName: savedToFolder ? state.outputFolder?.name || null : null,
         downloadDirectory: savedToFolder ? null : sessionDownloadDirectory(state),
-        completedAt: new Date().toISOString()
+        completedAt: new Date().toISOString(),
+        cleanDocument: Boolean(state.settings.cleanDocument)
       }
     : null;
   const deletedFileCount = savedToFolder ? state.folderWrittenFiles.length : state.downloadIds.length;
@@ -7110,7 +7406,8 @@ async function stopRecording(
         selectedFolder?.name || evidenceFolderName(downloadDirectory),
         formats,
         selectedFolder,
-        downloadDirectory
+        downloadDirectory,
+        cleanDocumentWanted(Boolean(state.settings.cleanDocument), await storedFrames())
       );
       const result = selectedFolder
         ? await exportOutputsToSelectedFolder(selectedFolder, outputFiles, excluded)
@@ -7138,7 +7435,7 @@ async function stopRecording(
       logFileSave('requested', 'manifest', manifestFilename, manifestDestination);
       // An in-flight checkpoint must finish first or it could overwrite this final manifest.
       await manifestWriteChain.catch(() => {});
-      const manifestCaptures = [...state.captures].sort(compareCaptureFlow).map(manifestEntry);
+      const manifestCaptures = orderCaptureFlow(state.captures).map(manifestEntry);
       const manifest = {
         sessionId: state.sessionId,
         startedAt: manifestCaptures[0]?.actionAt ?? manifestCaptures[0]?.capturedAt ?? null,
@@ -7149,6 +7446,7 @@ async function stopRecording(
         screenDiagnostics: state.screenDiagnostics,
         screenshotCount: state.captures.length,
         screenshots: manifestCaptures,
+        ledger: await auditStepLedger(state, 'stop'),
         debugLog: await readDebugLog()
       };
       const manifestUrl =
@@ -7182,6 +7480,22 @@ async function stopRecording(
           manifestDestination
         );
         if (typeof revealId !== 'number') revealId = manifestDownloadId;
+        if (manifestCaptures.some((entry) => entry.role)) {
+          try {
+            const actionsBody = { version: 1, sessionId: state.sessionId, actions: actionSequenceRecords(manifestCaptures) };
+            // Wait for it like the manifest: the download UI is restored right after, and a download
+            // still finishing at that moment makes Chrome open its download bubble.
+            const actionsDownloadId = await downloadWithHiddenUi({
+              url: manifestDataUrl(actionsBody),
+              filename: `${sessionDownloadDirectory(state)}/${ACTIONS_FILENAME}`,
+              saveAs: false,
+              conflictAction: 'overwrite'
+            });
+            await waitForDownloadCompletion(actionsDownloadId);
+          } catch (error) {
+            logLine(`ACTIONS_FILE_FAILED downloads error=${error?.message || error}`);
+          }
+        }
       }
     }
   }
@@ -7227,6 +7541,8 @@ async function stopRecording(
     interimOutputError,
     folderWrittenFiles: [],
     folderAccessNeeded: false,
+    // Clean Document only lasts for the flow that enabled it; the evidence keeps the decision.
+    settings: { cleanDocument: false, cleanDocumentOptOut: false },
     lastError:
       lastError ?? (keepFiles ? null : `Deleted ${deletedFileCount} file(s) from this session.`)
   });
@@ -8085,6 +8401,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             await cleanupCaptureResources();
             return setState({
               recording: false,
+              settings: { cleanDocument: false, cleanDocumentOptOut: false },
               folderAccessNeeded: needsFolderReconnect(error),
               lastError: error.message
             });
@@ -8187,7 +8504,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               )
                 ? await switchCaptureMode(captureMode)
                 : state;
-            return setState({ settings: { ...next.settings, ...(state.recording ? rest : message.settings) } });
+            const switchedModeSettings =
+              captureMode && captureMode !== state.settings.captureMode &&
+              CLEAN_DOCUMENT_DEFAULT_MODES.has(captureMode) && !state.settings.cleanDocumentOptOut
+                ? { cleanDocument: true }
+                : {};
+            const optOutSettings = typeof message.settings.cleanDocument === 'boolean'
+              ? { cleanDocumentOptOut: !message.settings.cleanDocument }
+              : {};
+            return setState({
+              settings: {
+                ...next.settings,
+                ...switchedModeSettings,
+                ...(state.recording ? rest : message.settings),
+                ...optOutSettings
+              }
+            });
           });
         sendResponse(await settingsUpdateChain);
         break;
@@ -8216,6 +8548,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             : null;
           await adoptActiveTab(tabId);
           if (capture) await capture;
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'PRE_CLICK_GRAB': {
+        const tabId = sender.tab?.id;
+        const state = await getState();
+        if (
+          state.recording && !state.paused && Number.isSafeInteger(tabId) &&
+          (sender.frameId ?? 0) === 0 && state.trackedTabIds.includes(tabId) &&
+          state.settings.captureOnClick &&
+          (state.settings.captureMode === 'tab' || state.settings.captureMode === 'api')
+        ) {
+          startPreClickGrab(tabId, sender.tab?.windowId);
         }
         sendResponse({ ok: true });
         break;

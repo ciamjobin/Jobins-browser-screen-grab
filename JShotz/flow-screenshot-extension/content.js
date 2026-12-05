@@ -69,6 +69,7 @@ const MODAL_SCROLL_MIN_OVERFLOW = 240;
 
 let lastSent = { key: '', at: 0 };
 let editTimer = 0;
+let pendingEdit = null;
 let selectionTimer = 0;
 let dialogTimer = 0;
 let scrollTimer = 0;
@@ -86,6 +87,7 @@ function resetRecordingSession() {
   clearTimeout(dialogTimer);
   clearTimeout(scrollTimer);
   editTimer = 0;
+  pendingEdit = null;
   selectionTimer = 0;
   dialogTimer = 0;
   scrollTimer = 0;
@@ -238,6 +240,7 @@ function finishSettledCapture(entry) {
 }
 
 function flushSettledCapturesBeforeUnload() {
+  flushPendingEdit();
   for (const entry of [...pendingSettledCaptures]) {
     if (finishSettledCapture(entry)) requestCapture(entry.reason, entry.label, undefined, entry.actionAt);
   }
@@ -315,12 +318,10 @@ async function requestCaptureAfterSettle(reason, label, actionAt) {
 
 // A click is evidence of the control being pressed, so it keeps the screen as it was at the click.
 // It is sent at once - a navigating click can replace or unload the page within a few hundred ms.
-// If a dialog opens instead, the click is withdrawn so the dialog's opening frame replaces it.
+// A click that opens a dialog is still a step of its own: the click is recorded first, then the
+// dialog it opened is recorded when it appears.
 function requestClickCapture(label, actionAt) {
-  requestCapture('click', label, { dialogGrace: true }, actionAt);
-  setTimeout(() => {
-    if (activeModal()) sendRuntimeMessage({ type: 'CANCEL_ACTION', actionAt, label });
-  }, MODAL_OPEN_GRACE_MS);
+  requestCapture('click', label, undefined, actionAt);
 }
 
 // A click that only shows an inline result ("Security code re-sent", a validation error, a toast)
@@ -417,20 +418,47 @@ function requestEditCapture(element, actionAt) {
   const dialog = modalForElement(element);
   if (activeModal() && !dialog) return;
   rememberActionElement(element);
-  // A later click must not move this edit's marker off the field that was edited.
-  const editHighlight = highlightRectOf(element);
+  pendingEdit = { element, dialog, actionAt, inputAt: Date.now() };
   clearTimeout(editTimer);
-  editTimer = setTimeout(() => {
-    const currentDialog = activeModal();
-    if (currentDialog && currentDialog !== dialog) return;
-    const activeDialog = dialog && isVisible(dialog) ? dialog : null;
-    requestCapture(
-      activeDialog ? 'modal-edited' : 'field-edited',
-      describeEditedField(element),
-      { ...(activeDialog ? modalCaptureOptions(activeDialog) : {}), highlight: editHighlight },
-      actionAt
-    );
-  }, 700);
+  editTimer = setTimeout(() => flushPendingEdit(), 700);
+}
+
+// The marker is measured when the picture is requested, not when the field was last typed in, and is
+// left off when the field is no longer on screen: a marker drawn where the field used to be lands on
+// whatever scrolled into its place.
+function onScreenHighlightRectOf(element) {
+  const rect = highlightRectOf(element);
+  if (!rect) return undefined;
+  const viewportWidth = Number(window.innerWidth);
+  const viewportHeight = Number(window.innerHeight);
+  if (viewportWidth > 0 && viewportHeight > 0) {
+    const visibleHeight = Math.min(rect.top + rect.height, viewportHeight) - Math.max(rect.top, 0);
+    const visibleWidth = Math.min(rect.left + rect.width, viewportWidth) - Math.max(rect.left, 0);
+    if (visibleHeight < Math.min(rect.height, 8) || visibleWidth < Math.min(rect.width, 8)) return undefined;
+  }
+  return rect;
+}
+
+// An edit is recorded shortly after typing stops. Anything that moves the focus or the page in that
+// moment records it first, so the picture still shows the field that was edited.
+function flushPendingEdit({ keepScrollGate = false } = {}) {
+  clearTimeout(editTimer);
+  editTimer = 0;
+  const pending = pendingEdit;
+  pendingEdit = null;
+  if (!pending) return;
+  const { element, dialog, actionAt } = pending;
+  const currentDialog = activeModal();
+  if (currentDialog && currentDialog !== dialog) return;
+  const activeDialog = dialog && isVisible(dialog) ? dialog : null;
+  const scrollGate = suppressScrollUntil;
+  requestCapture(
+    activeDialog ? 'modal-edited' : 'field-edited',
+    describeEditedField(element),
+    { ...(activeDialog ? modalCaptureOptions(activeDialog) : {}), highlight: onScreenHighlightRectOf(element) },
+    actionAt
+  );
+  if (keepScrollGate) suppressScrollUntil = scrollGate;
 }
 
 function selectedTextFromActiveElement() {
@@ -620,6 +648,29 @@ function modalCaptureOptions(dialog) {
       compact: !isCookieConsentSurface(dialog) && !hasModalScrollbar(dialog)
     }
   };
+}
+
+function dialogText(dialog) {
+  return String(dialog?.innerText ?? dialog?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+// A modal click is evidence of the control being pressed, so it is recorded as the modal looked at
+// the click. Waiting for the page to settle showed the modal already closed, with the marker over
+// empty space. If the same modal stays open and its content changes (a wizard step, a validation
+// message), that result is recorded afterwards as its own step.
+async function requestModalClickCapture(label, dialog, actionAt) {
+  const textAtClick = dialogText(dialog);
+  requestCapture('modal-click', label, modalCaptureOptions(dialog), actionAt);
+  const deadline = Date.now() + SETTLE_MAX_WAIT_MS;
+  await waitForQuiet(SETTLE_QUIET_MS, SETTLE_MAX_WAIT_MS);
+  while (looksBusy() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  // A different or closed modal is already captured by scanForDialogs() or by the next action.
+  if (activeModal() !== dialog || !isVisible(dialog)) return;
+  const textNow = dialogText(dialog);
+  if (!textNow || textNow === textAtClick) return;
+  requestCapture('message-shown', `${label}: ${textNow}`.slice(0, 120), modalCaptureOptions(dialog), Date.now());
 }
 
 async function requestModalActionAfterSettle(reason, label, sourceDialog, actionAt) {
@@ -816,6 +867,24 @@ window.addEventListener(
   true
 );
 
+// Asks the recorder for a picture of the page the moment a pointer goes down inside a dialog: the
+// click that follows often closes the dialog before a picture requested by the click can be taken.
+let lastPreClickGrabAt = 0;
+
+window.addEventListener(
+  'pointerdown',
+  (event) => {
+    if (!event.isTrusted) return;
+    const target = clickPathElements(event)[0];
+    if (!target || !modalForElement(target)) return;
+    const now = Date.now();
+    if (now - lastPreClickGrabAt < 400) return;
+    lastPreClickGrabAt = now;
+    sendRuntimeMessage({ type: 'PRE_CLICK_GRAB', pageUrl: String(window.location?.href || '') });
+  },
+  { capture: true, passive: true }
+);
+
 // Capture phase so we still see the click even if the handler stops propagation.
 window.addEventListener(
   'click',
@@ -910,7 +979,7 @@ window.addEventListener(
 
     if (dialog) {
       traceClick('modal-click', triggerLabel, trigger);
-      requestModalActionAfterSettle('modal-click', describe(trigger), dialog, actionAt);
+      requestModalClickCapture(describe(trigger), dialog, actionAt);
       return;
     }
 
@@ -937,6 +1006,11 @@ document.addEventListener(
   (event) => {
     reportPageVisualActivity();
     const actionAt = Date.now();
+    // A scroll that follows typing (not one the typing itself caused) moves the field out from under
+    // the picture, so the pending edit is recorded first.
+    if (pendingEdit && actionAt - pendingEdit.inputAt > EDIT_SCROLL_QUIET_MS) {
+      flushPendingEdit({ keepScrollGate: true });
+    }
     const target = event.target;
     const isDocument = target === document || target === document.documentElement || target === document.body;
     const scroller = isDocument ? document.documentElement : target;
@@ -1068,6 +1142,35 @@ window.addEventListener(
 
 document.addEventListener('selectionchange', requestSelectionCapture, true);
 window.addEventListener('select', requestSelectionCapture, true);
+
+// Leaving the field, or moving the page, ends the edit: record it before the screen changes.
+const EDIT_LEAVING_KEYS = new Set(['Tab', 'Enter', 'PageUp', 'PageDown']);
+const EDIT_SCROLL_QUIET_MS = 150;
+
+function flushEditWhenPointerLeaves(event) {
+  if (!pendingEdit) return;
+  const target = event?.target;
+  if (target instanceof Element && (target === pendingEdit.element || pendingEdit.element.contains?.(target))) return;
+  flushPendingEdit();
+}
+
+window.addEventListener('pointerdown', flushEditWhenPointerLeaves, { capture: true, passive: true });
+window.addEventListener('mousedown', flushEditWhenPointerLeaves, { capture: true, passive: true });
+window.addEventListener('wheel', () => flushPendingEdit({ keepScrollGate: true }), { capture: true, passive: true });
+window.addEventListener(
+  'keydown',
+  (event) => {
+    if (pendingEdit && EDIT_LEAVING_KEYS.has(event.key)) flushPendingEdit({ keepScrollGate: event.key !== 'Enter' });
+  },
+  { capture: true, passive: true }
+);
+window.addEventListener(
+  'focusout',
+  (event) => {
+    if (pendingEdit && event.target === pendingEdit.element) flushPendingEdit();
+  },
+  true
+);
 
 // page-hook.js runs in the MAIN world and can only reach the extension through postMessage.
 window.addEventListener('message', (event) => {

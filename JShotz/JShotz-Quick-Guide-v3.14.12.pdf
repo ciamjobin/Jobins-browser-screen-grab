@@ -13,7 +13,7 @@ endobj
 << /Type /Pages /Count 9 /Kids [6 0 R 8 0 R 10 0 R 12 0 R 14 0 R 16 0 R 18 0 R 20 0 R 22 0 R] >>
 endobj
 5 0 obj
-<< /Length 5733 >>
+<< /Length 5759 >>
 stream
 BT /F2 21 Tf 0.38 0 0 rg 1 0 0 1 46 788 Tm (JShotz Quick Guide) Tj ET
 BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 748 Tm (Version 3.14.12) Tj ET
@@ -21,439 +21,443 @@ BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 727 Tm (JShotz records your browsing as 
 BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 713 Tm (document - handy for) Tj ET
 BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 699 Tm (documenting a process, a support case, or a step-by-step walkthrough.) Tj ET
 BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 660 Tm (Getting started) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 629 Tm (- Load JShotz as a browser extension, then click the JShotz icon in your toolbar. Do not) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 615 Tm (open) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 601 Tm (popup.html directly from its folder; it needs the browser extension runtime to record.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 587 Tm (- Choose a Capture source:) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 573 Tm (- Tab viewport only - screenshots of the page you're on.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 559 Tm (- API + Screenshot - same, plus a table of the page's network calls under each shot. JShotz) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 545 Tm (observes page network calls only while this source is selected.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 531 Tm (- Screen / window - share your entire screen or a browser window \(the only option that) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 517 Tm (can show DevTools or other apps\). Visible DevTools changes are buffered immediately and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 503 Tm (processed in order after you open an API request, switch detail tabs, or pause scrolling.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 489 Tm (- Click Start recording. JShotz suggests a timestamped evidence folder name. Keep it or) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 475 Tm (enter) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 461 Tm (your own name, then click Start recording in the folder prompt. New sessions are stored) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 447 Tm (under) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 433 Tm (Downloads/Jshotz/<folder name>/. If that name was used before, choose Reuse existing folder,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 419 Tm (Create a new folder with timestamp appended, or Provide a new unique folder name. This) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 405 Tm (check is silent and does not open the browser's Downloads notification.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 391 Tm (- Use the page normally - screenshots are taken automatically as you click and scroll. Each) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 377 Tm (normal action produces one settled screenshot of the currently visible page area. JShotz) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 363 Tm (keeps) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 349 Tm (the resulting documents in the order you acted, even when a screen waits to render; each) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 335 Tm (frame's title and URL come from the page being captured.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 321 Tm (- To take a break without ending the session, click Pause recording. It becomes) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 307 Tm (Continue recording; continuing keeps the same screenshots, numbering, and session folder.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 293 Tm (- Need a checkpoint without stopping? Click Save checkpoint \(Shift+Ctrl+S\). Enter a file) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 279 Tm (name,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 265 Tm (choose PDF, Word, or both, and JShotz keeps the current recording active. A toast confirms) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 251 Tm (whether the save succeeded or failed.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 237 Tm (- Need a final save without opening the file location? Press Ctrl+S or click Stop recording,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 223 Tm (then choose Yes, keep and Save and stop \(Ctrl+S\). It saves the selected documents, ends) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 209 Tm (the recording, and shows a saved-file toast.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 195 Tm (- Choose Save, stop, and open file location \(Ctrl+Alt+S\) to save the selected documents, end) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 181 Tm (the recording, and reveal the browser-download location.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 167 Tm (- When you are done with the final flow, clear unwanted frames in the Screenshots list, then) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 153 Tm (click Stop recording. The confirmation appears directly under that button: choose Yes,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 139 Tm (keep to choose a custom name and PDF, Word, or both, then select Save and stop \(Ctrl+S\) or) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 125 Tm (Save, stop, and open file location \(Ctrl+Alt+S\). Choose Stop without document to keep the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 111 Tm (captured files and manifest without a document, or No, delete all to discard the session and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 97 Tm (its interim backup. Clicked Stop recording by mistake? Choose Cancel - continue recording) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 83 Tm (\(or press Esc\) to close the prompt and keep capturing.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 69 Tm (- After keeping a stopped session, use Generate evidences to create another PDF, Word) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 629 Tm (For other teams, share only the team-release ZIP. Its browser packages contain minified) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 615 Tm (JavaScript and CSS, runtime assets, and no source maps, tests, or build tools. Keep the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 601 Tm (development repository private. These are browser extensions, not Windows executables;) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 587 Tm (minification reduces readability but does not prevent inspection or reverse engineering.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 566 Tm (- Load JShotz as a browser extension, then click the JShotz icon in your toolbar. Do not) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 552 Tm (open) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 538 Tm (popup.html directly from its folder; it needs the browser extension runtime to record.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 524 Tm (- Choose a Capture source:) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 510 Tm (- Tab viewport only - screenshots of the page you're on.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 496 Tm (- API + Screenshot - same, plus a table of the page's network calls under each shot. JShotz) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 482 Tm (observes page network calls only while this source is selected.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 468 Tm (- Screen / window - share your entire screen or a browser window \(the only option that) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 454 Tm (can show DevTools or other apps\). Visible DevTools changes are buffered immediately and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 440 Tm (processed in order after you open an API request, switch detail tabs, or pause scrolling.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 426 Tm (- Click Start recording. JShotz suggests a timestamped evidence folder name. Keep it or) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 412 Tm (enter) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 398 Tm (your own name, then click Start recording in the folder prompt. New sessions are stored) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 384 Tm (under) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 370 Tm (Downloads/Jshotz/<folder name>/. If that name was used before, choose Reuse existing folder,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 356 Tm (Create a new folder with timestamp appended, or Provide a new unique folder name. This) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 342 Tm (check is silent and does not open the browser's Downloads notification.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 328 Tm (- Use the page normally - screenshots are taken automatically as you click and scroll. Each) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 314 Tm (normal action produces one settled screenshot of the currently visible page area. JShotz) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 300 Tm (keeps) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 286 Tm (the resulting documents in the order you acted, even when a screen waits to render; each) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 272 Tm (frame's title and URL come from the page being captured.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 258 Tm (- To take a break without ending the session, click Pause recording. It becomes) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 244 Tm (Continue recording; continuing keeps the same screenshots, numbering, and session folder.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 230 Tm (- Need a checkpoint without stopping? Click Save checkpoint \(Shift+Ctrl+S\). Enter a file) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 216 Tm (name,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 202 Tm (choose PDF, Word, or both, and JShotz keeps the current recording active. A toast confirms) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 188 Tm (whether the save succeeded or failed.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 174 Tm (- Need a final save without opening the file location? Press Ctrl+S or click Stop recording,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 160 Tm (then choose Yes, keep and Save and stop \(Ctrl+S\). It saves the selected documents, ends) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 146 Tm (the recording, and shows a saved-file toast.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 132 Tm (- Choose Save, stop, and open file location \(Ctrl+Alt+S\) to save the selected documents, end) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 118 Tm (the recording, and reveal the browser-download location.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 104 Tm (- When you are done with the final flow, clear unwanted frames in the Screenshots list, then) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 90 Tm (click Stop recording. The confirmation appears directly under that button: choose Yes,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 76 Tm (keep to choose a custom name and PDF, Word, or both, then select Save and stop \(Ctrl+S\) or) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 62 Tm (Save, stop, and open file location \(Ctrl+Alt+S\). Choose Stop without document to keep the) Tj ET
 endstream
 endobj
 6 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 5 0 R >>
 endobj
 7 0 obj
-<< /Length 5694 >>
+<< /Length 5745 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (document,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (or both from the checked screenshots. Enter a name, choose the formats, and JShotz writes) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (them to) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (the same selected folder or Downloads session folder. If an output document already has that) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (name,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (JShotz appends its creation timestamp instead of replacing it.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 703 Tm (You can change the capture source at any time without stopping the recording.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (Screen / window stays enabled even without a DevTools presence signal. Select it to open) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (the share helper when starting, resuming, or switching modes. Open Chrome DevTools yourself) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (with) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (F12 or Ctrl+Shift+I; Chrome's extension API does not permit JShotz to open it automatically.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (If DevTools was already open when JShotz was reloaded, close and reopen it once for) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (detection.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (Opening DevTools during Tab or API recording offers screen sharing and switches after a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (healthy) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (share is confirmed. A new DevTools opening also preselects Screen while idle.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 549 Tm (Active source shows the mode actually running. API + Screenshot means browser-tab) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (screenshots plus API calls, not DevTools pixels. Pending screen sharing shows Selected) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 521 Tm (source) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (and pauses screen evidence until a healthy share is confirmed. Declining an automatic) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (DevTools) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (share offer does not interrupt Tab/API capture or show a recording error; your explicit mode) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 465 Tm (choice takes precedence over an older offer.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 444 Tm (Click Choose what to share in the screen helper. Focusing/clicking the helper keeps the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (original browser tab as the recording target and does not close the pending selection) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 416 Tm (window.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 402 Tm (After a healthy Screen / window selection, JShotz minimizes its sharing helper so it does) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (not) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (appear in your evidence. Closing the helper or cancelling the share picker during startup) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (clears) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (Starting a new recording and unlocks the controls. Retry with Start new recording, or) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (select Tab/API before starting again. Screen recording starts only after your selection) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 318 Tm (succeeds.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 304 Tm (If the shared source becomes blank, ends, or the helper closes, screen) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 290 Tm (evidence pauses instead of silently substituting Tab viewport pixels. The popup shows Screen) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 276 Tm (evidence is paused: choose Reopen screen sharing and make a fresh healthy selection before) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 262 Tm (capturing more screen evidence. Reset recording safely keeps the screenshots already) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 248 Tm (captured;) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 234 Tm (you can then start a new capture or use Resume capture from folder to continue a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 220 Tm (folder-backed) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 206 Tm (flow. flow-manifest.json is created when the recording starts and refreshed regularly \(after) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 192 Tm (every) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 178 Tm (screenshot in a capture folder; with each interim backup when saving to Downloads\),) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 164 Tm (so a crash keeps the screenshot list and the debug log. The final copy keeps bounded) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 150 Tm (screen-health) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 136 Tm (diagnostics and matching debug-log entries to help investigate a future failure.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 115 Tm (Export diagnostic logs downloads a JSON report under Downloads/Jshotz/diagnostics/.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 101 Tm (JShotz keeps separate logs for the latest 20 sessions, including earlier recordings and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 87 Tm (continued sessions after a crash. They cover recorder activity, saves/recovery/failures,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 73 Tm (recorded-page) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (captured files and manifest without a document, or No, delete all to discard the session and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (its interim backup. Clicked Stop recording by mistake? Choose Cancel - continue recording) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (\(or press Esc\) to close the prompt and keep capturing.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (- After keeping a stopped session, use Generate evidences to create another PDF, Word) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (document,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (or both from the checked screenshots. Enter a name, choose the formats, and JShotz writes) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 710 Tm (them to) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (the same selected folder or Downloads session folder. If an output document already has that) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (name,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (JShotz appends its creation timestamp instead of replacing it.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 647 Tm (You can change the capture source at any time without stopping the recording.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (Screen / window stays enabled even without a DevTools presence signal. Select it to open) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (the share helper when starting, resuming, or switching modes. Open Chrome DevTools yourself) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (with) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (F12 or Ctrl+Shift+I; Chrome's extension API does not permit JShotz to open it automatically.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (If DevTools was already open when JShotz was reloaded, close and reopen it once for) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 556 Tm (detection.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 542 Tm (Opening DevTools during Tab or API recording offers screen sharing and switches after a) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 528 Tm (healthy) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 514 Tm (share is confirmed. A new DevTools opening also preselects Screen while idle.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (Active source shows the mode actually running. API + Screenshot means browser-tab) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (screenshots plus API calls, not DevTools pixels. Pending screen sharing shows Selected) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 465 Tm (source) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 451 Tm (and pauses screen evidence until a healthy share is confirmed. Declining an automatic) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 437 Tm (DevTools) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 423 Tm (share offer does not interrupt Tab/API capture or show a recording error; your explicit mode) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 409 Tm (choice takes precedence over an older offer.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (Click Choose what to share in the screen helper. Focusing/clicking the helper keeps the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (original browser tab as the recording target and does not close the pending selection) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (window.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (After a healthy Screen / window selection, JShotz minimizes its sharing helper so it does) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (not) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 318 Tm (appear in your evidence. Closing the helper or cancelling the share picker during startup) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 304 Tm (clears) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 290 Tm (Starting a new recording and unlocks the controls. Retry with Start new recording, or) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 276 Tm (select Tab/API before starting again. Screen recording starts only after your selection) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 262 Tm (succeeds.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 248 Tm (If the shared source becomes blank, ends, or the helper closes, screen) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 234 Tm (evidence pauses instead of silently substituting Tab viewport pixels. The popup shows Screen) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 220 Tm (evidence is paused: choose Reopen screen sharing and make a fresh healthy selection before) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 206 Tm (capturing more screen evidence. Reset recording safely keeps the screenshots already) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 192 Tm (captured;) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 178 Tm (you can then start a new capture or use Resume capture from folder to continue a) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 164 Tm (folder-backed) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 150 Tm (flow. flow-manifest.json is created when the recording starts and refreshed regularly \(after) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 136 Tm (every) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 122 Tm (screenshot in a capture folder; with each interim backup when saving to Downloads\),) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 108 Tm (so a crash keeps the screenshot list and the debug log. The final copy keeps bounded) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 94 Tm (screen-health) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 80 Tm (diagnostics and matching debug-log entries to help investigate a future failure.) Tj ET
 endstream
 endobj
 8 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 7 0 R >>
 endobj
 9 0 obj
-<< /Length 5523 >>
+<< /Length 5600 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (uncaught exceptions/rejections/resource failures, and browser network/navigation/tab) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (lifecycle events.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (They also record clipboard/image-processing phases, sizes/timings, and JShotz download) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (completion/interruption and browser-exposed security-status changes. A persistent) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (last-operation) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (checkpoint and previous-worker timeline help identify work in progress at a crash. Image) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 710 Tm (contents,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (clipboard text and data/Blob URLs are not logged; frequent download progress events are) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (excluded.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (Storage failures appear as a popup warning. Messages are bounded and common secrets are) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (redacted) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (on a best-effort basis, but logs may still contain application data: review before sharing.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (Console-only warnings/errors remain in the website's DevTools console; JShotz does not wrap) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (console) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (methods or attribute website warnings to the extension. Browser-process crash dumps are not) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (accessible to the extension. Error bursts above) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (100 events/second are explicitly marked and suppressed to keep recording responsive.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 556 Tm (These logs correlate activity with a crash; native Chrome failures still require the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 542 Tm (matching) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 528 Tm (browser crash report/dump to establish the underlying cause.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (While recording, the popup shows an estimated memory pressure and screen-buffer usage. It) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (reports) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (JavaScript heap headroom when the browser exposes it and adjusts speculative screen) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 465 Tm (prebuffering) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 451 Tm (under pressure. Browser APIs do not reliably expose free physical system RAM.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (JShotz updates one JShotz-interim.pdf after screenshot 5 and every five screenshots after) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 416 Tm (that.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 402 Tm (It overwrites that same file in the selected capture folder or in the session's Downloads) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (folder,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (so it does not create a new backup file for every checkpoint. A successful final PDF or Word) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (save) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (removes the interim PDF. Stop without document, a browser crash, or an accidental browser) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (close) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 318 Tm (keeps the latest interim PDF available.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 297 Tm (If the browser restarts during an active recording, JShotz ends that recording safely) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 283 Tm (instead of) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 269 Tm (binding it to whichever tab is currently open. The popup reports the interruption, retains) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (stored screenshots, and offers Generate evidences. The Capture folder: line shows the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 227 Tm (original destination, which JShotz saved when the recording started. Click Continue) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 213 Tm (recording to) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 199 Tm (resume the same session there with the next screenshot number. Downloads recordings continue) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 185 Tm (in) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 171 Tm (the same Downloads/Jshotz/<session> folder without a picker. Selected-folder recordings) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 157 Tm (accept only) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 143 Tm (the original folder, so choose that folder again if the browser asks. Start a new recording) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 129 Tm (for a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 115 Tm (new flow.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 94 Tm (To continue a folder-backed flow after a browser or extension crash, use Resume capture from) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 80 Tm (folder, choose that folder, then click Start recording. JShotz loads that folder's) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 66 Tm (screenshots,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (Export diagnostic logs downloads a JSON report under Downloads/Jshotz/diagnostics/.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (JShotz keeps separate logs for the latest 20 sessions, including earlier recordings and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (continued sessions after a crash. They cover recorder activity, saves/recovery/failures,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (recorded-page) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (uncaught exceptions/rejections/resource failures, and browser network/navigation/tab) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (lifecycle events.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 710 Tm (They also record clipboard/image-processing phases, sizes/timings, and JShotz download) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (completion/interruption and browser-exposed security-status changes. A persistent) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (last-operation) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (checkpoint and previous-worker timeline help identify work in progress at a crash. Image) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (contents,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (clipboard text and data/Blob URLs are not logged; frequent download progress events are) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (excluded.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (Storage failures appear as a popup warning. Messages are bounded and common secrets are) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (redacted) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (on a best-effort basis, but logs may still contain application data: review before sharing.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (Console-only warnings/errors remain in the website's DevTools console; JShotz does not wrap) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 556 Tm (console) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 542 Tm (methods or attribute website warnings to the extension. Browser-process crash dumps are not) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 528 Tm (accessible to the extension. Error bursts above) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 514 Tm (100 events/second are explicitly marked and suppressed to keep recording responsive.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 500 Tm (These logs correlate activity with a crash; native Chrome failures still require the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 486 Tm (matching) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 472 Tm (browser crash report/dump to establish the underlying cause.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 451 Tm (While recording, the popup shows an estimated memory pressure and screen-buffer usage. It) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 437 Tm (reports) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 423 Tm (JavaScript heap headroom when the browser exposes it and adjusts speculative screen) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 409 Tm (prebuffering) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 395 Tm (under pressure. Browser APIs do not reliably expose free physical system RAM.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (JShotz updates one JShotz-interim.pdf after screenshot 5 and every five screenshots after) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (that.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (It overwrites that same file in the selected capture folder or in the session's Downloads) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (folder,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 318 Tm (so it does not create a new backup file for every checkpoint. A successful final PDF or Word) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 304 Tm (save) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 290 Tm (removes the interim PDF. Stop without document, a browser crash, or an accidental browser) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 276 Tm (close) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 262 Tm (keeps the latest interim PDF available.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (If the browser restarts during an active recording, JShotz ends that recording safely) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 227 Tm (instead of) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 213 Tm (binding it to whichever tab is currently open. The popup reports the interruption, retains) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 199 Tm (the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 185 Tm (stored screenshots, and offers Generate evidences. The Capture folder: line shows the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 171 Tm (original destination, which JShotz saved when the recording started. Click Continue) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 157 Tm (recording to) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 143 Tm (resume the same session there with the next screenshot number. Downloads recordings continue) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 129 Tm (in) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 115 Tm (the same Downloads/Jshotz/<session> folder without a picker. Selected-folder recordings) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 101 Tm (accept only) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 87 Tm (the original folder, so choose that folder again if the browser asks. Start a new recording) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 73 Tm (for a) Tj ET
 endstream
 endobj
 10 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 9 0 R >>
 endobj
 11 0 obj
-<< /Length 5202 >>
+<< /Length 5206 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (starts at the next number, and includes the old and new screenshots in its checkpoint and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (final) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (documents. If the selected folder has no previous PNG or JPEG screenshots, Start recording) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (creates a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (new recording there and writes the current flow to it.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 717 Tm (If Chrome no longer grants write access to that selected folder, recording still continues) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 703 Tm (and new) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 689 Tm (screenshots go to the normal Downloads session folder. Use Reconnect capture folder when you) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 675 Tm (want later screenshots and final documents to write directly to the original folder again.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 661 Tm (Reconnecting an empty selected folder is supported and confirms that the current flow will) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 647 Tm (be) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 633 Tm (captured there.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (If Chrome says JShotz needs access after a redirect, open the JShotz popup on the current) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (page and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (continue recording. For flows that move between websites, set JShotz Site access to On all) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (sites in Chrome's extension details.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 531 Tm (Updating the extension) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 500 Tm (Unzip the new JShotz package, load the folder containing manifest.json from) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 486 Tm (chrome://extensions or edge://extensions, and make sure only one JShotz copy is enabled.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 472 Tm (Then close and reopen any browser tab that was already open during the update before) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 458 Tm (recording.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 444 Tm (Chrome may retain an Extension context invalidated error for an old page script; delete that) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (error card after reopening the tab.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 391 Tm (Capturing a screenshot manually) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 360 Tm (| To do this | Do this |) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 348 Tm (| --- | --- |) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 336 Tm (| Capture an instant screenshot | Press Alt+Shift+K, or click Instant screenshot |) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 324 Tm (| Capture the whole page | Press Alt+Shift+J, or click Capture whole page |) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 312 Tm (| Capture the shared screen | When screen sharing is live, click Capture shared screen,) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 300 Tm (or press Alt+Shift+D. DevTools is included if it is visible. |) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 288 Tm (| Add a screenshot from another application | Copy the image \(for example, Win+Shift+S\),) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 276 Tm (return to the recording tab, and click Clipboard screenshot in JShotz. |) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 257 Tm (Clipboard screenshots are inserted into the running flow under Relevant Screenshots from) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 243 Tm (Clipboard and included in PDF/Word evidence unless deselected. Recording must be active and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 229 Tm (not paused. Allow clipboard access if prompted; updating the extension may require approval) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 215 Tm (of) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 201 Tm (the new clipboard-read permission. The clipboard is read only when you click the button.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 180 Tm (In Screen / window mode, JShotz also captures settled visual changes in DevTools) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 166 Tm (automatically.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 152 Tm (This covers opening each API request, switching among Headers, Payload, and Response, and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 138 Tm (scrolling) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 124 Tm (those panels. Up to 10 frames are buffered before document processing, with a lower limit) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 110 Tm (under) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 96 Tm (memory pressure, so quick follow-up actions are retained. When stopping with documents, wait) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 82 Tm (for) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 68 Tm (The document is being created. Please wait...; JShotz drains accepted frames into the final) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (new flow.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 773 Tm (To continue a folder-backed flow after a browser or extension crash, use Resume capture from) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 759 Tm (folder, choose that folder, then click Start recording. JShotz loads that folder's) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 745 Tm (screenshots,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 731 Tm (starts at the next number, and includes the old and new screenshots in its checkpoint and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 717 Tm (final) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 703 Tm (documents. If the selected folder has no previous PNG or JPEG screenshots, Start recording) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 689 Tm (creates a) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 675 Tm (new recording there and writes the current flow to it.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (If Chrome no longer grants write access to that selected folder, recording still continues) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (and new) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (screenshots go to the normal Downloads session folder. Use Reconnect capture folder when you) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (want later screenshots and final documents to write directly to the original folder again.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (Reconnecting an empty selected folder is supported and confirms that the current flow will) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (be) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (captured there.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 549 Tm (If Chrome says JShotz needs access after a redirect, open the JShotz popup on the current) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (page and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 521 Tm (continue recording. For flows that move between websites, set JShotz Site access to On all) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (sites in Chrome's extension details.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 468 Tm (Updating the extension) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 437 Tm (Unzip the new JShotz package, load the folder containing manifest.json from) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 423 Tm (chrome://extensions or edge://extensions, and make sure only one JShotz copy is enabled.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 409 Tm (Then close and reopen any browser tab that was already open during the update before) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 395 Tm (recording.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 381 Tm (Chrome may retain an Extension context invalidated error for an old page script; delete that) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 367 Tm (error card after reopening the tab.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 328 Tm (Capturing a screenshot manually) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 297 Tm (| To do this | Do this |) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 285 Tm (| --- | --- |) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 273 Tm (| Capture an instant screenshot | Press Alt+Shift+K, or click Instant screenshot |) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 261 Tm (| Capture the whole page | Press Alt+Shift+J, or click Capture whole page |) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 249 Tm (| Capture the shared screen | When screen sharing is live, click Capture shared screen,) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 237 Tm (or press Alt+Shift+D. DevTools is included if it is visible. |) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 225 Tm (| Add a screenshot from another application | Copy the image \(for example, Win+Shift+S\),) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 213 Tm (return to the recording tab, and click Clipboard screenshot in JShotz. |) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 194 Tm (Clipboard screenshots are inserted into the running flow under Relevant Screenshots from) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 180 Tm (Clipboard and included in PDF/Word evidence unless deselected. Recording must be active and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 166 Tm (not paused. Allow clipboard access if prompted; updating the extension may require approval) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 152 Tm (of) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 138 Tm (the new clipboard-read permission. The clipboard is read only when you click the button.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 117 Tm (In Screen / window mode, JShotz also captures settled visual changes in DevTools) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 103 Tm (automatically.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 89 Tm (This covers opening each API request, switching among Headers, Payload, and Response, and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 75 Tm (scrolling) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 61 Tm (those panels. Up to 10 frames are buffered before document processing, with a lower limit) Tj ET
 endstream
 endobj
 12 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 11 0 R >>
 endobj
 13 0 obj
-<< /Length 4514 >>
+<< /Length 4518 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (list) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (before creating PDF or Word output.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (JShotz drains accepted frames into the final list before creating PDF or Word output.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 727 Tm (Getting the whole page in one shot) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (Turn on "Whole-page shots for manual captures" in settings. Alt+Shift+J and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (Capture whole page capture the entire scrollable document when direct Chromium capture is) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (available.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (Automatic clicks, scrolling, field edits, and navigation always save one normal screenshot) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (of the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (currently visible page area, including narrow responsive layouts and Chrome DevTools Device) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (Mode.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 591 Tm (Very long direct captures are saved as adjacent, numbered parts instead of one oversized) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 577 Tm (image. The) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 563 Tm (parts remain in order when you export a document. A progress bar appears in the popup and on) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 549 Tm (the page) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (while a direct whole-page capture is running, then disappears when it finishes.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 514 Tm (If direct whole-page capture is unavailable, including in Chrome DevTools Device Mode,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 500 Tm (Firefox, or) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 486 Tm (when another debugger is attached, JShotz saves one visible screenshot instead. It does not) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 472 Tm (scroll the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 458 Tm (document or an inner page pane to build a capture. Instant screenshot captures the current) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 444 Tm (visible) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (browser frame. Capture Screen + DevTools captures the retained shared-screen frame.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 409 Tm (For ordinary direct captures, Chrome may show a "started debugging this browser" banner for) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 395 Tm (a moment.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 356 Tm (Saving documents while you continue) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 325 Tm (Click Save checkpoint \(Shift+Ctrl+S\) at any point to open a compact save dialog. Enter the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 311 Tm (custom) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 297 Tm (base name, select PDF, Word, or both, and save a checkpoint without stopping the recording.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 283 Tm (The) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 269 Tm (current screenshots, numbering, and output selection remain available for later work. A) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (toast) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (reports the save result.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 220 Tm (The checkpoint document is written alongside the active session's other output. The) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 206 Tm (Preselect) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 192 Tm (PDF in output dialogs option controls the initial format choice; each dialog always lets you) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 178 Tm (choose PDF, Word, or both.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 153 Tm (Modal windows) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 122 Tm (JShotz captures a modal once when it opens. While a fixed modal is visible, scrolling the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 108 Tm (page) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 94 Tm (behind it does not create screenshots. A large modal with a real scrollable body is captured) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 80 Tm (when) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 66 Tm (you scroll substantially inside it; small modal scroll areas are ignored. Modal buttons,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (under) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (memory pressure, so quick follow-up actions are retained. When stopping with documents, wait) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (for) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (The document is being created. Please wait...; JShotz drains accepted frames into the final) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (list) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (before creating PDF or Word output.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 710 Tm (JShotz drains accepted frames into the final list before creating PDF or Word output.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 671 Tm (Getting the whole page in one shot) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (Turn on "Whole-page shots for manual captures" in settings. Alt+Shift+J and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (Capture whole page capture the entire scrollable document when direct Chromium capture is) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (available.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (Automatic clicks, scrolling, field edits, and navigation always save one normal screenshot) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (of the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (currently visible page area, including narrow responsive layouts and Chrome DevTools Device) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 556 Tm (Mode.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (Very long direct captures are saved as adjacent, numbered parts instead of one oversized) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 521 Tm (image. The) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (parts remain in order when you export a document. A progress bar appears in the popup and on) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (the page) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (while a direct whole-page capture is running, then disappears when it finishes.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 458 Tm (If direct whole-page capture is unavailable, including in Chrome DevTools Device Mode,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 444 Tm (Firefox, or) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (when another debugger is attached, JShotz saves one visible screenshot instead. It does not) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 416 Tm (scroll the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 402 Tm (document or an inner page pane to build a capture. Instant screenshot captures the current) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (visible) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (browser frame. Capture Screen + DevTools captures the retained shared-screen frame.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 353 Tm (For ordinary direct captures, Chrome may show a "started debugging this browser" banner for) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 339 Tm (a moment.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 300 Tm (Saving documents while you continue) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 269 Tm (Click Save checkpoint \(Shift+Ctrl+S\) at any point to open a compact save dialog. Enter the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (custom) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (base name, select PDF, Word, or both, and save a checkpoint without stopping the recording.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 227 Tm (The) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 213 Tm (current screenshots, numbering, and output selection remain available for later work. A) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 199 Tm (toast) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 185 Tm (reports the save result.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 164 Tm (The checkpoint document is written alongside the active session's other output. The) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 150 Tm (Preselect) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 136 Tm (PDF in output dialogs option controls the initial format choice; each dialog always lets you) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 122 Tm (choose PDF, Word, or both.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 97 Tm (Modal windows) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 66 Tm (JShotz captures a modal once when it opens. While a fixed modal is visible, scrolling the) Tj ET
 endstream
 endobj
 14 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 13 0 R >>
 endobj
 15 0 obj
-<< /Length 4715 >>
+<< /Length 4834 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (edits,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (and selected values create one settled screenshot each. Non-scrollable modals are exported) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (as a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (compact modal-only image instead of a full-page duplicate. Cookie-consent banners and other) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (wide) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (in-page consent overlays stay in the full viewport capture with the page behind them.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 685 Tm (Choose output screenshots and add notes) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (Every captured screenshot starts selected for document output. Before a checkpoint, final) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (export, or) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (post-stop evidence generation:) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 605 Tm (- Clear the checkbox beside any screenshot you do not want in the document.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 591 Tm (- Use Select all to include every screenshot again.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 577 Tm (- Use Show older screenshots when the recording has more than 50 captures.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 563 Tm (- Enter an optional note of up to 50 characters under a screenshot. A saved note appears) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 549 Tm (after) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (that screenshot's heading in brackets in PDF and Word output.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 514 Tm (Your selection remains with the active or most recently kept recording when the popup) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 500 Tm (closes. Only) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 486 Tm (selected screenshots appear in checkpoint, final, and evidence documents. Evidence) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 472 Tm (generation remains) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 458 Tm (available until you start a new recording.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 419 Tm (Resume an interrupted capture) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (- Open the page where you want to continue the flow.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (- Click Resume capture from folder in the popup.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (- Choose that folder in the native folder dialog and allow read/write access.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (- Click Start recording. JShotz refreshes the Screenshots list with the earlier files and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (captures the current page as the next screenshot.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 311 Tm (When the selected folder has no previous PNG or JPEG screenshots, JShotz treats it as the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 297 Tm (current) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 283 Tm (flow's output folder instead. Start recording begins a new recording there and confirms that) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 269 Tm (captures) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (are being written to the selected folder. Without selecting a resume folder, Start recording) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (always) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 227 Tm (creates a fresh session and Downloads folder after a stop or browser restart.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 206 Tm (New PNG files, checkpoint and final PDF/Word documents, and the refreshed flow-manifest.json) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 192 Tm (are written) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 178 Tm (to that same selected folder. No browser tab is opened for this action. It is available in) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 164 Tm (Chrome) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 150 Tm (and Edge; Firefox can record normally but cannot write directly into an arbitrary existing) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 136 Tm (folder.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 122 Tm (If Chrome or Edge asks for folder access again while an active folder-backed recording) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 108 Tm (remains open,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 94 Tm (the button becomes Reconnect capture folder. After a browser restart, choose Resume capture) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 80 Tm (from folder instead.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (page) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (behind it does not create screenshots. A large modal with a real scrollable body is captured) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (when) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (you scroll substantially inside it; small modal scroll areas are ignored. Modal buttons,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (edits,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 724 Tm (and selected values create one settled screenshot each. Non-scrollable modals are exported) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 710 Tm (as a) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (compact modal-only image instead of a full-page duplicate. Cookie-consent banners and other) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (wide) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (in-page consent overlays stay in the full viewport capture with the page behind them.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 629 Tm (Choose output screenshots and add notes) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (Every captured screenshot starts selected for document output. Before a checkpoint, final) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (export, or) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (post-stop evidence generation:) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 549 Tm (- Clear the checkbox beside any screenshot you do not want in the document.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 535 Tm (- Use Select all to include every screenshot again.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 521 Tm (- Use Show older screenshots when the recording has more than 50 captures.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (- Enter an optional note of up to 50 characters under a screenshot. A saved note appears) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (after) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (that screenshot's heading in brackets in PDF and Word output.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 458 Tm (Your selection remains with the active or most recently kept recording when the popup) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 444 Tm (closes. Only) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 430 Tm (selected screenshots appear in checkpoint, final, and evidence documents. Evidence) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 416 Tm (generation remains) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 402 Tm (available until you start a new recording.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 363 Tm (Resume an interrupted capture) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (- Open the page where you want to continue the flow.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 318 Tm (- Click Resume capture from folder in the popup.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 304 Tm (- Choose that folder in the native folder dialog and allow read/write access.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 290 Tm (- Click Start recording. JShotz refreshes the Screenshots list with the earlier files and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 276 Tm (captures the current page as the next screenshot.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (When the selected folder has no previous PNG or JPEG screenshots, JShotz treats it as the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 241 Tm (current) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 227 Tm (flow's output folder instead. Start recording begins a new recording there and confirms that) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 213 Tm (captures) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 199 Tm (are being written to the selected folder. Without selecting a resume folder, Start recording) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 185 Tm (always) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 171 Tm (creates a fresh session and Downloads folder after a stop or browser restart.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 150 Tm (New PNG files, checkpoint and final PDF/Word documents, and the refreshed flow-manifest.json) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 136 Tm (are written) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 122 Tm (to that same selected folder. No browser tab is opened for this action. It is available in) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 108 Tm (Chrome) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 94 Tm (and Edge; Firefox can record normally but cannot write directly into an arbitrary existing) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 80 Tm (folder.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 66 Tm (If Chrome or Edge asks for folder access again while an active folder-backed recording) Tj ET
 endstream
 endobj
 16 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 15 0 R >>
 endobj
 17 0 obj
-<< /Length 5576 >>
+<< /Length 5317 >>
 stream
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 794 Tm (Shortcuts and common fixes) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 763 Tm (- Alt+Shift+J: capture the whole page while the page has focus.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 749 Tm (- Alt+Shift+K: capture an instant screenshot of the current browser view.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 735 Tm (- Alt+Shift+D: capture the retained shared-screen source, including DevTools when visible.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 721 Tm (It is) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 707 Tm (available while screen sharing remains live; normal flow capture may stay in Tab or API) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 693 Tm (mode.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 679 Tm (- Shift+Ctrl+S: open the checkpoint save dialog and keep recording after it is saved.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 665 Tm (- Ctrl+S: open the final save dialog, save the chosen output, and stop recording without) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 651 Tm (opening) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 637 Tm (the file location.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 623 Tm (- Ctrl+Alt+S: open the final save dialog, save the chosen output, stop recording, and open) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 609 Tm (its) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 595 Tm (browser-download location.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 574 Tm (You can change extension shortcuts at chrome://extensions/shortcuts or the Firefox) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 560 Tm (equivalent.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 546 Tm (If a page was open while JShotz was installed, reloaded, or updated, refresh that page) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 532 Tm (before) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 518 Tm (recording. Browser internal pages and the extension store cannot be recorded because) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 504 Tm (browsers) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 490 Tm (protect them from extensions.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 469 Tm (When DevTools is detected, the popup preselects Screen / window \(DevTools + taskbar\).) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 455 Tm (Opening DevTools during a recording offers the share helper; once you share the screen) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 441 Tm (JShotz switches to Screen + DevTools, and keeps capturing in the original Tab or API mode) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 427 Tm (until then. Closing a detected DevTools session switches back to Tab viewport and keeps) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 413 Tm (capturing; a healthy share is kept for when DevTools reopens. No DevTools signal by itself) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 399 Tm (does not revert a manually selected Screen mode.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 378 Tm (Every screenshot in the Screenshots list starts checked. Clear the checkbox beside any frame) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 364 Tm (you do not want in output. Select all is checked while every frame is included and clears) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 350 Tm (when any individual frame is removed. The choice remains for the current recording if the) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 336 Tm (popup) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 322 Tm (closes and is reopened.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 301 Tm (To remove screenshots for good, check them and click Delete \(left of Select all; enabled) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 287 Tm (only while something is checked\) and confirm. The images, stored frames, interim PDF and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 273 Tm (flow-manifest.json entries are removed together, so documents never show a mismatched) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 259 Tm (heading) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 245 Tm (and screen. This works while recording and after a stop, until you start a new recording.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 224 Tm (The popup shows a Capture folder: line naming the folder in use or remembered from an) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 210 Tm (earlier session. Use Choose a different folder to change it, or Detach folder to forget it;) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 196 Tm (a fresh Downloads recording also forgets an old folder, so nothing is reattached by) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 182 Tm (surprise.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 168 Tm (Downloads recordings show Downloads/Jshotz/<custom-session-name>, not None, immediately) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 154 Tm (after) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 140 Tm (starting, while paused, and after reopening the popup. The saved destination remains visible) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 126 Tm (for) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 112 Tm (finished evidence. A permission-recovery hint names any temporary Downloads destination.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 98 Tm (Long folder paths wrap onto multiple lines so the full destination stays visible.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 77 Tm (After resuming a folder, the same selection list contains the earlier and newly captured) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 63 Tm (screenshots.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (remains open,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (the button becomes Reconnect capture folder. After a browser restart, choose Resume capture) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (from folder instead.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 727 Tm (Shortcuts and common fixes) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (- Alt+Shift+J: capture the whole page while the page has focus.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 682 Tm (- Alt+Shift+K: capture an instant screenshot of the current browser view.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (- Alt+Shift+D: capture the retained shared-screen source, including DevTools when visible.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (It is) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 640 Tm (available while screen sharing remains live; normal flow capture may stay in Tab or API) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 626 Tm (mode.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 612 Tm (- Shift+Ctrl+S: open the checkpoint save dialog and keep recording after it is saved.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 598 Tm (- Ctrl+S: open the final save dialog, save the chosen output, and stop recording without) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 584 Tm (opening) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 570 Tm (the file location.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 556 Tm (- Ctrl+Alt+S: open the final save dialog, save the chosen output, stop recording, and open) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 542 Tm (its) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 528 Tm (browser-download location.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 507 Tm (You can change extension shortcuts at chrome://extensions/shortcuts or the Firefox) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 493 Tm (equivalent.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 479 Tm (If a page was open while JShotz was installed, reloaded, or updated, refresh that page) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 465 Tm (before) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 451 Tm (recording. Browser internal pages and the extension store cannot be recorded because) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 437 Tm (browsers) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 423 Tm (protect them from extensions.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 402 Tm (When DevTools is detected, the popup preselects Screen / window \(DevTools + taskbar\).) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 388 Tm (Opening DevTools during a recording offers the share helper; once you share the screen) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 374 Tm (JShotz switches to Screen + DevTools, and keeps capturing in the original Tab or API mode) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 360 Tm (until then. Closing a detected DevTools session switches back to Tab viewport and keeps) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 346 Tm (capturing; a healthy share is kept for when DevTools reopens. No DevTools signal by itself) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 332 Tm (does not revert a manually selected Screen mode.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 311 Tm (Every screenshot in the Screenshots list starts checked. Clear the checkbox beside any frame) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 297 Tm (you do not want in output. Select all is checked while every frame is included and clears) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 283 Tm (when any individual frame is removed. The choice remains for the current recording if the) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 269 Tm (popup) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 255 Tm (closes and is reopened.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 234 Tm (To remove screenshots for good, check them and click Delete \(left of Select all; enabled) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 220 Tm (only while something is checked\) and confirm. The images, stored frames, interim PDF and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 206 Tm (flow-manifest.json entries are removed together, so documents never show a mismatched) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 192 Tm (heading) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 178 Tm (and screen. This works while recording and after a stop, until you start a new recording.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 157 Tm (The popup shows a Capture folder: line naming the folder in use or remembered from an) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 143 Tm (earlier session. Use Choose a different folder to change it, or Detach folder to forget it;) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 129 Tm (a fresh Downloads recording also forgets an old folder, so nothing is reattached by) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 115 Tm (surprise.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 101 Tm (Downloads recordings show Downloads/Jshotz/<custom-session-name>, not None, immediately) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 87 Tm (after) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 73 Tm (starting, while paused, and after reopening the popup. The saved destination remains visible) Tj ET
 endstream
 endobj
 18 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 17 0 R >>
 endobj
 19 0 obj
-<< /Length 4648 >>
+<< /Length 4641 >>
 stream
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (Only checked screenshots are included in checkpoint and final documents. Notes entered under) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (a) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (screenshot are retained in the active recording and written as [note] after its heading.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 727 Tm (Where do my files go?) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 696 Tm (Everything is saved under your Downloads folder:) Tj ET
-BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 670 Tm (Downloads/Jshotz/JShotz<date-time>/) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 646 Tm (JShotz prompts for this session-folder name before recording and pre-fills the timestamped) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 632 Tm (standard.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 618 Tm (You can replace it with an evidence name that suits the flow.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 597 Tm (This includes your screenshots, selected PDF and/or Word documents, evidence documents, and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 583 Tm (a technical) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 569 Tm (debugLog inside flow-manifest.json for troubleshooting. The log is stored in the extension) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 555 Tm (background while you record, so it never interrupts a recording with a separate download) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 541 Tm (prompt.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 520 Tm (In every save dialog, Evidence folder is greyed out and read-only. The separate File name) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 506 Tm (field is editable and defaults to <evidence-folder><date-time>. Keep the default or enter) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 492 Tm (your) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 478 Tm (own base name; PDF and Word use the same name with .pdf and .docx extensions.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 457 Tm (Evidence output uses the same folder as the stopped recording. If a selected evidence) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 443 Tm (filename already) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 429 Tm (exists in either requested format, JShotz appends the same <date-time> suffix to both) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 415 Tm (document) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 401 Tm (names instead of replacing existing files.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 380 Tm (Purview labeling: JShotz does not apply the organization's Internal sensitivity label.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 366 Tm (Existing Word metadata saying Internal is not a Purview label. Apply the genuine label to) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 352 Tm (both) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 338 Tm (documents using an approved organizational labeling tool before sharing. Automatic labeling) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 324 Tm (needs) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 310 Tm (an IT-approved native MIP SDK integration, tenant label policy/ID, appropriate licensing,) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 296 Tm (and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 282 Tm (Microsoft Entra app permissions and sign-in; see the user guide for prerequisites.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 268 Tm (If Word asks you to label before editing, select Internal, click Apply, and save.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 254 Tm (Label the separately generated PDF as well; the Word label is not copied to that PDF.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 233 Tm (When you resume from a folder, JShotz writes new files directly beside the earlier) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 219 Tm (screenshots in) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 205 Tm (the folder you selected instead of creating a new Downloads session folder.) Tj ET
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 166 Tm (Multiple tabs) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 135 Tm (If the page you're recording opens a new tab \(like a sign-in redirect\), JShotz follows it) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 121 Tm (automatically. Switching back and forth between tabs keeps capturing wherever you are.) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 107 Tm (Pausing) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 93 Tm (does not remove those tracked tabs or child windows, so continuing follows the same browser) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 79 Tm (flow.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (for) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (finished evidence. A permission-recovery hint names any temporary Downloads destination.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (Long folder paths wrap onto multiple lines so the full destination stays visible.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 745 Tm (After resuming a folder, the same selection list contains the earlier and newly captured) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 731 Tm (screenshots.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 717 Tm (Only checked screenshots are included in checkpoint and final documents. Notes entered under) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 703 Tm (a) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 689 Tm (screenshot are retained in the active recording and written as [note] after its heading.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 650 Tm (Where do my files go?) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 619 Tm (Everything is saved under your Downloads folder:) Tj ET
+BT /F3 8 Tf 0.12 0.16 0.22 rg 1 0 0 1 46 593 Tm (Downloads/Jshotz/JShotz<date-time>/) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 569 Tm (JShotz prompts for this session-folder name before recording and pre-fills the timestamped) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 555 Tm (standard.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 541 Tm (You can replace it with an evidence name that suits the flow.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 520 Tm (This includes your screenshots, selected PDF and/or Word documents, evidence documents, and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 506 Tm (a technical) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 492 Tm (debugLog inside flow-manifest.json for troubleshooting. The log is stored in the extension) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 478 Tm (background while you record, so it never interrupts a recording with a separate download) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 464 Tm (prompt.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 443 Tm (In every save dialog, Evidence folder is greyed out and read-only. The separate File name) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 429 Tm (field is editable and defaults to <evidence-folder><date-time>. Keep the default or enter) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 415 Tm (your) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 401 Tm (own base name; PDF and Word use the same name with .pdf and .docx extensions.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 380 Tm (Evidence output uses the same folder as the stopped recording. If a selected evidence) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 366 Tm (filename already) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 352 Tm (exists in either requested format, JShotz appends the same <date-time> suffix to both) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 338 Tm (document) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 324 Tm (names instead of replacing existing files.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 303 Tm (Purview labeling: JShotz does not apply the organization's Internal sensitivity label.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 289 Tm (Existing Word metadata saying Internal is not a Purview label. Apply the genuine label to) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 275 Tm (both) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 261 Tm (documents using an approved organizational labeling tool before sharing. Automatic labeling) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 247 Tm (needs) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 233 Tm (an IT-approved native MIP SDK integration, tenant label policy/ID, appropriate licensing,) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 219 Tm (and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 205 Tm (Microsoft Entra app permissions and sign-in; see the user guide for prerequisites.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 191 Tm (If Word asks you to label before editing, select Internal, click Apply, and save.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 177 Tm (Label the separately generated PDF as well; the Word label is not copied to that PDF.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 156 Tm (When you resume from a folder, JShotz writes new files directly beside the earlier) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 142 Tm (screenshots in) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 128 Tm (the folder you selected instead of creating a new Downloads session folder.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 89 Tm (Multiple tabs) Tj ET
 endstream
 endobj
 20 0 obj
 << /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 19 0 R >>
 endobj
 21 0 obj
-<< /Length 313 >>
+<< /Length 873 >>
 stream
-BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 794 Tm (Need help?) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 763 Tm (If something doesn't look right, note roughly when it happened and what you were doing, and) Tj ET
-BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 749 Tm (share that along with the screenshot in question.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 794 Tm (If the page you're recording opens a new tab \(like a sign-in redirect\), JShotz follows it) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 780 Tm (automatically. Switching back and forth between tabs keeps capturing wherever you are.) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 766 Tm (Pausing) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 752 Tm (does not remove those tracked tabs or child windows, so continuing follows the same browser) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 738 Tm (flow.) Tj ET
+BT /F2 15 Tf 0.45 0 0 rg 1 0 0 1 46 699 Tm (Need help?) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 668 Tm (If something doesn't look right, note roughly when it happened and what you were doing, and) Tj ET
+BT /F1 10 Tf 0.1 0.1 0.16 rg 1 0 0 1 46 654 Tm (share that along with the screenshot in question.) Tj ET
 endstream
 endobj
 22 0 obj
@@ -473,27 +477,27 @@ xref
 0000000160 00000 n
 0000000228 00000 n
 0000000340 00000 n
-0000006125 00000 n
-0000006271 00000 n
-0000012017 00000 n
-0000012163 00000 n
-0000017738 00000 n
-0000017885 00000 n
-0000023140 00000 n
-0000023288 00000 n
-0000027855 00000 n
-0000028003 00000 n
-0000032771 00000 n
-0000032919 00000 n
-0000038548 00000 n
-0000038696 00000 n
-0000043397 00000 n
-0000043545 00000 n
-0000043910 00000 n
-0000044058 00000 n
-0000044108 00000 n
+0000006151 00000 n
+0000006297 00000 n
+0000012094 00000 n
+0000012240 00000 n
+0000017892 00000 n
+0000018039 00000 n
+0000023298 00000 n
+0000023446 00000 n
+0000028017 00000 n
+0000028165 00000 n
+0000033052 00000 n
+0000033200 00000 n
+0000038570 00000 n
+0000038718 00000 n
+0000043412 00000 n
+0000043560 00000 n
+0000044485 00000 n
+0000044633 00000 n
+0000044683 00000 n
 trailer
 << /Size 25 /Root 23 0 R /Info 24 0 R >>
 startxref
-44183
+44758
 %%EOF

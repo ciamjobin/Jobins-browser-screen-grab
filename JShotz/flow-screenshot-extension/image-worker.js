@@ -544,6 +544,7 @@ function drawActionHighlight(ctx, rect, offsetX, offsetY) {
 async function processCapture({
   dataUrl,
   wantPng,
+  wantCleanPng = false,
   wantJpeg,
   apiRows,
   titleBar,
@@ -615,6 +616,8 @@ async function processCapture({
     const quality = Number.isFinite(jpegQuality) ? Math.max(0, Math.min(1, jpegQuality)) : 0.82;
     return {
       pngDataUrl: wantPng ? (outputCanvas || imageCanvas).toDataURL('image/png') : null,
+      // The same picture without the API table, taken from the canvas already in memory.
+      cleanPngDataUrl: wantCleanPng && outputCanvas ? imageCanvas.toDataURL('image/png') : null,
       jpeg: wantJpeg
         ? {
             base64: imageCanvas.toDataURL('image/jpeg', quality).split(',')[1],

@@ -128,7 +128,7 @@ async function legacyFrames({ metadataOnly = false } = {}) {
       // One record at a time keeps only its metadata alive once the image data is dropped.
       const frames = [];
       for (const key of keys.filter((entry) => entry.startsWith(FRAME_PREFIX))) {
-        const { base64, ...metadata } = (await local.get(key))[key] || {};
+        const { base64, cleanBase64, ...metadata } = (await local.get(key))[key] || {};
         frames.push(metadata);
       }
       if (frames.length) return frames;
@@ -160,7 +160,7 @@ export async function getFrameIndex() {
         request.onsuccess = () => {
           const cursor = request.result;
           if (!cursor) return;
-          const { base64, ...metadata } = cursor.value;
+          const { base64, cleanBase64, ...metadata } = cursor.value;
           byIndexedSequence.set(Number(metadata.sequence), metadata);
           cursor.continue();
         };
@@ -172,14 +172,14 @@ export async function getFrameIndex() {
       byIndexedSequence.clear();
       try {
         const all = (await transaction(db, FRAME_STORE, 'readonly', (store) => store.getAll())) || [];
-        for (const { base64, ...metadata } of all) byIndexedSequence.set(Number(metadata.sequence), metadata);
+        for (const { base64, cleanBase64, ...metadata } of all) byIndexedSequence.set(Number(metadata.sequence), metadata);
       } catch {}
     }
   }
   const legacy = await legacyFrames({ metadataOnly: true });
   const merged = new Map();
   for (const frame of legacy) {
-    const { base64, ...metadata } = frame || {};
+    const { base64, cleanBase64, ...metadata } = frame || {};
     merged.set(Number(metadata.sequence), metadata);
   }
   for (const [sequence, metadata] of byIndexedSequence) merged.set(sequence, metadata);

@@ -16,6 +16,37 @@ export function modeLabel(mode) {
   return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
+// Clean Document: a copy of the evidence made only of tab-viewport screenshots (no API tables, no
+// shared-screen frames). API, Tab and full-page frames already are viewport images; a Screen frame
+// has one only when a tab viewport was grabbed beside it.
+export function cleanFrameAvailable(frame) {
+  if (frame?.role === 'common') return true;
+  if (frame?.role === 'detailedAPI') return frame.mode === 'api' || Boolean(frame.cleanWidth);
+  if (frame?.role === 'detailedDT') return Boolean(frame.cleanWidth);
+  return frame?.mode !== 'screen' || Boolean(frame?.viewportOnly) || Boolean(frame?.cleanWidth);
+}
+
+// The frame as the Clean Document shows it: its viewport image, no API rows, labelled as Tab.
+export function cleanFrameView(frame) {
+  const hasOwnViewport = Boolean(frame.cleanBase64);
+  return {
+    ...frame,
+    base64: hasOwnViewport ? frame.cleanBase64 : frame.base64,
+    width: hasOwnViewport ? frame.cleanWidth : frame.width,
+    height: hasOwnViewport ? frame.cleanHeight : frame.height,
+    apiRows: [],
+    mode: frame.mode === 'api' || frame.mode === 'screen' ? 'tab' : frame.mode
+  };
+}
+
+// How far from its action a screenshot was taken, shown on every page so a reader can tell an exact
+// picture from one that was taken after the page had moved on.
+function lagNote(milliseconds) {
+  const seconds = Math.abs(milliseconds) / 1000;
+  if (seconds < 0.05) return 'screenshot taken at the moment of the action';
+  return `screenshot taken ${seconds.toFixed(1)} s ${milliseconds < 0 ? 'before' : 'after'} the action`;
+}
+
 // Frames store `stamp  |  action  |  <mode> mode` in `time`; frames from before the action existed
 // store `stamp  |  zone  |  action  |  <mode> mode`. Only the time itself belongs on the Time line.
 export function pageFieldsFor(frame) {
@@ -41,9 +72,12 @@ export function pageFieldsFor(frame) {
     [time, embeddedAction, embeddedMode] = parts;
   }
 
-  const action = typeof frame.action === 'string' && frame.action.trim()
+  const baseAction = typeof frame.action === 'string' && frame.action.trim()
     ? frame.action.trim()
     : embeddedAction;
+  const action = baseAction && typeof frame.imageLagMs === 'number' && Number.isFinite(frame.imageLagMs)
+    ? `${baseAction} (${lagNote(frame.imageLagMs)})`
+    : baseAction;
   return {
     url: url || '(URL not recorded)',
     time: time || '(time not recorded)',

@@ -427,10 +427,10 @@ test('captures a cookie consent banner with the page instead of cropping it as a
   assert.equal(capture.modal.height, 165);
 });
 
-test('does not capture the underlying click while an asynchronously opened modal appears', async () => {
+test('records the click that opens a dialog, then the dialog it opened', async () => {
   const environment = createContentEnvironment();
   const { body, window } = environment;
-  const trigger = new FakeElement('button', { parent: body, text: 'Review terms' });
+  const trigger = new FakeElement('button', { parent: body, text: 'Continue' });
 
   window.dispatch('click', { target: trigger });
   new FakeElement('div', {
@@ -443,14 +443,117 @@ test('does not capture the underlying click while an asynchronously opened modal
   environment.runTimers();
   await environment.flush();
 
-  // The click is sent at once (so a navigating click is never lost), then cancelled once the
-  // dialog it opened is seen; the background drops a cancelled click and keeps the dialog frame.
+  // The click is a step of its own and is never withdrawn; the dialog follows it.
   const captures = environment.captures();
   assert.deepEqual(captures.map((capture) => capture.reason), ['click', 'dialog-opened']);
-  assert.equal(captures[0].dialogGrace, true);
-  const cancels = environment.sent.filter((message) => message.type === 'CANCEL_ACTION');
-  assert.equal(cancels.length, 1);
-  assert.equal(cancels[0].actionAt, captures[0].actionAt);
+  assert.equal(captures[0].label, 'Continue');
+  assert.equal(captures[0].dialogGrace, undefined);
+  assert.equal(environment.sent.filter((message) => message.type === 'CANCEL_ACTION').length, 0);
+});
+
+test('records an edit before a pointer press or a scroll can move the field away', () => {
+  const environment = createContentEnvironment();
+  const { body, document, window } = environment;
+  const field = new FakeInputElement('input', {
+    attributes: { 'aria-label': 'Phone number' },
+    parent: body,
+    rect: { left: 100, top: 400, width: 200, height: 30 }
+  });
+  const button = new FakeElement('button', { parent: body, text: 'Continue' });
+
+  window.dispatch('input', { target: field });
+  assert.equal(environment.captures().length, 0, 'waits for typing to stop');
+  field.rect = { left: 100, top: 210, width: 200, height: 30 };
+  window.dispatch('pointerdown', { target: button });
+  const [edit] = environment.captures();
+  assert.equal(edit.reason, 'field-edited');
+  assert.equal(edit.label, 'Phone number edited');
+  assert.equal(edit.highlight.top, 210, 'the marker is measured when the picture is requested');
+  environment.runTimers();
+  assert.equal(environment.captures().length, 1, 'the pending timer does not record it twice');
+
+  // A scroll after typing has paused records the edit first, and a field that scrolled out of view
+  // gets no marker at all instead of a marker over whatever took its place.
+  environment.setNow(10_000);
+  window.dispatch('input', { target: field });
+  environment.setNow(10_400);
+  field.rect = { left: 100, top: -500, width: 200, height: 30 };
+  document.dispatch('scroll', { target: document });
+  const second = environment.captures().at(-1);
+  assert.equal(second.reason, 'field-edited');
+  assert.equal(second.highlight, undefined);
+  assert.equal(environment.captures().length, 2);
+});
+
+test('a keystroke-driven scroll does not end an edit early', () => {
+  const environment = createContentEnvironment();
+  const { body, document, window } = environment;
+  const field = new FakeInputElement('input', { attributes: { 'aria-label': 'Notes' }, parent: body });
+
+  environment.setNow(5000);
+  window.dispatch('input', { target: field });
+  environment.setNow(5050);
+  document.dispatch('scroll', { target: document });
+  assert.equal(environment.captures().length, 0);
+  environment.runTimers();
+  assert.equal(environment.captures().length, 1);
+});
+
+test('records a modal click as the modal looked at the click and adds a step only when the modal changes', async () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const dialog = new FakeElement('div', {
+    attributes: { role: 'dialog' },
+    parent: body,
+    text: 'Terms and Conditions',
+    rect: { left: 240, top: 120, width: 800, height: 460 }
+  });
+  const done = new FakeElement('button', { parent: dialog, text: 'Done' });
+  const next = new FakeElement('button', { parent: dialog, text: 'Next' });
+  environment.notifyMutations();
+  environment.runTimers();
+  const before = environment.captures().length;
+
+  window.dispatch('click', { target: done });
+  assert.equal(environment.captures().length, before + 1, 'sent at the click, without waiting for the page');
+  const click = environment.captures().at(-1);
+  assert.equal(click.reason, 'modal-click');
+  assert.equal(click.label, 'Done');
+  assert.equal(click.modal.left, 240);
+  environment.runTimers();
+  await environment.flush();
+  assert.equal(environment.captures().length, before + 1, 'an unchanged modal adds nothing');
+
+  window.dispatch('click', { target: next });
+  dialog.innerText = 'Step 2 of 2: enter the code';
+  environment.runTimers();
+  await environment.flush();
+  const reasons = environment.captures().slice(before).map((capture) => capture.reason);
+  assert.deepEqual(reasons, ['modal-click', 'modal-click', 'message-shown']);
+  assert.match(environment.captures().at(-1).label, /^Next: Step 2 of 2/);
+});
+
+test('asks for a picture when a pointer goes down inside a dialog, not elsewhere', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const outside = new FakeElement('button', { parent: body, text: 'Outside' });
+  const dialog = new FakeElement('div', {
+    attributes: { role: 'dialog' },
+    parent: body,
+    text: 'Confirm',
+    rect: { left: 240, top: 120, width: 800, height: 460 }
+  });
+  const inside = new FakeElement('button', { parent: dialog, text: 'Close' });
+  environment.notifyMutations();
+  environment.runTimers();
+
+  window.dispatch('pointerdown', { target: outside, isTrusted: true });
+  environment.setNow(5000);
+  assert.equal(environment.sent.filter((message) => message.type === 'PRE_CLICK_GRAB').length, 0);
+  window.dispatch('pointerdown', { target: inside, isTrusted: true });
+  assert.equal(environment.sent.filter((message) => message.type === 'PRE_CLICK_GRAB').length, 1);
+  window.dispatch('pointerdown', { target: inside, isTrusted: false });
+  assert.equal(environment.sent.filter((message) => message.type === 'PRE_CLICK_GRAB').length, 1);
 });
 
 test('captures nested and aria-expanded links immediately before navigation', () => {

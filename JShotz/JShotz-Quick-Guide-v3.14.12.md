@@ -9,6 +9,11 @@ documenting a process, a support case, or a step-by-step walkthrough.
 
 ## Getting started
 
+For other teams, share only the team-release ZIP. Its browser packages contain minified
+JavaScript and CSS, runtime assets, and no source maps, tests, or build tools. Keep the
+development repository private. These are browser extensions, not Windows executables;
+minification reduces readability but does not prevent inspection or reverse engineering.
+
 1. Load JShotz as a browser extension, then click the JShotz icon in your toolbar. Do not open
    `popup.html` directly from its folder; it needs the browser extension runtime to record.
 2. Choose a **Capture source**:

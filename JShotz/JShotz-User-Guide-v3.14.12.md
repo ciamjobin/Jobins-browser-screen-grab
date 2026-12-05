@@ -40,6 +40,19 @@ happened in a browser session.
 
 Once loaded, pin the JShotz icon to your toolbar for easy access.
 
+### Sharing with other teams
+
+Distribute only `JShotz-3.14.12-team-release.zip`, which contains both browser packages and
+the PDF guides. Shipped JavaScript and CSS are minified without source maps. Tests, build
+scripts, dependencies, and the development repository are not included. The readable
+development files remain private and unchanged by the build.
+
+Browser extensions must ship executable JavaScript and their HTML/CSS interface; they cannot
+be replaced with a source-hidden `.exe` package. Minification is not encryption or protection
+against reverse engineering: recipients can still inspect and format the runtime code.
+Strong protection for sensitive logic requires a separately designed private backend or
+installed native component. This release adds neither a native executable nor new permissions.
+
 ### Updating JShotz
 
 After reloading or updating the extension, refresh every tab that was already open before you
@@ -59,7 +72,7 @@ Click the JShotz icon to open the popup. It has five parts:
 - **Memory estimate** — while recording, shows estimated memory pressure, screen-buffer use, and
   the adaptive screen-prebuffer limit. JavaScript heap headroom appears when the browser exposes
   it; browser APIs do not reliably expose free physical system RAM.
-- **Settings** — capture source and a compact **Capture options** list. Expand the list to check or
+- **Settings** — capture source and a compact **Feature Flags** list. Expand the list to check or
   clear behavior options. Settings lock once recording starts, except the capture source, which
   can be changed mid-recording.
 - **Actions** — Start/Stop, Pause/Continue, Instant screenshot, Capture whole page,
@@ -173,8 +186,8 @@ not add network details retroactively to screenshots that were captured in anoth
 
 ## 4. Settings
 
-The five behavior settings are inside the collapsed **Capture options** checkable list. Its summary
-shows how many options are selected; expand the list to review or change individual options.
+The behavior settings are inside the collapsed **Feature Flags** checkable list. Its summary
+shows how many flags are selected; expand the list to review or change individual flags.
 
 - **Capture on every button click** — automatically screenshot after clicks on buttons, links,
   checkboxes, and similar controls. Link destinations wait for their rendered page state before
@@ -187,6 +200,33 @@ shows how many options are selected; expand the list to review or change individ
 - **Save individual PNG files** — save each screenshot as its own PNG in the session folder.
 - **Preselect PDF in output dialogs** — starts each output dialog with PDF selected; you can
   choose PDF, Word, or both for every export.
+- **Clean Document** — also writes a second set of documents made only of tab-viewport screenshots,
+  with no API tables and no shared-screen frames, named with a `Clean_` prefix and otherwise the same
+  name as the regular documents (for example `Clean_review.pdf`). It switches on automatically when
+  **API + Screenshot** or **Screen / window (DevTools)** becomes the capture source, stays on when you
+  change source, and turns off when you stop the recording. The clean copy starts from the first
+  screenshot of the flow. In Screen mode JShotz grabs the tab's own viewport beside each shared-screen
+  frame, so a Screen step that could not get one is left out of the clean copy. If you untick
+  Clean Document yourself, it stays off until you stop the recording and no clean copy is written.
+  While it is on, saved PNG files carry a prefix: `Common_` for a screenshot used in both documents,
+  `DetailedAPI_` (with the API table) or `DetailedDT_` (the shared DevTools screen) for the
+  regular document, each with a `Clean_` twin (the tab viewport only) for the clean document.
+  `flow-actions.json`, saved beside `flow-manifest.json`, lists every step in order with its action
+  and which file goes in which document; resuming a folder uses it to pair each Detailed
+  screenshot with its Clean twin. Each step also carries an `actionId` (the order in which the
+  action reached the recorder) so its action, screenshot number and file name stay tied together.
+  At stop and when you generate evidence, JShotz checks that every step has exactly one matching
+  screenshot and writes the result to `flow-manifest.json` (`ledger`); steps whose picture was taken
+  more than 1.5 seconds after the action are listed there as late. Every page's "Action performed"
+  line in the PDF/Word output ends with how far the screenshot was taken from the action, for example
+  `(screenshot taken 0.4 s after the action)`; a larger number means the page may have moved on.
+
+A click that opens a dialog is recorded as its own step, followed by the dialog it opened. A click
+inside a dialog (Done, Close, Confirm) is recorded as the dialog looked at the click, with the control
+marked; JShotz takes the picture when the mouse button goes down, so a dialog that closes on click is
+still shown. If the same dialog stays open and its content changes, that result is added as a
+following step. A field edit is recorded as soon as you leave the field or scroll, so the marker is
+always on the field that was edited; if the field is no longer on screen, no marker is drawn.
 
 During a recording, the behavior checkboxes are locked so the session stays consistent. The
 **Capture source** menu remains available, allowing you to switch modes without ending the

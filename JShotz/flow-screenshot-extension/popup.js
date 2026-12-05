@@ -90,6 +90,8 @@ let toastTimer = 0;
 let selectedCaptureFolderHandle = null;
 let selectedCaptureFolderHandleLoad = null;
 let captureModeChosenByUser = false;
+// The capture source Clean Document was last defaulted for in the idle popup.
+let cleanDocumentDefaultMode = '';
 let settingsChangeChain = Promise.resolve();
 let clipboardCaptureInFlight = false;
 
@@ -99,7 +101,8 @@ const controls = {
   captureOnScroll: document.getElementById('captureOnScroll'),
   fullPage: document.getElementById('fullPage'),
   savePng: document.getElementById('savePng'),
-  savePdf: document.getElementById('savePdf')
+  savePdf: document.getElementById('savePdf'),
+  cleanDocument: document.getElementById('cleanDocument')
 };
 
 function hasExtensionRuntime() {
@@ -289,7 +292,8 @@ function readSettings() {
     captureOnScroll: controls.captureOnScroll.checked,
     fullPage: controls.fullPage.checked,
     savePng: controls.savePng.checked,
-    savePdf: controls.savePdf.checked
+    savePdf: controls.savePdf.checked,
+    cleanDocument: controls.cleanDocument.checked
   };
 }
 
@@ -853,6 +857,7 @@ function renderMemoryStatus(state) {
 
 function render(state) {
   const devToolsJustOpened = Boolean(state?.devToolsOpen) && !renderedState?.devToolsOpen;
+  const recordingJustStopped = Boolean(renderedState?.recording) && !state?.recording;
   renderedState = state ?? null;
   diagnosticLogWarningEl.hidden = !state?.diagnosticLogError;
   diagnosticLogWarningEl.textContent = state?.diagnosticLogError || '';
@@ -907,6 +912,20 @@ function render(state) {
   apply(controls.fullPage, () => (controls.fullPage.checked = settings.fullPage !== false));
   apply(controls.savePng, () => (controls.savePng.checked = settings.savePng !== false));
   apply(controls.savePdf, () => (controls.savePdf.checked = settings.savePdf !== false));
+
+  // Clean Document is switched on whenever API or Screen (DevTools) capture becomes the selected
+  // source, and the recorder keeps it on until the recording stops.
+  if (recordingJustStopped) cleanDocumentDefaultMode = '';
+  const shownMode = controls.captureMode.value;
+  let cleanDocumentOn = settings.cleanDocument === true;
+  if (state && !sessionRecording && shownMode && shownMode !== cleanDocumentDefaultMode) {
+    cleanDocumentDefaultMode = shownMode;
+    if ((shownMode === 'api' || shownMode === 'screen') && !cleanDocumentOn && !settings.cleanDocumentOptOut) {
+      cleanDocumentOn = true;
+      send('SET_SETTINGS', { settings: { cleanDocument: true } }).catch(() => {});
+    }
+  }
+  apply(controls.cleanDocument, () => (controls.cleanDocument.checked = cleanDocumentOn));
   updateCaptureOptionsSummary();
   settingsEl.classList.toggle('locked', recordingElsewhere);
   for (const control of Object.values(controls)) {

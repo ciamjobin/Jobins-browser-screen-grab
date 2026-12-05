@@ -1468,25 +1468,56 @@ test('requires a unique replacement when an evidence folder already exists', asy
   expect(startMessage.sessionFolderName).toBe('Claims_Evidence_September');
 });
 
-test('shows capture checkboxes in a collapsed checkable listbox', async ({ page }) => {
+test('shows Feature Flags in a collapsed checkable listbox', async ({ page }) => {
   await openPopup(page, { ...reconnectedFolderState, recording: false });
 
   await expect(page.locator('#captureOptions')).not.toHaveAttribute('open', '');
+  await expect(page.locator('#captureOptions > summary')).toContainText('Feature Flags');
+  await expect(page.locator('#captureOptions [role="listbox"]')).toHaveAttribute('aria-label', 'Feature Flags');
   await expect(page.locator('#captureOptionsSummary')).toHaveText('4 selected');
   await page.locator('#captureOptions > summary').click();
   await page.locator('#captureOnScroll').uncheck();
   await expect(page.locator('#captureOptionsSummary')).toHaveText('3 selected');
   await expect(page.locator('#captureOnScroll').locator('xpath=..')).toHaveAttribute('aria-selected', 'false');
+  await expect(page.locator('#cleanDocument')).not.toBeChecked();
+});
+
+test('checks Clean Document when API or Screen is the selected source and keeps it for the recording', async ({ page }) => {
+  await openPopup(page, { ...reconnectedFolderState, recording: false, devToolsOpen: false });
+  await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#cleanDocument')).not.toBeChecked();
+
+  await page.locator('#captureMode').selectOption('api');
+  await expect(page.locator('#cleanDocument')).toBeChecked();
+  const defaulted = await page.evaluate(() =>
+    window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS' && message.settings.cleanDocument === true).length
+  );
+  expect(defaulted).toBeGreaterThan(0);
+
+  await page.locator('#captureMode').selectOption('tab');
+  await expect(page.locator('#cleanDocument')).toBeChecked();
+});
+
+test('sends the Clean Document choice when a recording starts', async ({ page }) => {
+  await openPopup(page, { ...reconnectedFolderState, recording: false, captures: [], outputFolder: null });
+  await page.locator('#captureMode').selectOption('api');
+  await expect(page.locator('#cleanDocument')).toBeChecked();
+  await page.getByRole('button', { name: 'Start new recording' }).click();
+  await page.locator('#sessionFolderStart').click();
+  const startMessage = await page.evaluate(() =>
+    window.__popupMessages.find((message) => message.type === 'START')
+  );
+  expect(startMessage.settings.cleanDocument).toBe(true);
 });
 
 test('changes every capture-option combination during a running session', async ({ page }) => {
   await openPopup(page, { ...reconnectedFolderState, trackedTabIds: [7] }, 7);
   await page.locator('#captureOptions > summary').click();
 
-  const optionIds = ['captureOnClick', 'captureOnScroll', 'fullPage', 'savePng', 'savePdf'];
+  const optionIds = ['captureOnClick', 'captureOnScroll', 'fullPage', 'savePng', 'savePdf', 'cleanDocument'];
   for (const optionId of optionIds) await expect(page.locator(`#${optionId}`)).toBeEnabled();
 
-  for (let index = 0; index < 32; index += 1) {
+  for (let index = 0; index < 64; index += 1) {
     const mask = index ^ (index >> 1);
     for (const [bit, optionId] of optionIds.entries()) {
       const option = page.locator(`#${optionId}`);
@@ -1502,7 +1533,7 @@ test('changes every capture-option combination during a running session', async 
 
   await expect.poll(() => page.evaluate(() =>
     window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS').length
-  )).toBeGreaterThanOrEqual(31);
+  )).toBeGreaterThanOrEqual(63);
   const settingsMessages = await page.evaluate(() =>
     window.__popupMessages.filter((message) => message.type === 'SET_SETTINGS')
   );

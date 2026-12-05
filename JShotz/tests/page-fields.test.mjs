@@ -1,6 +1,39 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { modeLabel, pageFieldsFor } from '../flow-screenshot-extension/page-fields.js';
+import { cleanFrameAvailable, modeLabel, pageFieldsFor } from '../flow-screenshot-extension/page-fields.js';
+
+test('shows on every page how long after (or before) its action the screenshot was taken', () => {
+  const frame = { url: 'https://example.test/', time: '2026-12-04 10:00', action: 'click "Save"', mode: 'tab' };
+  assert.equal(pageFieldsFor(frame).action, 'click "Save"', 'frames from before the lag was recorded');
+  assert.equal(
+    pageFieldsFor({ ...frame, imageLagMs: 4200 }).action,
+    'click "Save" (screenshot taken 4.2 s after the action)'
+  );
+  assert.equal(
+    pageFieldsFor({ ...frame, imageLagMs: 380 }).action,
+    'click "Save" (screenshot taken 0.4 s after the action)'
+  );
+  assert.equal(
+    pageFieldsFor({ ...frame, imageLagMs: 12 }).action,
+    'click "Save" (screenshot taken at the moment of the action)'
+  );
+  assert.equal(
+    pageFieldsFor({ ...frame, imageLagMs: -120 }).action,
+    'click "Save" (screenshot taken 0.1 s before the action)'
+  );
+  assert.equal(pageFieldsFor({ ...frame, action: '', imageLagMs: 4200 }).action, '');
+});
+
+test('decides Clean Document availability from the screenshot role', () => {
+  assert.equal(cleanFrameAvailable({ role: 'common', mode: 'screen' }), true);
+  assert.equal(cleanFrameAvailable({ role: 'detailedAPI', mode: 'api' }), true);
+  assert.equal(cleanFrameAvailable({ role: 'detailedAPI', mode: 'folder' }), false, 'a resumed API picture still has its table');
+  assert.equal(cleanFrameAvailable({ role: 'detailedAPI', mode: 'folder', cleanWidth: 800 }), true);
+  assert.equal(cleanFrameAvailable({ role: 'detailedDT', mode: 'folder' }), false);
+  assert.equal(cleanFrameAvailable({ role: 'detailedDT', mode: 'screen', cleanWidth: 800 }), true);
+  assert.equal(cleanFrameAvailable({ mode: 'screen' }), false, 'frames without a role keep the earlier rule');
+  assert.equal(cleanFrameAvailable({ mode: 'tab' }), true);
+});
 
 test('keeps only the time on the Time of action line and reports the mode separately', () => {
   assert.deepEqual(

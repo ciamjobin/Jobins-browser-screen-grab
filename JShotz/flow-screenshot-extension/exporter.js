@@ -1,7 +1,8 @@
 import { buildDocxParts } from './docx.js';
 import { buildPdfParts } from './pdf.js';
+import { orderCaptureFlow } from './capture-order.js';
 import { getFrame, getFrameIndex } from './evidence-store.js';
-import { pageFieldsFor } from './page-fields.js';
+import { cleanFrameAvailable, cleanFrameView, pageFieldsFor } from './page-fields.js';
 
 const stateEl = document.getElementById('state');
 const BASE64_SLICE_CHARS = 1 << 20;
@@ -76,7 +77,8 @@ function outputFilesFromParams(params) {
       .map((output) => ({
         format: output.format,
         filename: output.filename,
-        overwrite: output.overwrite === true
+        overwrite: output.overwrite === true,
+        ...(output.clean === true ? { clean: true } : {})
       }));
   } catch {
     return [];
@@ -91,35 +93,6 @@ function outputMimeType(format) {
   return format === 'docx'
     ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     : 'application/pdf';
-}
-
-function captureActionMilliseconds(capture) {
-  const milliseconds = Date.parse(capture?.orderAt || capture?.actionAt || '');
-  return Number.isFinite(milliseconds) ? milliseconds : null;
-}
-
-function captureSequence(capture) {
-  const sequence = Number(capture?.sequence);
-  return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : 0;
-}
-
-function captureRequestOrder(capture) {
-  const requestSequence = Number(capture?.requestSequence);
-  return Number.isSafeInteger(requestSequence) && requestSequence > 0 ? requestSequence : null;
-}
-
-function compareCaptureFlow(left, right) {
-  const leftActionAt = captureActionMilliseconds(left);
-  const rightActionAt = captureActionMilliseconds(right);
-  if (leftActionAt !== null && rightActionAt !== null && leftActionAt !== rightActionAt) {
-    return leftActionAt - rightActionAt;
-  }
-  const leftRequestOrder = captureRequestOrder(left);
-  const rightRequestOrder = captureRequestOrder(right);
-  if (leftRequestOrder !== null && rightRequestOrder !== null && leftRequestOrder !== rightRequestOrder) {
-    return leftRequestOrder - rightRequestOrder;
-  }
-  return captureSequence(left) - captureSequence(right);
 }
 
 // A real extension page is required here: offscreen documents expose only chrome.runtime,
@@ -150,8 +123,7 @@ async function run() {
 
   try {
     if (!outputFiles.length) throw new Error('Choose PDF, Word, or both before saving.');
-    const frames = await getFrameIndex();
-    frames.sort(compareCaptureFlow);
+    const frames = orderCaptureFlow(await getFrameIndex());
     const includedFrames = selectedSequences
       ? frames.filter((frame) => selectedSequences.has(Number(frame.sequence)))
       : excludedSequences
@@ -166,35 +138,53 @@ async function run() {
     }
 
     // One screenshot is read and decoded at a time, so the encoded copy of an image never sits in
-    // memory next to the encoded copies of all the others.
-    const pages = [];
-    for (const [position, meta] of includedFrames.entries()) {
-      stateEl.textContent = `Reading page ${position + 1} of ${includedFrames.length}\u2026`;
-      const frame = await getFrame(meta.sequence);
-      if (!frame) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
-      pages.push({
-        title: frame.title,
-        note: frame.note,
-        apiRows: frame.apiRows || [],
-        ...pageFieldsFor(frame),
-        width: frame.width,
-        height: frame.height,
-        jpeg: base64ToBytes(frame.base64)
-      });
-    }
-    stateEl.textContent = `Assembling ${includedFrames.length} page(s)\u2026`;
+    // memory next to the encoded copies of all the others. Regular and Clean documents use
+    // different images, so their pages are loaded in turn and released between them.
+    const loadPages = async (clean) => {
+      const wanted = clean ? includedFrames.filter(cleanFrameAvailable) : includedFrames;
+      const loaded = [];
+      for (const [position, meta] of wanted.entries()) {
+        stateEl.textContent = `Reading ${clean ? 'clean ' : ''}page ${position + 1} of ${wanted.length}\u2026`;
+        const stored = await getFrame(meta.sequence);
+        if (!stored) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
+        const frame = clean ? cleanFrameView(stored) : stored;
+        loaded.push({
+          title: frame.title,
+          note: frame.note,
+          apiRows: frame.apiRows || [],
+          ...pageFieldsFor(frame),
+          width: frame.width,
+          height: frame.height,
+          jpeg: base64ToBytes(frame.base64)
+        });
+      }
+      return loaded;
+    };
+    let pages = null;
+    let pagesAreClean = null;
+    const savedOutputs = [];
     const downloadIds = [];
     for (const [outputPosition, output] of outputFiles.entries()) {
+      const clean = output.clean === true;
+      if (pagesAreClean !== clean) {
+        pages = await loadPages(clean);
+        pagesAreClean = clean;
+      }
+      if (!pages.length) continue;
       currentOutput = output;
       startedAt = Date.now();
+      stateEl.textContent = `Assembling ${pages.length} page(s)\u2026`;
       await recordOutput('building');
       let parts = buildOutputParts(output.format, pages);
       const blob = new Blob(parts, { type: outputMimeType(output.format) });
       const size = blob.size;
-      // The blob owns the data now; letting go of the chunks (and, after the last document, the
-      // decoded images) lets the memory be reclaimed while the download is still running.
+      // The blob owns the data now; letting go of the chunks (and, once no later document uses
+      // the same pages, the decoded images) lets the memory be reclaimed during the download.
       parts = null;
-      if (outputPosition === outputFiles.length - 1) pages.length = 0;
+      if (outputFiles.slice(outputPosition + 1).every((later) => (later.clean === true) !== clean)) {
+        pages = [];
+        pagesAreClean = null;
+      }
       await recordOutput('request', { bytes: size });
       const objectUrl = URL.createObjectURL(blob);
       try {
@@ -211,6 +201,7 @@ async function run() {
         if (outcome !== 'complete') throw new Error(`${output.format.toUpperCase()} download ${outcome}.`);
         await recordOutput('completed', { downloadId, bytes: size });
         downloadIds.push(downloadId);
+        savedOutputs.push(output);
       } finally {
         URL.revokeObjectURL(objectUrl);
       }
@@ -223,7 +214,7 @@ async function run() {
       requestId,
       pageCount: includedFrames.length,
       downloadIds,
-      savedOutputFilenames: outputFiles.map((output) => output.filename)
+      savedOutputFilenames: savedOutputs.map((output) => output.filename)
     });
   } catch (error) {
     await recordOutput('failed', { error: error.message });

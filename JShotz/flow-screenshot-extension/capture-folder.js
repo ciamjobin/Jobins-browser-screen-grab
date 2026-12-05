@@ -1,3 +1,5 @@
+import { orderCaptureFlow } from './capture-order.js';
+
 const DATABASE_NAME = 'jshotz-capture-folders';
 const STORE_NAME = 'folders';
 const ACTIVE_FOLDER_KEY = 'resume-capture';
@@ -106,8 +108,10 @@ function naturalCompare(left, right) {
   return left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+const SCREENSHOT_KIND_PREFIX = /^(?:Common|Clean|DetailedAPI|DetailedDT)_/;
+
 function fileSequence(name) {
-  const match = /^(\d+)[_-]/.exec(name);
+  const match = /^(\d+)[_-]/.exec(name.replace(SCREENSHOT_KIND_PREFIX, ''));
   const sequence = Number(match?.[1]);
   return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
 }
@@ -121,7 +125,8 @@ function filenameTail(value) {
   return String(value || '').split(/[\\/]/).pop() || '';
 }
 
-function titleFromFileName(name, sequence) {
+function titleFromFileName(rawName, sequence) {
+  const name = rawName.replace(SCREENSHOT_KIND_PREFIX, '');
   const withoutExtension = name.replace(/\.[^.]+$/, '');
   const timestampPrefix = /^\d+_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{3})?_/.exec(withoutExtension);
   const withoutPrefix = timestampPrefix
@@ -139,24 +144,6 @@ function recordedActionAt(value, fallback) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : fallback;
 }
 
-function captureRequestOrder(capture) {
-  return validSequence(capture?.requestSequence);
-}
-
-function compareCaptureFlow(left, right) {
-  const leftActionAt = Date.parse(left?.orderAt || left?.actionAt || '');
-  const rightActionAt = Date.parse(right?.orderAt || right?.actionAt || '');
-  if (Number.isFinite(leftActionAt) && Number.isFinite(rightActionAt) && leftActionAt !== rightActionAt) {
-    return leftActionAt - rightActionAt;
-  }
-  const leftRequestOrder = captureRequestOrder(left);
-  const rightRequestOrder = captureRequestOrder(right);
-  if (leftRequestOrder !== null && rightRequestOrder !== null && leftRequestOrder !== rightRequestOrder) {
-    return leftRequestOrder - rightRequestOrder;
-  }
-  return (validSequence(left?.sequence) || 0) - (validSequence(right?.sequence) || 0);
-}
-
 async function readSessionManifest(directoryHandle) {
   try {
     const manifestHandle = await directoryHandle.getFileHandle('flow-manifest.json');
@@ -165,6 +152,53 @@ async function readSessionManifest(directoryHandle) {
   } catch {
     return null;
   }
+}
+
+const ACTIONS_FILENAME = 'flow-actions.json';
+
+async function readSessionActions(directoryHandle) {
+  try {
+    const handle = await directoryHandle.getFileHandle(ACTIONS_FILENAME);
+    const actions = JSON.parse(await (await handle.getFile()).text());
+    return Array.isArray(actions?.actions) ? actions.actions : [];
+  } catch {
+    return [];
+  }
+}
+
+// The action sequence: one record per step, in flow order, naming the action performed and the
+// image file(s) that show it, and which document each image goes into. A resumed recording reads
+// it back to pair every image with its action and to tell Clean copies from the detailed ones.
+export function actionSequenceRecords(screenshots) {
+  return screenshots.map((entry, index) => {
+    const main = filenameTail(entry.filename) || null;
+    const clean = filenameTail(entry.cleanFilename) || null;
+    return {
+      order: index + 1,
+      sequence: entry.sequence,
+      requestSequence: entry.requestSequence ?? null,
+      actionId: `${entry.requestEpoch ?? 0}.${entry.requestSequence ?? entry.sequence}`,
+      ...(Number.isFinite(entry.imageLagMs) ? { imageLagMs: entry.imageLagMs } : {}),
+      action: entry.action || `${entry.reason || ''}${entry.label ? ` "${entry.label}"` : ''}`.trim(),
+      reason: entry.reason ?? null,
+      label: entry.label ?? null,
+      title: entry.title ?? '',
+      url: entry.url ?? '',
+      actionAt: entry.actionAt ?? null,
+      mode: entry.mode ?? null,
+      role: entry.role ?? null,
+      files: { main, clean },
+      documents: {
+        regular: main,
+        clean: entry.role === 'common' ? main : clean
+      }
+    };
+  });
+}
+
+export async function writeCaptureFolderActions(directoryHandle, sessionId, screenshots) {
+  const body = { version: 1, sessionId: sessionId || null, actions: actionSequenceRecords(screenshots) };
+  await writeCaptureFolderFile(directoryHandle, ACTIONS_FILENAME, JSON.stringify(body, null, 2));
 }
 
 function manifestEntries(manifest) {
@@ -184,9 +218,34 @@ export async function scanCaptureFolder(directoryHandle) {
 
   const manifest = await readSessionManifest(directoryHandle);
   const savedEntries = manifestEntries(manifest);
+  // The action sequence fills in steps the manifest does not know and lists every Clean copy.
+  const savedActions = await readSessionActions(directoryHandle);
+  for (const action of savedActions) {
+    const name = filenameTail(action?.files?.main);
+    if (!name || savedEntries.has(name)) continue;
+    savedEntries.set(name, {
+      sequence: action.sequence,
+      reason: action.reason,
+      label: action.label,
+      url: action.url,
+      title: action.title,
+      mode: action.mode,
+      actionAt: action.actionAt,
+      requestSequence: action.requestSequence,
+      role: action.role,
+      cleanFilename: action.files?.clean || null
+    });
+  }
+  const cleanNames = new Set(
+    [...savedEntries.values()].map((entry) => filenameTail(entry.cleanFilename)).filter(Boolean)
+  );
   const imageHandles = [];
+  const cleanHandles = new Map();
   for await (const entry of directoryHandle.values()) {
-    if (entry.kind === 'file' && IMAGE_FILE_PATTERN.test(entry.name)) imageHandles.push(entry);
+    if (entry.kind !== 'file' || !IMAGE_FILE_PATTERN.test(entry.name)) continue;
+    // A Clean copy belongs to the step that lists it; it is not a screenshot of its own.
+    if (cleanNames.has(entry.name)) cleanHandles.set(entry.name, entry);
+    else imageHandles.push(entry);
   }
   imageHandles.sort((left, right) => naturalCompare(left.name, right.name));
 
@@ -201,9 +260,11 @@ export async function scanCaptureFolder(directoryHandle) {
     while (usedSequences.has(sequence)) sequence += 1;
     usedSequences.add(sequence);
     nextSequence = Math.max(nextSequence, sequence + 1);
+    const cleanFilename = filenameTail(saved?.cleanFilename);
 
     captures.push({
       fileHandle,
+      cleanFileHandle: cleanFilename ? cleanHandles.get(cleanFilename) || null : null,
       entry: {
         sequence,
         reason: saved?.reason || 'resumed',
@@ -216,11 +277,19 @@ export async function scanCaptureFolder(directoryHandle) {
         capturedAt,
         actionAt: recordedActionAt(saved?.actionAt, capturedAt),
         requestSequence: validSequence(saved?.requestSequence) || sequence,
-        filename: fileHandle.name
+        ...(validSequence(saved?.requestEpoch) ? { requestEpoch: saved.requestEpoch } : {}),
+        ...(typeof saved?.orderAt === 'string' && Number.isFinite(Date.parse(saved.orderAt))
+          ? { orderAt: saved.orderAt }
+          : {}),
+        ...(Number.isFinite(saved?.imageLagMs) ? { imageLagMs: saved.imageLagMs } : {}),
+        filename: fileHandle.name,
+        ...(saved?.role ? { role: saved.role } : {}),
+        ...(cleanFilename && cleanHandles.has(cleanFilename) ? { cleanFilename } : {})
       }
     });
   }
-  captures.sort((left, right) => compareCaptureFlow(left.entry, right.entry));
+  const flowPosition = new Map(orderCaptureFlow(captures.map(({ entry }) => entry)).map((entry, index) => [entry, index]));
+  captures.sort((left, right) => flowPosition.get(left.entry) - flowPosition.get(right.entry));
 
   return {
     folderName: directoryHandle.name || 'selected folder',
@@ -269,7 +338,7 @@ export async function writeCaptureFolderManifest(directoryHandle, sessionId, cap
     const filename = filenameTail(capture?.filename);
     if (filename) screenshots.set(filename, capture);
   }
-  const orderedScreenshots = [...screenshots.values()].sort(compareCaptureFlow);
+  const orderedScreenshots = orderCaptureFlow(screenshots.values());
   const manifest = {
     ...existing,
     ...metadata,
@@ -278,6 +347,9 @@ export async function writeCaptureFolderManifest(directoryHandle, sessionId, cap
     screenshots: orderedScreenshots
   };
   await writeCaptureFolderFile(directoryHandle, 'flow-manifest.json', JSON.stringify(manifest, null, 2));
+  if (orderedScreenshots.some((entry) => entry?.role)) {
+    await writeCaptureFolderActions(directoryHandle, manifest.sessionId, orderedScreenshots);
+  }
   return manifest;
 }
 
@@ -285,9 +357,10 @@ export async function removeCaptureFolderManifestEntries(directoryHandle, filena
   const existing = await readSessionManifest(directoryHandle);
   if (!existing) return null;
   const removed = new Set([...filenames].map(filenameTail).filter(Boolean));
-  const screenshots = (Array.isArray(existing.screenshots) ? existing.screenshots : [])
-    .filter((entry) => !removed.has(filenameTail(entry?.filename)))
-    .sort(compareCaptureFlow);
+  const screenshots = orderCaptureFlow(
+    (Array.isArray(existing.screenshots) ? existing.screenshots : [])
+      .filter((entry) => !removed.has(filenameTail(entry?.filename)))
+  );
   const manifest = {
     ...existing,
     ...metadata,
@@ -296,6 +369,9 @@ export async function removeCaptureFolderManifestEntries(directoryHandle, filena
     screenshots
   };
   await writeCaptureFolderFile(directoryHandle, 'flow-manifest.json', JSON.stringify(manifest, null, 2));
+  if (screenshots.some((entry) => entry?.role)) {
+    await writeCaptureFolderActions(directoryHandle, manifest.sessionId, screenshots);
+  }
   return manifest;
 }
 

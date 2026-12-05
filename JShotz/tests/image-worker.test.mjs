@@ -111,6 +111,47 @@ test('reuses one full-size canvas when an API table is not needed', async () => 
   }
 });
 
+test('returns the picture without its API table as a separate PNG only when asked', async () => {
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+
+  globalThis.fetch = async () => ({ blob: async () => ({}) });
+  globalThis.createImageBitmap = async () => ({ width: 1280, height: 720, close() {} });
+  globalThis.document = {
+    createElement() {
+      const ctx = {
+        font: '', fillStyle: '', measureText: (text) => ({ width: text.length * 7 }),
+        fillText() {}, drawImage() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}
+      };
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ctx,
+        toDataURL: () => `data:image/png;base64,${canvas.height > 720 + 60 ? 'dGFsbA==' : 'c2hvcnQ='}`
+      };
+      return canvas;
+    }
+  };
+
+  try {
+    const row = { name: 'GET /a\n[200]', payload: 'p', response: 'r', outcome: 'success' };
+    const request = {
+      dataUrl: 'data:image/png;base64,c291cmNl', wantPng: true, wantJpeg: false,
+      apiRows: [row], titleBar: null, modal: null, trimBlankMargins: false
+    };
+    const without = await processCapture(request);
+    assert.equal(without.cleanPngDataUrl, null);
+    const withClean = await processCapture({ ...request, wantCleanPng: true });
+    assert.equal(withClean.pngDataUrl, 'data:image/png;base64,dGFsbA==', 'the main PNG keeps the table');
+    assert.equal(withClean.cleanPngDataUrl, 'data:image/png;base64,c2hvcnQ=', 'the clean PNG is the viewport alone');
+  } finally {
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+  }
+});
+
 test('draws API table parameter names in bold Verdana and their values in regular black Verdana', async () => {
   const originalDocument = globalThis.document;
   const originalFetch = globalThis.fetch;

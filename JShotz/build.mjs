@@ -1,9 +1,10 @@
-// Builds one package per browser family from the shared source in flow-screenshot-extension/.
+// Builds minified runtime-only packages; development sources remain unchanged.
 // Usage: node build.mjs
-import { mkdir, rm, cp, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdir, rm, readFile, writeFile, readdir } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
+import { prepareReleaseAsset, releaseAssets } from './tools/release-assets.mjs';
 
 const run = promisify(execFile);
 
@@ -29,8 +30,8 @@ const OUT = 'dist';
 
 // Files that only one browser family needs, so the other package stays clean.
 const TARGETS = {
-  'chrome-edge': { manifest: 'manifest.json', drop: ['manifest.firefox.json'] },
-  firefox: { manifest: 'manifest.firefox.json', drop: ['manifest.firefox.json', 'offscreen.html', 'offscreen.js'] }
+  'chrome-edge': { manifest: 'manifest.json', drop: [] },
+  firefox: { manifest: 'manifest.firefox.json', drop: ['offscreen.html', 'offscreen.js'] }
 };
 
 const sourceManifest = JSON.parse(await readFile(path.join(SRC, 'manifest.json'), 'utf8'));
@@ -44,19 +45,18 @@ await mkdir(OUT, { recursive: true });
 
 for (const [target, config] of Object.entries(TARGETS)) {
   const stage = path.join(OUT, target);
-  await cp(SRC, stage, { recursive: true });
-
-  if (config.manifest !== 'manifest.json') {
-    await cp(path.join(stage, config.manifest), path.join(stage, 'manifest.json'));
-  }
-  for (const file of config.drop) {
-    await rm(path.join(stage, file), { force: true });
-  }
-
-  const manifest = JSON.parse(await readFile(path.join(stage, 'manifest.json'), 'utf8'));
+  await mkdir(stage, { recursive: true });
+  const manifest = JSON.parse(await readFile(path.join(SRC, config.manifest), 'utf8'));
   if (manifest.version !== version) {
     throw new Error(`${config.manifest} is at ${manifest.version}, expected ${version}`);
   }
+  await writeFile(path.join(stage, 'manifest.json'), `${JSON.stringify(manifest)}\n`);
+  await Promise.all(releaseAssets.filter((file) => !config.drop.includes(file)).map(async (file) => {
+    const destination = path.join(stage, file);
+    await mkdir(path.dirname(destination), { recursive: true });
+    const contents = await readFile(path.join(SRC, file));
+    await writeFile(destination, await prepareReleaseAsset(file, contents));
+  }));
 
   const zip = path.resolve(OUT, `${packageName}-${version}-${target}.zip`);
   await compressArchive(

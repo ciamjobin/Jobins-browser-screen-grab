@@ -17,7 +17,12 @@ async function runExporter(search, frames = [
   const sourcePath = new URL('../flow-screenshot-extension/exporter.js', import.meta.url);
   const source = await readFile(sourcePath, 'utf8');
   const pageFieldsSource = await readFile(new URL('../flow-screenshot-extension/page-fields.js', import.meta.url), 'utf8');
+  const captureOrderSource = await readFile(new URL('../flow-screenshot-extension/capture-order.js', import.meta.url), 'utf8');
   const executable = source
+    .replace(
+      /import \{ orderCaptureFlow \} from '\.\/capture-order\.js';\s*/,
+      () => captureOrderSource.replace(/^export /gm, '') + '\n'
+    )
     .replace(
       /import \{ buildDocxParts \} from '\.\/docx\.js';\s*/,
       "const buildDocxParts = (pages) => { recordBuiltPages('docx', pages); return [new Uint8Array([4, 5, 6, 7])]; };\n"
@@ -27,7 +32,7 @@ async function runExporter(search, frames = [
       "const buildPdfParts = (pages) => { recordBuiltPages('pdf', pages); return [new Uint8Array([0, 1, 2, 3])]; };\n"
     )
     .replace(
-      /import \{ pageFieldsFor \} from '\.\/page-fields\.js';\s*/,
+      /import \{[^}]*\} from '\.\/page-fields\.js';\s*/,
       () => pageFieldsSource.replace(/^export /gm, '') + '\n'
     )
     .replace(
@@ -185,6 +190,35 @@ test('exports fallback PDF and Word files from one stored capture', async () => 
     'ui:false',
     'download:review.docx'
   ]);
+});
+
+test('exports Clean_ documents from the tab-viewport images, without API rows or Screen-only frames', async () => {
+  const outputs = encodeURIComponent(
+    JSON.stringify([
+      { format: 'pdf', filename: 'review.pdf' },
+      { format: 'pdf', filename: 'Clean_review.pdf', clean: true }
+    ])
+  );
+  const frame = (sequence, mode, extra = {}) => ({
+    sequence, title: `Step ${sequence}`, url: 'https://example.test/', time: `t${sequence}`,
+    base64: 'AAAA', width: 10, height: 10, mode, apiRows: [{ name: 'GET /a' }], ...extra
+  });
+  const { result, builtPages } = await runExporter(`?outputs=${outputs}`, [
+    frame(1, 'api'),
+    frame(2, 'screen', { cleanBase64: 'AAAA', cleanWidth: 4, cleanHeight: 3 }),
+    frame(3, 'screen'),
+    frame(4, 'screen', { viewportOnly: true })
+  ]);
+
+  assert.deepEqual(Array.from(result.savedOutputFilenames), ['review.pdf', 'Clean_review.pdf']);
+  const [regular, clean] = builtPages;
+  assert.equal(regular.pages.length, 4);
+  assert.equal(regular.pages[0].apiRows.length, 1);
+  assert.equal(clean.pages.length, 3, 'the Screen frame with no tab viewport is left out');
+  assert.ok(clean.pages.every((page) => page.apiRows.length === 0));
+  assert.deepEqual(clean.pages.map((page) => page.mode), ['Tab (viewport only)', 'Tab (viewport only)', 'Tab (viewport only)']);
+  assert.deepEqual([clean.pages[1].width, clean.pages[1].height], [4, 3], 'a Screen step uses its own viewport image');
+  assert.deepEqual([clean.pages[0].width, clean.pages[0].height], [10, 10]);
 });
 
 test('overwrites an explicitly designated interim output file', async () => {

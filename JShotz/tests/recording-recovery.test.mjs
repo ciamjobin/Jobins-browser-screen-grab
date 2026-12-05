@@ -4,7 +4,9 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
   requestReadWritePermissionFromUserGesture,
-  saveCaptureFolder
+  saveCaptureFolder,
+  scanCaptureFolder,
+  writeCaptureFolderManifest
 } from '../flow-screenshot-extension/capture-folder.js';
 
 let backgroundImportSequence = 0;
@@ -479,6 +481,7 @@ function createChrome() {
           }
           return {
             pngDataUrl: message.wantPng ? message.dataUrl : null,
+            cleanPngDataUrl: message.wantCleanPng ? message.dataUrl : null,
             jpeg: message.wantJpeg ? { base64: 'cHJvYmU=', width: 1, height: 1 } : null
           };
         }
@@ -868,10 +871,16 @@ test('recovers a recording after stale tab IDs, then pauses, continues, and capt
     const stopped = await sendMessage(messageListener, { type: 'STOP', keepFiles: true });
     assert.equal(stopped.recording, false);
     assert.deepEqual(fixture.revealedDownloads, []);
-    assert.equal(fixture.downloadRequests.length, 1);
+    assert.equal(fixture.downloadRequests.length, 2);
     assert.equal(fixture.downloadRequests[0].filename.endsWith('/flow-manifest.json'), true);
+    assert.equal(fixture.downloadRequests[1].filename.endsWith('/flow-actions.json'), true);
     assert.equal(fixture.downloadRequests.some((request) => request.filename.endsWith('/debug-log.txt')), false);
     const manifest = JSON.parse(Buffer.from(fixture.downloadRequests[0].url.split(',')[1], 'base64').toString('utf8'));
+    const actions = JSON.parse(Buffer.from(fixture.downloadRequests[1].url.split(',')[1], 'base64').toString('utf8'));
+    assert.ok(manifest.ledger && manifest.ledger.steps === manifest.screenshots.length, 'the manifest carries the step-ledger audit');
+    assert.equal(actions.actions.length, manifest.screenshots.length);
+    assert.ok(actions.actions.slice(-3).every((record) => record.role === 'common'));
+    assert.equal(fixture.downloadRequests.some((request) => request.filename.endsWith('/debug-log.txt')), false);
     assert.ok(manifest.debugLog.some((line) => line.includes('SESSION_PAUSED')));
     assert.ok(manifest.debugLog.some((line) => line.includes('SESSION_CONTINUED')));
     assert.ok(manifest.debugLog.some((line) => line.includes('CAPTURE_SKIPPED manual')));
@@ -927,7 +936,9 @@ test('captures after every combination of tab, API, and screen mode changes', as
     }
 
     assert.equal(fixture.screenWindowRequests.length, 1);
-    assert.equal(fixture.captureCount(), 4);
+    // Clean Document is on after the first API/Screen switch, so each of the two Screen captures
+    // also grabs the tab's own viewport for it.
+    assert.equal(fixture.captureCount(), 6);
     assert.equal(
       fixture.screenMessages.filter(({ type }) => type === 'SCREEN_BUFFER_CAPTURE').length,
       2
@@ -6042,7 +6053,7 @@ test('resumes a selected screenshot folder and writes the combined flow there', 
     );
     assert.match(resumed.captures[1].filename, /^002_/);
     assert.equal(fixture.downloadRequests.length, 0);
-    assert.ok([...folder.written.keys()].some((name) => /^002_.*\.png$/.test(name)));
+    assert.ok([...folder.written.keys()].some((name) => /^(Common_|DetailedDT_)?002_.*\.png$/.test(name)));
 
     folder.setPermission('denied');
     await loadBackground();
@@ -6059,14 +6070,14 @@ test('resumes a selected screenshot folder and writes the combined flow there', 
     assert.equal(downloadedWhileDisconnected.folderAccessNeeded, true);
     assert.equal(downloadedWhileDisconnected.lastError, null);
     assert.equal(fixture.downloadRequests.length, 1);
-    assert.match(fixture.downloadRequests[0].filename, /\/003_.*\.png$/);
+    assert.match(fixture.downloadRequests[0].filename, /\/(Common_|DetailedDT_)?003_.*\.png$/);
 
     const secondDownloadedCapture = await sendMessage(restartedMessageListener, { type: 'CAPTURE_NOW' });
     assert.equal(secondDownloadedCapture.recording, true);
     assert.equal(secondDownloadedCapture.sequence, 4);
     assert.equal(secondDownloadedCapture.folderAccessNeeded, true);
-    assert.equal(fixture.downloadRequests.length, 2);
-    assert.match(fixture.downloadRequests[1].filename, /\/004_.*\.png$/);
+    assert.equal(fixture.downloadRequests.filter(({ filename }) => !filename.includes('/Clean_')).length, 2);
+    assert.match(fixture.downloadRequests[1].filename, /\/(Common_|DetailedDT_)?004_.*\.png$/);
 
     folder.setPermission('granted');
     const reconnected = await sendMessage(restartedMessageListener, { type: 'RECONNECT_CAPTURE_FOLDER' });
@@ -6081,11 +6092,10 @@ test('resumes a selected screenshot folder and writes the combined flow there', 
 
     const stopped = await sendMessage(restartedMessageListener, { type: 'STOP', keepFiles: true });
     assert.equal(stopped.recording, false);
-    assert.equal(fixture.downloadRequests.length, 2);
+    assert.equal(fixture.downloadRequests.filter(({ filename }) => !filename.includes('/Clean_')).length, 2);
     assert.ok([...folder.written.keys()].some((name) => name.endsWith('.pdf')));
     const manifest = JSON.parse(folder.written.get('flow-manifest.json'));
-    assert.equal(manifest.screenshotCount, 5);
-    assert.deepEqual(manifest.screenshots.map((capture) => capture.sequence), [1, 2, 3, 4, 5]);
+    assert.equal(manifest.screenshotCount, 5);    assert.deepEqual(manifest.screenshots.map((capture) => capture.sequence), [1, 2, 3, 4, 5]);
     assert.equal(manifest.screenshots[0].actionAt, '2026-09-12T09:59:59.000Z');
     assert.equal(folder.written.has('JShotz-interim.pdf'), false);
   } finally {
@@ -7065,10 +7075,9 @@ test('reconnects an active recording to an empty selected capture folder', async
 
     const captured = await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
     assert.equal(captured.sequence, 1);
-    assert.ok([...folder.written.keys()].some((name) => /^001_.*\.png$/.test(name)));
+    assert.ok([...folder.written.keys()].some((name) => /^(Common_|DetailedDT_)?001_.*\.png$/.test(name)));
 
-    folder.setReportedPermission('prompt');
-    const saved = await sendMessage(messageListener, { type: 'SAVE_FLOW' });
+    folder.setReportedPermission('prompt');    const saved = await sendMessage(messageListener, { type: 'SAVE_FLOW' });
     assert.equal(saved.lastError, null);
     assert.equal(saved.folderAccessNeeded, false);
     assert.match(saved.savedPdfFilename, /^session_before_crash_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.pdf$/);
@@ -7079,7 +7088,7 @@ test('reconnects an active recording to an empty selected capture folder', async
     assert.equal(continued.recording, true);
     assert.equal(continued.outputFolder.name, folder.directoryHandle.name);
     assert.equal(continued.sequence, 2);
-    assert.ok([...folder.written.keys()].some((name) => /^002_.*\.png$/.test(name)));
+    assert.ok([...folder.written.keys()].some((name) => /^(Common_|DetailedDT_)?002_.*\.png$/.test(name)));
 
     folder.setPermission('denied');
     const denied = await sendMessage(messageListener, { type: 'SAVE_FLOW' });
@@ -7142,7 +7151,7 @@ test('inserts clipboard screenshots in sequence and includes their heading and i
     assert.equal(fixture.offscreenMessages[1].titleBar, null);
     assert.deepEqual(fixture.offscreenMessages[1].apiRows, []);
     assert.equal(fixture.offscreenMessages[1].dataUrl, dataUrl);
-    assert.equal([...folder.written.keys()].filter((name) => name.endsWith('.png')).length, 4);
+    assert.equal([...folder.written.keys()].filter((name) => name.endsWith('.png') && !name.startsWith('Clean_')).length, 4);
 
     // A worker restart must retain clipboard frames and their heading before export.
     await loadBackground();
@@ -7518,6 +7527,443 @@ test('versions evidence documents in the prior Downloads session directory', asy
     assert.equal(output.filename, `flow-captures/${fixture.sessionId}/${evidence.savedPdfFilename}`);
     assert.ok(fixture.downloadSearchQueries.some((query) => Object.keys(query).length === 0));
     assert.deepEqual(fixture.downloadUiEvents, ['ui:false', 'ui:true']);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+const CLEAN_TEST_SETTINGS = {
+  captureMode: 'api',
+  captureOnClick: true,
+  captureOnScroll: true,
+  captureApi: true,
+  stampTimestamp: false,
+  fullPage: false,
+  savePng: true,
+  savePdf: true,
+  cleanDocument: true
+};
+
+// API frame (viewport + API table), a Screen frame with its own tab viewport, and a Screen frame without one.
+function cleanTestFrames() {
+  const base = { url: 'https://example.test/flow', note: '', base64: 'cHJvYmU=', width: 1, height: 1 };
+  return {
+    'flowRecorderFrames:1': {
+      ...base, sequence: 1, title: 'Api step', mode: 'api', time: '2026-09-14 20:00 UTC',
+      apiRows: [{ name: 'GET /a\n[200]', origin: 'Origin: x', headers: 'Accept: a', payload: 'p', response: 'r', outcome: 'success' }]
+    },
+    'flowRecorderFrames:2': {
+      ...base, sequence: 2, title: 'Screen step', mode: 'screen', time: '2026-09-14 20:01 UTC',
+      cleanBase64: 'Y2xlYW4=', cleanWidth: 2, cleanHeight: 2
+    },
+    'flowRecorderFrames:3': { ...base, sequence: 3, title: 'Screen without viewport', mode: 'screen', time: '2026-09-14 20:02 UTC' }
+  };
+}
+
+function pdfPageCount(bytes) {
+  return Number(/\/Count (\d+)/.exec(Buffer.from(bytes).toString('latin1'))?.[1]);
+}
+
+test('Clean Document turns on for API and Screen, survives a switch to Tab, and ends with the recording', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    let state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    assert.equal(state.settings.cleanDocument, false);
+
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(state.settings.cleanDocument, true);
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'tab' } });
+    assert.equal(state.settings.cleanDocument, true, 'stays on after leaving API mode');
+
+    const stopped = await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    assert.equal(stopped.settings.cleanDocument, false);
+    assert.equal(stopped.completedEvidence.cleanDocument, true);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('stop writes Clean_ PDF and Word copies made of tab-viewport screens, then evidence generation repeats them', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalIndexedDb = globalThis.indexedDB;
+  const fixture = createChrome();
+  const folder = createResumeFolder({ withPreviousCapture: false });
+  globalThis.chrome = fixture.chrome;
+  globalThis.indexedDB = createIndexedDb();
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true,
+        tabId: fixture.liveTab.id,
+        windowId: fixture.liveTab.windowId,
+        sessionId: fixture.sessionId,
+        sequence: 3,
+        captures: [1, 2, 3].map((sequence) => ({ sequence, title: `Step ${sequence}` })),
+        outputFolder: { name: folder.directoryHandle.name },
+        settings: CLEAN_TEST_SETTINGS
+      },
+      ...cleanTestFrames()
+    });
+    await saveCaptureFolder(folder.directoryHandle);
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+
+    const stopped = await sendMessage(messageListener, {
+      type: 'STOP', keepFiles: true, outputFilename: 'Review', outputFormats: ['pdf', 'docx']
+    });
+    assert.deepEqual(stopped.savedOutputFilenames, ['Review.pdf', 'Review.docx', 'Clean_Review.pdf', 'Clean_Review.docx']);
+    assert.equal(pdfPageCount(folder.written.get('Review.pdf')), 3);
+    const cleanPdf = Buffer.from(folder.written.get('Clean_Review.pdf')).toString('latin1');
+    assert.equal(pdfPageCount(folder.written.get('Clean_Review.pdf')), 2, 'the screen frame without a viewport is left out');
+    assert.ok(!cleanPdf.includes('API calls in this step'), 'no API table in the clean copy');
+    assert.match(cleanPdf, /Tab \\\(viewport only\\\)/);
+    assert.deepEqual(Array.from(folder.written.get('Clean_Review.docx').subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04]);
+    assert.equal(stopped.settings.cleanDocument, false);
+    assert.equal(stopped.completedEvidence.cleanDocument, true);
+
+    const evidence = await sendMessage(messageListener, {
+      type: 'GENERATE_EVIDENCE', outputFilename: 'package', outputFormats: ['pdf']
+    });
+    assert.deepEqual(evidence.savedOutputFilenames, ['package.pdf', 'Clean_package.pdf']);
+    assert.ok(folder.written.has('Clean_package.pdf'));
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.indexedDB = originalIndexedDb;
+  }
+});
+
+test('Downloads evidence asks the exporter for Clean_ copies in the same session folder', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: false,
+        sessionId: fixture.sessionId,
+        sequence: 3,
+        captures: [1, 2, 3].map((sequence) => ({ sequence, title: `Step ${sequence}` })),
+        completedEvidence: {
+          sessionId: fixture.sessionId,
+          captureCount: 3,
+          outputFolderName: null,
+          downloadDirectory: `flow-captures/${fixture.sessionId}`,
+          completedAt: '2026-09-14T20:00:00.000Z',
+          cleanDocument: true
+        },
+        settings: { ...CLEAN_TEST_SETTINGS, cleanDocument: false }
+      },
+      ...cleanTestFrames()
+    });
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+
+    const evidence = await sendMessage(messageListener, {
+      type: 'GENERATE_EVIDENCE', outputFilename: 'review', outputFormats: ['pdf', 'docx']
+    });
+    assert.equal(evidence.lastError, null);
+    const outputs = JSON.parse(
+      new URL(fixture.exportRequests.at(-1).url, 'https://extension.test').searchParams.get('outputs')
+    );
+    const dir = `flow-captures/${fixture.sessionId}`;
+    assert.deepEqual(outputs.filter((output) => !output.clean).map((output) => output.filename.replace(`${dir}/`, '')),
+      evidence.savedOutputFilenames.filter((name) => !name.startsWith('Clean_')));
+    assert.deepEqual(outputs.filter((output) => output.clean).map((output) => output.filename),
+      evidence.savedOutputFilenames.filter((name) => name.startsWith('Clean_')).map((name) => `${dir}/${name}`));
+    assert.equal(outputs.filter((output) => output.clean).length, 2);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('no Clean_ copy is made when no screenshot has a tab-viewport version', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    const frames = cleanTestFrames();
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: false,
+        sessionId: fixture.sessionId,
+        sequence: 1,
+        captures: [{ sequence: 3, title: 'Screen without viewport' }],
+        completedEvidence: {
+          sessionId: fixture.sessionId, captureCount: 1, outputFolderName: null,
+          downloadDirectory: `flow-captures/${fixture.sessionId}`, completedAt: '2026-09-14T20:00:00.000Z',
+          cleanDocument: true
+        },
+        settings: CLEAN_TEST_SETTINGS
+      },
+      'flowRecorderFrames:3': frames['flowRecorderFrames:3']
+    });
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    const evidence = await sendMessage(messageListener, {
+      type: 'GENERATE_EVIDENCE', outputFilename: 'review', outputFormats: ['pdf']
+    });
+    assert.equal(evidence.savedOutputFilenames.length, 1);
+    assert.ok(fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('CLEAN_DOCUMENT_SKIPPED')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a Screen capture with Clean Document grabs and stores the tab viewport beside the screen frame', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...fixture.storageSnapshot().flowRecorderState,
+        streamActive: true,
+        screenShareStatus: 'healthy',
+        screenShareId: 'screen-fixture-0',
+        screenWindowId: 71,
+        settings: {
+          ...fixture.storageSnapshot().flowRecorderState.settings,
+          captureMode: 'screen',
+          savePng: false,
+          cleanDocument: true
+        }
+      }
+    });
+    const before = fixture.captureCount();
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Continue', actionAt: Date.now() },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(
+      () => fixture.storageSnapshot()['flowRecorderFrames:41'],
+      'The Screen capture was not stored.'
+    );
+    assert.equal(fixture.captureCount(), before + 1, 'one extra tab-viewport grab');
+    const frame = fixture.storageSnapshot()['flowRecorderFrames:41'];
+    assert.equal(frame.mode, 'screen');
+    assert.equal(frame.cleanBase64, 'cHJvYmU=');
+    assert.equal(frame.cleanWidth, 1);
+    const [screenCall, cleanCall] = fixture.offscreenMessages;
+    assert.equal(cleanCall.wantPng, false);
+    assert.deepEqual(cleanCall.apiRows, []);
+    assert.equal(cleanCall.highlight, null);
+    assert.ok(screenCall);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a DevTools capture saves a DetailedDT and a Clean screenshot and deletes both together', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    const base = fixture.storageSnapshot().flowRecorderState;
+    await fixture.setStorage({
+      flowRecorderState: {
+        ...base,
+        streamActive: true,
+        screenShareStatus: 'healthy',
+        screenShareId: 'screen-fixture-0',
+        screenWindowId: 71,
+        settings: { ...base.settings, captureMode: 'screen', savePng: true, cleanDocument: true }
+      }
+    });
+    await sendMessage(
+      messageListener,
+      { type: 'CLICK_CAPTURE', reason: 'click', label: 'Continue', actionAt: Date.now() },
+      { tab: fixture.liveTab }
+    );
+    await waitForCondition(
+      () => fixture.storageSnapshot()['flowRecorderFrames:41'],
+      'The Screen capture was not stored.'
+    );
+    const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+    const capture = state.captures.find(({ sequence }) => sequence === 41);
+    const pngs = fixture.downloadRequests.map(({ filename }) => filename.split('/').pop()).filter((name) => name.endsWith('.png'));
+    assert.deepEqual(pngs.map((name) => name.split('_')[0]), ['DetailedDT', 'Clean']);
+    assert.equal(capture.role, 'detailedDT');
+    assert.match(capture.filename, /\/DetailedDT_041_/);
+    assert.match(capture.cleanFilename, /\/Clean_041_/);
+    assert.ok(Number.isSafeInteger(capture.cleanDownloadId));
+    assert.equal(fixture.storageSnapshot()['flowRecorderFrames:41'].role, 'detailedDT');
+    const storedFrame = fixture.storageSnapshot()['flowRecorderFrames:41'];
+    assert.equal(storedFrame.reason, 'click');
+    assert.ok(Number.isSafeInteger(storedFrame.requestEpoch));
+    assert.equal(capture.requestEpoch, storedFrame.requestEpoch);
+    assert.equal(capture.requestSequence, storedFrame.requestSequence);
+
+    const after = await sendMessage(messageListener, {
+      type: 'DELETE_CAPTURES', sessionId: state.sessionId, sequences: [41]
+    });
+    assert.equal(after.lastError, null);
+    assert.ok(fixture.removedDownloads.includes(capture.downloadId));
+    assert.ok(fixture.removedDownloads.includes(capture.cleanDownloadId));
+    assert.ok(!after.downloadIds.includes(capture.cleanDownloadId));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('an API capture saves a DetailedAPI screenshot with its table and a Clean one without it', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api', savePng: true } });
+    await sendMessage(messageListener, {
+      type: 'API_CAPTURE',
+      detail: { outcome: 'success', url: 'https://example.test/api/a', method: 'GET', status: 200, body: '{}' }
+    }, { tab: fixture.liveTab, url: fixture.liveTab.url });
+    await sendMessage(messageListener, { type: 'CLICK_CAPTURE', reason: 'click', label: 'Go' }, { tab: fixture.liveTab });
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The API capture was not stored.');
+    const request = fixture.offscreenMessages.find((message) => message.apiRows?.length);
+    assert.equal(request.wantCleanPng, true);
+    const names = fixture.downloadRequests.map(({ filename }) => filename.split('/').pop()).filter((name) => name.endsWith('.png'));
+    assert.deepEqual(names.map((name) => name.split('_')[0]), ['DetailedAPI', 'Clean']);
+    assert.equal(fixture.storageSnapshot()['flowRecorderFrames:41'].role, 'detailedAPI');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a manual Clean Document uncheck survives mode switches until the recording stops', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(messageListener, { type: 'GET_STATE' });
+    let state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(state.settings.cleanDocument, true);
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { cleanDocument: false } });
+    assert.equal(state.settings.cleanDocument, false);
+    assert.equal(state.settings.cleanDocumentOptOut, true);
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'tab' } });
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(state.settings.cleanDocument, false, 'switching modes does not re-enable it');
+
+    await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+    const names = fixture.downloadRequests.map(({ filename }) => filename.split('/').pop()).filter((name) => name.endsWith('.png'));
+    assert.ok(names.every((name) => /^\d{3}_/.test(name)), 'no prefixes without Clean Document');
+
+    state = await sendMessage(messageListener, { type: 'SET_SETTINGS', settings: { cleanDocument: true } });
+    assert.equal(state.settings.cleanDocumentOptOut, false);
+    const stopped = await sendMessage(messageListener, { type: 'STOP', keepFiles: true, createPdf: false });
+    assert.equal(stopped.settings.cleanDocumentOptOut, false);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a Detailed screenshot and its Clean twin resume as one step and the actions file records both', async () => {
+  const folder = createResumeFolder({ withPreviousCapture: false });
+  const png = Uint8Array.from([112, 114, 111, 98, 101]);
+  const entries = [
+    { sequence: 1, title: 'Home', reason: 'click', label: 'Open', mode: 'tab', role: 'common',
+      actionAt: '2026-09-12T10:00:00.000Z', filename: 'Common_001_a_Home.png' },
+    { sequence: 2, title: 'Form', reason: 'click', label: 'Save', mode: 'screen', role: 'detailedDT',
+      actionAt: '2026-09-12T10:00:05.000Z', filename: 'DetailedDT_002_b_Form.png', cleanFilename: 'Clean_002_b_Form.png' }
+  ];
+  for (const name of ['Common_001_a_Home.png', 'DetailedDT_002_b_Form.png', 'Clean_002_b_Form.png']) {
+    folder.addFile(name, png, 'image/png');
+  }
+  await writeCaptureFolderManifest(folder.directoryHandle, 'session_x', entries);
+
+  const actions = JSON.parse(folder.written.get('flow-actions.json'));
+  assert.deepEqual(actions.actions.map(({ order, role }) => [order, role]), [[1, 'common'], [2, 'detailedDT']]);
+  assert.deepEqual(actions.actions[0].documents, { regular: 'Common_001_a_Home.png', clean: 'Common_001_a_Home.png' });
+  assert.deepEqual(actions.actions[1].documents, { regular: 'DetailedDT_002_b_Form.png', clean: 'Clean_002_b_Form.png' });
+
+  const restored = await scanCaptureFolder(folder.directoryHandle);
+  assert.equal(restored.captures.length, 2, 'the Clean twin is not a separate step');
+  assert.equal(restored.captures[1].entry.role, 'detailedDT');
+  assert.equal(restored.captures[1].cleanFileHandle.name, 'Clean_002_b_Form.png');
+  assert.equal(restored.captures[0].cleanFileHandle, null);
+});
+
+test('a modal click uses the picture taken when the pointer went down, but only if it was taken before the click', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'GET_STATE' });
+    const tab = { tab: fixture.liveTab, url: fixture.liveTab.url };
+    const modal = { left: 10, top: 10, width: 300, height: 200, viewportWidth: 1280, viewportHeight: 720, compact: true };
+    const before = fixture.captureCount();
+
+    await sendMessage(listener, { type: 'PRE_CLICK_GRAB', pageUrl: fixture.liveTab.url }, tab);
+    await waitForCondition(() => fixture.captureCount() === before + 1, 'The pre-click picture was not taken.');
+    await sendMessage(
+      listener,
+      { type: 'CLICK_CAPTURE', reason: 'modal-click', label: 'Done', modal, actionAt: Date.now() + 20, pageUrl: fixture.liveTab.url },
+      tab
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The modal click was not stored.');
+    assert.equal(fixture.captureCount(), before + 1, 'the click reused the earlier picture instead of taking another');
+    const used = fixture.storageSnapshot()['flowRecorderFrames:41'];
+    assert.equal(used.reason, 'modal-click');
+    assert.ok(used.imageLagMs <= 0, `taken before the click (lag ${used.imageLagMs})`);
+
+    // A picture older than the window is not trusted: the click takes its own.
+    await sendMessage(listener, { type: 'PRE_CLICK_GRAB', pageUrl: fixture.liveTab.url }, tab);
+    await waitForCondition(() => fixture.captureCount() === before + 2, 'The second pre-click picture was not taken.');
+    await sendMessage(
+      listener,
+      { type: 'CLICK_CAPTURE', reason: 'modal-click', label: 'Close', modal, actionAt: Date.now() - 9000, pageUrl: fixture.liveTab.url },
+      tab
+    );
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:42'], 'The second modal click was not stored.');
+    assert.equal(fixture.captureCount(), before + 3);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('records how far from its action every screenshot was taken', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'GET_STATE' });
+    await sendMessage(listener, { type: 'CLICK_CAPTURE', reason: 'click', label: 'Save', actionAt: Date.now() }, { tab: fixture.liveTab });
+    await waitForCondition(() => fixture.storageSnapshot()['flowRecorderFrames:41'], 'The click was not stored.');
+    const frame = fixture.storageSnapshot()['flowRecorderFrames:41'];
+    assert.ok(Number.isFinite(frame.imageLagMs), 'a click records its lag');
+    const state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.captures.find(({ sequence }) => sequence === 41).imageLagMs, frame.imageLagMs);
+    await sendMessage(listener, { type: 'CAPTURE_NOW' });
+    const manual = fixture.storageSnapshot()['flowRecorderFrames:42'];
+    assert.ok(Number.isFinite(manual.imageLagMs), 'a manual capture records its lag');
   } finally {
     globalThis.chrome = originalChrome;
   }

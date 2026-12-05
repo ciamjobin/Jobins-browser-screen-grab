@@ -1,4 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { inflateRawSync } from 'node:zlib';
+import { prepareReleaseAsset, releaseAssets } from './tools/release-assets.mjs';
 
 const CHROMIUM_ONLY_PERMS = new Set(['offscreen', 'downloads.ui', 'debugger']);
 let failed = false;
@@ -8,7 +11,7 @@ const check = (label, ok, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ' :: ' + detail : ''}`);
 };
 
-function zipEntryNames(archive) {
+function zipEntries(archive) {
   let endOfDirectory = -1;
   for (let offset = archive.length - 22; offset >= Math.max(0, archive.length - 65557); offset -= 1) {
     if (archive.readUInt32LE(offset) === 0x06054b50) {
@@ -19,7 +22,7 @@ function zipEntryNames(archive) {
   if (endOfDirectory < 0) throw new Error('ZIP end-of-central-directory record is missing.');
 
   const entryCount = archive.readUInt16LE(endOfDirectory + 10);
-  const names = new Set();
+  const entries = new Map();
   let offset = archive.readUInt32LE(endOfDirectory + 16);
   for (let index = 0; index < entryCount; index += 1) {
     if (archive.readUInt32LE(offset) !== 0x02014b50) {
@@ -28,10 +31,32 @@ function zipEntryNames(archive) {
     const nameLength = archive.readUInt16LE(offset + 28);
     const extraLength = archive.readUInt16LE(offset + 30);
     const commentLength = archive.readUInt16LE(offset + 32);
-    names.add(archive.subarray(offset + 46, offset + 46 + nameLength).toString('utf8'));
+    const name = archive.subarray(offset + 46, offset + 46 + nameLength).toString('utf8').replace(/\\/g, '/');
+    const method = archive.readUInt16LE(offset + 10);
+    const compressedSize = archive.readUInt32LE(offset + 20);
+    const uncompressedSize = archive.readUInt32LE(offset + 24);
+    const localOffset = archive.readUInt32LE(offset + 42);
+    if (archive.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('ZIP local-file record is invalid.');
+    const dataOffset = localOffset + 30 + archive.readUInt16LE(localOffset + 26) + archive.readUInt16LE(localOffset + 28);
+    const compressed = archive.subarray(dataOffset, dataOffset + compressedSize);
+    if (method !== 0 && method !== 8) throw new Error(`Unsupported ZIP compression method: ${method}`);
+    const contents = method === 8 ? inflateRawSync(compressed) : compressed;
+    if (contents.length !== uncompressedSize) throw new Error(`ZIP entry size is invalid: ${name}`);
+    if (entries.has(name)) throw new Error(`Duplicate ZIP entry: ${name}`);
+    entries.set(name, contents);
     offset += 46 + nameLength + extraLength + commentLength;
   }
-  return names;
+  return entries;
+}
+
+async function listFiles(directory, prefix = '') {
+  const files = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) files.push(...await listFiles(path.join(directory, entry.name), relative));
+    else files.push(relative);
+  }
+  return files;
 }
 
 const chromium = JSON.parse(await readFile('dist/chrome-edge/manifest.json', 'utf8'));
@@ -53,6 +78,12 @@ const bad = firefox.permissions.filter((p) => CHROMIUM_ONLY_PERMS.has(p));
 check('no Chromium-only permissions', bad.length === 0, bad.join(','));
 check('versions match', chromium.version === firefox.version, `${chromium.version} vs ${firefox.version}`);
 check('names match', chromium.name === firefox.name, `${chromium.name} vs ${firefox.name}`);
+
+const sourceDirectory = 'flow-screenshot-extension';
+const background = await readFile(path.join(sourceDirectory, 'background.js'), 'utf8');
+const captureWindow = await readFile(path.join(sourceDirectory, 'capture-window.js'), 'utf8');
+const devtools = await readFile(path.join(sourceDirectory, 'devtools.js'), 'utf8');
+const exporter = await readFile(path.join(sourceDirectory, 'exporter.js'), 'utf8');
 
 // Every file a manifest references must exist in that package.
 for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]) {
@@ -86,12 +117,30 @@ for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]
     check(`${name}: ${ref} exists`, ok);
   }
 
-  const background = await readFile(`dist/${name}/background.js`, 'utf8');
-  const captureWindow = await readFile(`dist/${name}/capture-window.js`, 'utf8');
-  const devtools = await readFile(`dist/${name}/devtools.js`, 'utf8');
-  const exporter = await readFile(`dist/${name}/exporter.js`, 'utf8');
-  check(`${name}: output worker opens in an inactive tab`, /active:\s*false/.test(background));
-  check(`${name}: output worker avoids popup windows`, !/windows\.create\(\{\s*url:\s*`exporter\.html/.test(background));
+  const expectedFiles = new Set([
+    'manifest.json',
+    ...releaseAssets.filter((file) => name !== 'firefox' || !['offscreen.html', 'offscreen.js'].includes(file))
+  ]);
+  const stagedFiles = await listFiles(path.join('dist', name));
+  check(`${name}: only runtime files staged`, stagedFiles.length === expectedFiles.size && stagedFiles.every((file) => expectedFiles.has(file)));
+  const archive = zipEntries(await readFile(path.join('dist', `JShotz-${manifest.version}-${name}.zip`)));
+  const archivedFiles = [...archive.keys()].filter((file) => !file.endsWith('/'));
+  check(`${name}: ZIP contains only runtime files and no source maps`, archivedFiles.length === expectedFiles.size && archivedFiles.every((file) => expectedFiles.has(file)));
+  for (const file of expectedFiles) {
+    const original = await readFile(path.join(sourceDirectory, file === 'manifest.json' && name === 'firefox' ? 'manifest.firefox.json' : file));
+    const expected = file === 'manifest.json'
+      ? Buffer.from(`${JSON.stringify(JSON.parse(original))}\n`)
+      : await prepareReleaseAsset(file, original);
+    check(`${name}: ${file} matches release transformation`,
+      (await readFile(path.join('dist', name, file))).equals(expected) && archive.get(file)?.equals(expected));
+    if (file.endsWith('.js') || file.endsWith('.css')) {
+      check(`${name}: ${file} has no source map reference`, !expected.includes('sourceMappingURL'));
+    }
+  }
+
+  // Structural checks use private source; byte comparisons above validate its release transformation.
+  check(`${name} source: output worker opens in an inactive tab`, /active:\s*false/.test(background));
+  check(`${name} source: output worker avoids popup windows`, !/windows\.create\(\{\s*url:\s*`exporter\.html/.test(background));
   check(
     `${name}: output downloads suppress browser UI`,
     /setUiOptions\(\{\s*enabled:\s*false\s*\}\)/.test(exporter)
@@ -111,31 +160,33 @@ for (const [name, manifest] of [['chrome-edge', chromium], ['firefox', firefox]]
 }
 
 // The Firefox package must not ship or reference the offscreen document.
-const fxBg = await readFile('dist/firefox/background.js', 'utf8');
 check('firefox: offscreen.js absent',
   await readFile('dist/firefox/offscreen.js').then(() => false, () => true));
 check('firefox: image-worker.js shipped',
   await readFile('dist/firefox/image-worker.js').then(() => true, () => false));
-check('background guards chrome.offscreen', fxBg.includes("typeof chrome.offscreen !== 'undefined'"));
+check('source background guards chrome.offscreen', background.includes("typeof chrome.offscreen !== 'undefined'"));
 
 const teamReleaseName = `JShotz-${chromium.version}-team-release.zip`;
 const teamRelease = await readFile(`dist/${teamReleaseName}`).then((archive) => archive, () => null);
 check('team release bundle exists', !!teamRelease, teamReleaseName);
 if (teamRelease) {
-  let entries = new Set();
+  let entries = new Map();
   try {
-    entries = zipEntryNames(teamRelease);
+    entries = zipEntries(teamRelease);
     check('team release ZIP structure', true);
   } catch (error) {
     check('team release ZIP structure', false, error.message);
   }
-  for (const expected of [
+  const expectedFiles = [
     `JShotz-${chromium.version}-chrome-edge.zip`,
     `JShotz-${chromium.version}-firefox.zip`,
     `JShotz-Quick-Guide-v${chromium.version}.pdf`,
     `JShotz-User-Guide-v${chromium.version}.pdf`
-  ]) {
-    check(`team release: ${expected} exists`, entries.has(expected));
+  ];
+  check('team release: only browser packages and PDF guides included', entries.size === expectedFiles.length);
+  for (const expected of expectedFiles) {
+    const file = expected.endsWith('.zip') ? path.join('dist', expected) : expected;
+    check(`team release: ${expected} matches verified file`, entries.get(expected)?.equals(await readFile(file)));
   }
 }
 
