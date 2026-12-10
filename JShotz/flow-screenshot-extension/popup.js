@@ -103,7 +103,8 @@ const controls = {
   fullPage: document.getElementById('fullPage'),
   savePng: document.getElementById('savePng'),
   savePdf: document.getElementById('savePdf'),
-  cleanDocument: document.getElementById('cleanDocument')
+  cleanDocument: document.getElementById('cleanDocument'),
+  mobileApiTable: document.getElementById('mobileApiTable')
 };
 
 function hasExtensionRuntime() {
@@ -295,7 +296,8 @@ function readSettings() {
     fullPage: controls.fullPage.checked,
     savePng: controls.savePng.checked,
     savePdf: controls.savePdf.checked,
-    cleanDocument: controls.cleanDocument.checked
+    cleanDocument: controls.cleanDocument.checked,
+    mobileApiTable: controls.mobileApiTable.checked
   };
 }
 
@@ -337,11 +339,22 @@ async function checkedSessionFolderName(folderName) {
 }
 
 function updateCaptureOptionsSummary() {
-  const optionControls = Object.values(controls).filter((control) => control.type === 'checkbox');
+  const optionControls = Object.values(controls).filter(
+    (control) => control.type === 'checkbox' && !control.closest('.check')?.hidden
+  );
   const selectedCount = optionControls.filter((control) => control.checked).length;
   captureOptionsSummaryEl.textContent = `${selectedCount} selected`;
   for (const control of optionControls) {
     control.closest('[role="option"]')?.setAttribute('aria-selected', String(control.checked));
+  }
+}
+
+function setMobileFlagVisibility(mobile) {
+  for (const [name, control] of Object.entries(controls)) {
+    if (control.type !== 'checkbox') continue;
+    const option = control.closest('.check');
+    if (!option) continue;
+    option.hidden = mobile && name !== 'mobileApiTable';
   }
 }
 
@@ -860,6 +873,21 @@ function renderMemoryStatus(state) {
 function render(state) {
   const devToolsJustOpened = Boolean(state?.devToolsOpen) && !renderedState?.devToolsOpen;
   const recordingJustStopped = Boolean(renderedState?.recording) && !state?.recording;
+  if (recordingJustStopped) {
+    captureModeChosenByUser = false;
+    cleanDocumentDefaultMode = '';
+    pendingOutputAction = null;
+    returnToStopChoice = false;
+    document.getElementById('captureOptions').open = false;
+    const mobileWarning = document.getElementById('mobileModeWarning');
+    if (mobileWarning.open) mobileWarning.close('cancel');
+    for (const prompt of [confirmEl, filenamePromptEl, deleteConfirmEl, sessionFolderPromptEl, deleteCapturesConfirmEl]) {
+      prompt.hidden = true;
+    }
+    mainActionsEl.classList.remove('awaiting-stop-choice', 'awaiting-session-folder');
+    mainActionsEl.hidden = false;
+    resetSessionFolderConflict();
+  }
   renderedState = state ?? null;
   diagnosticLogWarningEl.hidden = !state?.diagnosticLogError;
   diagnosticLogWarningEl.textContent = state?.diagnosticLogError || '';
@@ -868,6 +896,10 @@ function render(state) {
   const recording = sessionRecording && !recordingElsewhere;
   const paused = recording && Boolean(state?.paused);
   const settings = state?.settings ?? {};
+  const mobile = settings.captureMode === 'mobile';
+  // An idle Mobile selection stays changeable; only a started (or interrupted) flow is locked.
+  const mobileFlowActive = sessionRecording || Boolean(state?.interruptedRecording);
+  const mobileLocked = mobileFlowActive && (mobile || Boolean(state?.mobileModeLocked));
   currentSettings = settings;
   syncCaptureSelection(state?.sessionId ?? null, state?.captures ?? [], state?.pdfExcludedSequences);
   renderFullPageProgress(state?.fullPageProgress);
@@ -875,7 +907,7 @@ function render(state) {
 
   // Polling must not steal a control the user is currently interacting with.
   const apply = (control, assign) => {
-    if (document.activeElement !== control) assign();
+    if (recordingJustStopped || document.activeElement !== control) assign();
   };
   const screenOption = controls.captureMode.querySelector('option[value="screen"]');
   const screenAvailable = Boolean(state?.devToolsOpen);
@@ -892,11 +924,12 @@ function render(state) {
   devToolsStatusEl.textContent = '';
   if (!sessionRecording && devToolsJustOpened) captureModeChosenByUser = false;
   apply(controls.captureMode, () => {
+    if (document.getElementById('mobileModeWarning').open) return;
     const selectedOption = controls.captureMode.selectedOptions[0];
     if (!sessionRecording && captureModeChosenByUser && controls.captureMode.value && !selectedOption?.disabled) return;
     // With DevTools open, Screen + DevTools is the right source, so it is preselected for a new
     // recording unless the user has deliberately picked another mode in this popup.
-    const preferredMode = !sessionRecording && screenAvailable
+    const preferredMode = mobileLocked || (!sessionRecording && mobile) ? 'mobile' : !sessionRecording && screenAvailable
       ? 'screen'
       : !sessionRecording && settings.devToolsCaptureRequested && screenSelectable
         ? 'screen'
@@ -915,11 +948,15 @@ function render(state) {
   apply(controls.fullPage, () => (controls.fullPage.checked = settings.fullPage !== false));
   apply(controls.savePng, () => (controls.savePng.checked = settings.savePng !== false));
   apply(controls.savePdf, () => (controls.savePdf.checked = settings.savePdf !== false));
+  apply(controls.mobileApiTable, () => (controls.mobileApiTable.checked = settings.mobileApiTable === true));
 
   // Clean Document is switched on whenever API or Screen (DevTools) capture becomes the selected
   // source, and the recorder keeps it on until the recording stops.
   if (recordingJustStopped) cleanDocumentDefaultMode = '';
   const shownMode = controls.captureMode.value;
+  setMobileFlagVisibility(shownMode === 'mobile');
+  const mobileApiFlagEl = document.getElementById('mobileApiTableFlag');
+  mobileApiFlagEl.hidden = shownMode !== 'mobile';
   let cleanDocumentOn = settings.cleanDocument === true;
   if (state && !sessionRecording && shownMode && shownMode !== cleanDocumentDefaultMode) {
     cleanDocumentDefaultMode = shownMode;
@@ -934,6 +971,12 @@ function render(state) {
   for (const control of Object.values(controls)) {
     control.disabled = standalonePopup || recordingElsewhere;
   }
+  if (mobileLocked) {
+    for (const control of Object.values(controls)) control.disabled = true;
+    controls.mobileApiTable.disabled = standalonePopup || recordingElsewhere;
+  }
+  document.getElementById('mobileModeHint').hidden = controls.captureMode.value !== 'mobile' && !mobileLocked;
+  document.getElementById('shortcutSummary').hidden = controls.captureMode.value === 'mobile' || mobileLocked;
   shortcutHintEl.hidden = controls.captureMode.value !== 'screen';
 
   const reconnectingFolder = canReconnectCaptureFolder(state);
@@ -950,7 +993,8 @@ function render(state) {
     const modeLabels = {
       tab: 'Tab viewport only',
       api: 'API + Screenshot (browser tab + API calls; not the DevTools screen)',
-      screen: 'Screen / window (DevTools + taskbar)'
+      screen: 'Screen / window (DevTools + taskbar)',
+      mobile: 'Mobile Mode (Perfecto visual changes; locked until recording stops)'
     };
     const screenPending = screenRecoveryRequired(state, sessionRecording);
     captureModeStatusEl.textContent = screenPending
@@ -964,7 +1008,7 @@ function render(state) {
     reopenScreenShareEl.disabled = standalonePopup || Boolean(busyLabel) || state?.screenShareStatus === 'awaiting-share';
     resetRecordingSafelyEl.disabled = standalonePopup || Boolean(busyLabel);
   }
-  const problem = state?.error || state?.interimOutputError || (isFolderReconnectNotice(state) ? null : state?.lastError);
+  const problem = state?.error || state?.mobileCaptureError || state?.interimOutputError || (isFolderReconnectNotice(state) ? null : state?.lastError);
   const interruptedMessage = interruptedRecordingMessage(state);
   const bufferedCount = Math.max(0, Number(state?.pendingCaptureCount) || 0);
   const bufferedStatus = bufferedCount ? ` \u00b7 ${bufferedCount} buffered` : '';
@@ -1014,6 +1058,9 @@ function render(state) {
   captureNowEl.disabled = !recording || paused || screenEvidencePaused || Boolean(state?.fullPageProgress?.active);
   captureLaterEl.disabled = !recording || paused || screenEvidencePaused || !state?.screenCaptureAvailable;
   captureClipboardEl.disabled = !recording || paused || Boolean(busyLabel) || clipboardCaptureInFlight;
+  if (mobileLocked) {
+    for (const control of [captureInstantEl, captureNowEl, captureLaterEl, captureClipboardEl]) control.disabled = true;
+  }
   saveFlowEl.disabled = !recording || !state?.captures?.length;
   updateResumeCaptureButton(state);
   updateCompletedEvidenceButton(state);
@@ -1393,7 +1440,8 @@ function openOutputPrompt(action, state, restoreStopChoice = false) {
     downloadDirectory.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) ||
     sessionId;
   outputFilenameEl.value = state?.suggestedOutputFilename || evidenceFolderNameEl.value;
-  outputPdfEl.checked = currentSettings.savePdf !== false;
+  outputPdfEl.checked = state?.settings?.captureMode === 'mobile' ||
+    state?.completedEvidence?.captureMode === 'mobile' || currentSettings.savePdf !== false;
   outputDocxEl.checked = false;
   outputPromptTitleEl.textContent = prompt.title;
   saveWithNameEl.textContent = prompt.button;
@@ -1798,12 +1846,44 @@ for (const [setting, control] of Object.entries(controls)) {
     settingsChangeChain = settingsChangeChain
       .catch(() => {})
       .then(async () => {
-        await send('SET_SETTINGS', { settings: { [setting]: value } });
+        if (setting === 'captureMode' && value === 'mobile' && currentSettings.captureMode !== 'mobile') {
+          const dialog = document.getElementById('mobileModeWarning');
+          const confirmed = await new Promise((resolve) => {
+            dialog.addEventListener('close', () => resolve(dialog.returnValue === 'continue'), { once: true });
+            dialog.returnValue = 'cancel';
+            dialog.showModal();
+          });
+          if (!confirmed) {
+            captureModeChosenByUser = false;
+            control.value = currentSettings.captureMode || 'tab';
+            await refresh();
+            return;
+          }
+        }
+        const result = await send('SET_SETTINGS', {
+          settings: { [setting]: value },
+          ...(setting === 'captureMode' && value === 'mobile' ? { mobileConfirmed: true } : {})
+        });
+        if (result?.error) throw new Error(result.error);
         await refresh();
       })
-      .catch(showRuntimeError);
+      .catch((error) => {
+        if (setting === 'captureMode' && value === 'mobile') {
+          statusEl.textContent = `Mobile Mode could not start: ${error.message}`;
+          statusEl.className = 'status error';
+        } else {
+          showRuntimeError();
+        }
+      });
   });
 }
+
+document.getElementById('mobileModeContinue').addEventListener('click', () => {
+  document.getElementById('mobileModeWarning').close('continue');
+});
+document.getElementById('mobileModeCancel').addEventListener('click', () => {
+  document.getElementById('mobileModeWarning').close('cancel');
+});
 
 // Chrome closes the popup when the share picker opens, so re-sync on open and while visible.
 showExtensionVersion();

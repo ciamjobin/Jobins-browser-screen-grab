@@ -15,6 +15,11 @@ import { buildPdfParts } from './pdf.js';
 import { cleanFrameAvailable, cleanFrameView, pageFieldsFor } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
+  isDuplicateApiRow, isMobileApiNoise, isMobileMode, isMobileToastBox, mobileActionHeading, mobileCaptureSettings,
+  mobileCaptureStep, mobileChangedBox, mobileDocumentName, mobilePageProbe, mobileScreenChanged, mobileSignature,
+  mobileTapTarget, mobileSignatureSize, mobileFieldValue, mobileTypingRuns, MOBILE_POLL_MS, MOBILE_STATUS_BAR_FRACTION
+} from './mobile-mode.js';
+import {
   appendLogLine,
   appendSessionLogLine,
   beginSessionLog,
@@ -337,6 +342,8 @@ const defaultState = {
   apiHookReady: false,
   streamActive: false,
   screenWindowId: null,
+  mobileModeLocked: false,
+  mobileCaptureError: null,
   // A screen stream is usable only after the helper reports a newly selected, healthy share.
   // Do not infer this from the existence of a MediaStream: a stopped/blank stream can remain alive.
   screenShareStatus: 'not-required',
@@ -353,6 +360,7 @@ const defaultState = {
     // Record a screenshot after each edited field (field-edited / modal-edited steps).
     captureFieldEdits: true,
     captureApi: false,
+    mobileApiTable: false,
     fullPage: true,
     savePng: true,
     savePdf: true,
@@ -368,6 +376,7 @@ const CLEAN_DOCUMENT_DEFAULT_MODES = new Set(['api', 'screen']);
 const CLEAN_FILENAME_PREFIX = 'Clean_';
 
 function resolveCleanDocumentSetting(merged, requested) {
+  if (merged.captureMode === 'mobile') return;
   // A manual uncheck is remembered (cleanDocumentOptOut) so no automatic default turns it back on
   // until the recording stops.
   if (typeof requested?.cleanDocument === 'boolean') {
@@ -377,6 +386,24 @@ function resolveCleanDocumentSetting(merged, requested) {
   }
   merged.cleanDocument = !merged.cleanDocumentOptOut &&
     (CLEAN_DOCUMENT_DEFAULT_MODES.has(merged.captureMode) || Boolean(merged.cleanDocument));
+}
+
+function captureApiEnabled(settings) {
+  return settings?.captureMode === 'api' || (settings?.captureMode === 'mobile' && settings?.mobileApiTable === true);
+}
+
+function stoppedRecordingDefaults() {
+  return {
+    mobileModeLocked: false,
+    mobileCaptureError: null,
+    settings: { ...defaultState.settings }
+  };
+}
+
+// Mobile Mode only locks a running (or browser-interrupted) flow; an idle selection can still change.
+function mobileFlowLocked(state) {
+  return Boolean(state?.recording || state?.interruptedRecording) &&
+    (isMobileMode(state) || Boolean(state?.mobileModeLocked));
 }
 
 async function getState() {
@@ -1760,6 +1787,7 @@ function interruptTransitionWaitForInput(tabId, pageUrl, input) {
 }
 
 function captureNow(reason, label, requestedState, modal, target, allowDuringDrain = false) {
+  if (isMobileMode(requestedState)) return Promise.resolve();
   if (captureDrainInProgress && !allowDuringDrain) return captureChain;
   const captureTarget = target ? { ...target } : {};
   prepareNewTabLinkTarget(captureTarget, reason);
@@ -2308,7 +2336,7 @@ async function captureTabFrame(captureRequest, tab) {
 
 async function markScreenUnavailable(message, diagnostics = null, reason = 'screen-unavailable') {
   const state = await getState();
-  if (!state.recording) return state;
+  if (!state.recording || isMobileMode(state)) return state;
   const activeScreenMode = state.settings.captureMode === 'screen' || state.settings.devToolsCaptureRequested;
   const screenDiagnostics = sanitizeScreenDiagnostics(diagnostics) || state.screenDiagnostics;
   const next = await setState({
@@ -2334,7 +2362,7 @@ async function markScreenUnavailable(message, diagnostics = null, reason = 'scre
 
 async function acceptHealthyScreenShare(message) {
   const state = await getState();
-  if (!state.recording || !isHealthyScreenReady(message)) {
+  if (!state.recording || isMobileMode(state) || !isHealthyScreenReady(message)) {
     if (message?.source === 'screen-window') {
       screenDiagnosticLog('screen-ready-rejected', message?.diagnostics || null);
     }
@@ -2723,7 +2751,7 @@ async function autoSwitchToScreenForDevTools(tabId) {
   if (devToolsEvaluatedByTab.has(tabId) || autoScreenSwitchInFlight || !isDevToolsOpenForTab(tabId)) return;
   const state = await getState();
   // A tab that is not being recorded yet is considered once it becomes the recording tab.
-  if (!state.recording || state.tabId !== tabId) return;
+  if (!state.recording || state.tabId !== tabId || isMobileMode(state) || state.mobileModeLocked) return;
   devToolsEvaluatedByTab.add(tabId);
   if (state.settings.captureMode === 'screen') return;
 
@@ -2901,6 +2929,7 @@ async function canCaptureSharedScreen(state) {
 }
 
 async function withDevToolsStatus(state) {
+  if (isMobileMode(state)) return { ...state, devToolsOpen: false, screenCaptureAvailable: false };
   let tabId = state.tabId;
   if (!state.recording) {
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
@@ -4365,7 +4394,8 @@ function interruptedCompletedEvidence(state, target = recoveryAnchorFor(state)) 
     outputFolderName: savedToFolder ? target.outputFolderName : null,
     downloadDirectory: savedToFolder ? null : target.downloadDirectory || sessionDownloadDirectory(state),
     completedAt: new Date().toISOString(),
-    cleanDocument: Boolean(state.settings?.cleanDocument),
+    cleanDocument: !isMobileMode(state) && Boolean(state.settings?.cleanDocument),
+    captureMode: state.settings?.captureMode,
     interrupted: true
   };
 }
@@ -4385,6 +4415,7 @@ async function writeSelectedCaptureFolderFile(name, contents) {
 }
 
 async function cleanupCaptureResources({ restoreDownloadUi = true, clearFrames = true, clearSessionControl = true } = {}) {
+  stopMobileWatcher();
   await closeScreenWindow().catch(() => {});
   await closeOffscreen().catch(() => {});
   await detachDebugger().catch(() => {});
@@ -4431,7 +4462,7 @@ async function interruptRecordingAfterBrowserRestart() {
     pendingResumeFolder: null,
     sessionFolderName: resumeTarget.sessionFolderName || state.sessionFolderName,
     completedEvidence: interruptedCompletedEvidence(state, resumeTarget),
-    settings: { cleanDocument: false, cleanDocumentOptOut: false },
+    settings: { cleanDocument: false, cleanDocumentOptOut: false, captureApi: false, mobileApiTable: false },
     interruptedRecording: {
       sessionId: state.sessionId,
       captureCount: state.captures.length,
@@ -4527,6 +4558,7 @@ function isSupersededTransition(captureRequest) {
 async function performCapture(captureRequest) {
   const startedAt = Date.now();
   const initialState = await getState();
+  if (isMobileMode(initialState)) return;
   if (captureRequest.settings.captureMode === 'screen' && !hasConfirmedScreenShare(initialState)) {
     // The shared screen is not usable right now. Keep the screenshot from the browser tab instead of
     // losing the action, and keep prompting the user to select the screen again.
@@ -5022,7 +5054,7 @@ async function persistCapture({
   const state = await getState();
   if (!isActiveCapture(state, sessionId, captureGeneration)) return;
 
-  const { settings } = state;
+  const settings = mode === 'mobile' ? mobileCaptureSettings(state.settings) : state.settings;
   const operation = `capture:${requestSequence}`;
   const processingDetails = {
     requestSequence, captureSequence: state.sequence + 1, originSessionId: sessionId,
@@ -5469,9 +5501,10 @@ async function queueApiCall({
   requestHeaders,
   responseHeaders,
   payload,
-  body
+  body,
+  mobile = false
 }) {
-  apiQueue.push({
+  const row = {
     outcome,
     name: `${method} ${shortUrl(url)}\n[${status || 'failed'}]`,
     origin: originDetails({
@@ -5493,8 +5526,15 @@ async function queueApiCall({
       status
     }),
     payload: payload || '(no request body)',
-    response: body || '(empty response)'
-  });
+    response: body || '(empty response)',
+    ...(mobile ? { statusHighlight: true } : {})
+  };
+  // Mobile Mode: Perfecto repeats identical calls (retries, refreshes); one row per distinct call.
+  if (mobile && isDuplicateApiRow(apiQueue, row)) {
+    logLine(`MOBILE_API_DUPLICATE ${String(method || '').slice(0, 10)} ${shortUrl(String(url || ''))}`);
+    return;
+  }
+  apiQueue.push(row);
   if (apiQueue.length > 12) apiQueue.shift();
   logLine(`API_CALL_QUEUED ${String(method || '').slice(0, 10)} ${shortUrl(String(url || ''))} status=${status || 'failed'} queued=${apiQueue.length}`);
 
@@ -5907,7 +5947,7 @@ function outputBlob(format, pages) {
 }
 
 function interimDownloadFilename(state) {
-  return `${sessionDownloadDirectory(state)}/${INTERIM_OUTPUT_FILENAME}`;
+  return `${sessionDownloadDirectory(state)}/${mobileDocumentName(INTERIM_OUTPUT_FILENAME, isMobileMode(state))}`;
 }
 
 function shouldQueueInterimOutput(sequence) {
@@ -5983,7 +6023,8 @@ async function writeInterimOutput(sessionId, requestedSequence) {
   const selectedFolder = savesToSelectedFolder(state)
     ? await writableSelectedCaptureFolder(state)
     : null;
-  const filename = selectedFolder ? INTERIM_OUTPUT_FILENAME : interimDownloadFilename(state);
+  const interimName = mobileDocumentName(INTERIM_OUTPUT_FILENAME, isMobileMode(state));
+  const filename = selectedFolder ? interimName : interimDownloadFilename(state);
   let captureCount = latestFrameSequence;
   logFileSave('requested', 'interim-pdf', filename, selectedFolder ? 'selected-folder' : 'downloads');
   try {
@@ -6004,7 +6045,7 @@ async function writeInterimOutput(sessionId, requestedSequence) {
     const next = await setState({
       interimOutput: {
         sessionId,
-        filename: INTERIM_OUTPUT_FILENAME,
+        filename: interimName,
         destination: selectedFolder ? 'selected-folder' : 'downloads',
         downloadFilename: selectedFolder ? null : filename,
         downloadId: selectedFolder ? null : result.downloadIds?.at(-1) ?? null,
@@ -6066,10 +6107,381 @@ async function exportOutputsToSelectedFolder(directoryHandle, outputFiles, exclu
 // Screen mode is never allowed to degrade into tab capture while a picker or recovery is pending.
 let settingsUpdateChain = Promise.resolve();
 
+// Mobile Mode watches the recorded Perfecto tab itself: no screen or window share is needed. The
+// device display is sampled from the visible tab and a shot is saved when it settles on a new
+// screen. Browser chrome, the mouse pointer and other tabs are never part of the comparison.
+let mobileWatcher = null;
+
+function stopMobileWatcher() {
+  if (mobileWatcher?.timer) clearTimeout(mobileWatcher.timer);
+  mobileWatcher = null;
+}
+
+async function mobileWatcherError(message) {
+  const state = await getState();
+  if (state.mobileCaptureError === message) return;
+  if (message) logLine(`MOBILE_CAPTURE_WAITING reason=${message}`);
+  await setState({ mobileCaptureError: message });
+}
+
+// Perfecto pauses its device stream and shows a static placeholder picture while its page is hidden
+// (minimised, covered by another window). Frames are only compared while the page is really shown,
+// and only after the stream has had time to resume.
+const MOBILE_RESUME_MS = 3000;
+const MOBILE_EDIT_KEYS = new Set(['Enter', 'Backspace', 'Delete', 'Tab', 'Escape']);
+
+async function mobileProbe(tabId) {
+  try {
+    const [result] = await chrome.scripting.executeScript({ target: { tabId }, func: mobilePageProbe });
+    return result?.result && typeof result.result === 'object' ? result.result : null;
+  } catch {
+    return null;
+  }
+}
+
+async function mobileFrameSignature(dataUrl, layout) {
+  const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  try {
+    const scaleX = layout?.viewportWidth ? bitmap.width / layout.viewportWidth : 1;
+    const scaleY = layout?.viewportHeight ? bitmap.height / layout.viewportHeight : 1;
+    const region = layout?.region || { left: 0, top: 0, width: bitmap.width / scaleX, height: bitmap.height / scaleY };
+    const statusBar = region.height * MOBILE_STATUS_BAR_FRACTION;
+    const crop = {
+      sx: Math.max(0, Math.round(region.left * scaleX)),
+      sy: Math.max(0, Math.round(region.top * scaleY))
+    };
+    crop.sw = Math.max(1, Math.min(bitmap.width - crop.sx, Math.round(region.width * scaleX)));
+    crop.sh = Math.max(1, Math.min(bitmap.height - crop.sy, Math.round(region.height * scaleY)));
+    const statusPx = Math.min(crop.sh - 1, Math.round(statusBar * scaleY));
+    const { width, height } = mobileSignatureSize(region.width, region.height - statusBar);
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(bitmap, crop.sx, crop.sy + statusPx, crop.sw, crop.sh - statusPx, 0, 0, width, height);
+    return {
+      signature: mobileSignature(context.getImageData(0, 0, width, height).data, width, height, {
+        landscape: region.width > region.height
+      }),
+      width,
+      crop,
+      statusPx,
+      scaleX,
+      scaleY
+    };
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+// Reads the text of a sampled device screen once; the result is shared by every tap made on it.
+function mobileScreenText(frame) {
+  if (!frame.text) {
+    frame.text = (async () => {
+      if (HAS_OFFSCREEN) await ensureOffscreen();
+      const result = await askOffscreen('OFFSCREEN_OCR', { dataUrl: frame.dataUrl, crop: frame.crop });
+      if (result?.error) {
+        if (!mobileOcrFailureLogged) logLine(`MOBILE_OCR_UNAVAILABLE error=${String(result.error).slice(0, 160)}`);
+        mobileOcrFailureLogged = true;
+        return [];
+      }
+      return Array.isArray(result?.lines) ? result.lines : [];
+    })().catch(() => []);
+  }
+  return frame.text;
+}
+let mobileOcrFailureLogged = false;
+
+// Turns the raw page taps and key presses into actions, naming each tap from the screen the user
+// was looking at when they made it.
+async function resolveMobileInput(watcher, events, screen) {
+  for (const event of events) {
+    if (event.type === 'key') {
+      if (event.key === 'char') watcher.actions.push({ kind: 'text', text: event.text ?? null, t: event.t });
+      else if (MOBILE_EDIT_KEYS.has(event.key)) watcher.actions.push({ kind: 'key', key: event.key, t: event.t });
+      continue;
+    }
+    if (event.type !== 'tap') continue;
+    const x = screen ? event.x * screen.scaleX - screen.crop.sx : -1;
+    const y = screen ? event.y * screen.scaleY - screen.crop.sy : -1;
+    const onDevice = screen && x >= 0 && y >= 0 && x < screen.crop.sw && y < screen.crop.sh;
+    if (!onDevice) {
+      // Clicks on Perfecto's own controls (Home, Back, rotate...) outside the device picture.
+      if (screen && event.control) watcher.actions.push({ kind: 'control', label: event.control, t: event.t });
+      continue;
+    }
+    const lines = await mobileScreenText(screen);
+    const target = mobileTapTarget(lines, { x, y }, { maxDistance: screen.crop.sh * 0.08 });
+    watcher.actions.push(target.keyboard
+      ? { kind: 'text', text: null, t: event.t }
+      : { kind: 'tap', label: target.label, point: { x, y }, t: event.t });
+  }
+  if (watcher.actions.length > 200) watcher.actions.splice(0, watcher.actions.length - 200);
+}
+
+// Typing on the phone's own keyboard is invisible to the page: the value is read from the field the
+// user tapped, on the screen shown after they typed.
+async function fillMobileFieldValues(watcher, actions, screen) {
+  let point = watcher.fieldPoint;
+  let label = watcher.fieldLabel;
+  let next = 0;
+  const follow = (until) => {
+    for (; next < until; next += 1) {
+      if (actions[next].kind !== 'tap') continue;
+      point = actions[next].point || point;
+      label = actions[next].label || label;
+    }
+  };
+  for (const run of mobileTypingRuns(actions)) {
+    follow(run.start);
+    if (run.reliable || !point) continue;
+    const value = mobileFieldValue(await mobileScreenText(screen), point, { label, maxDistance: screen.crop.sh * 0.08 });
+    if (value) actions[run.start].screenValue = value;
+  }
+  follow(actions.length);
+  watcher.fieldPoint = point;
+}
+
+// The toast's own words, read from the part of the screen where it appeared.
+async function mobileToastText(screen, box) {
+  const usable = screen.crop.sh - screen.statusPx;
+  const area = {
+    x0: (box.left / box.width) * screen.crop.sw - 8,
+    x1: ((box.right + 1) / box.width) * screen.crop.sw + 8,
+    y0: screen.statusPx + (box.top / box.height) * usable - 8,
+    y1: screen.statusPx + ((box.bottom + 1) / box.height) * usable + 8
+  };
+  const lines = (await mobileScreenText(screen)).filter((line) => {
+    const cx = (line.x0 + line.x1) / 2;
+    const cy = (line.y0 + line.y1) / 2;
+    return (line.confidence ?? 100) >= 50 && cx >= area.x0 && cx <= area.x1 && cy >= area.y0 && cy <= area.y1;
+  });
+  const text = lines.map((line) => line.text).join(' ').replace(/\s+/g, ' ').trim();
+  return text.length >= 2 ? text.slice(0, 160) : null;
+}
+
+function mobileMatchesAny(signatures, signature) {
+  return signatures.some((item) => !mobileScreenChanged(item, signature));
+}
+
+async function mobileTabStillShown(tab) {
+  const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId }).catch(() => []);
+  if (active && active.id !== tab.id) return false;
+  const probe = await mobileProbe(tab.id);
+  if (probe?.events?.length && mobileWatcher) mobileWatcher.pendingEvents.push(...probe.events);
+  return probe?.visible !== false;
+}
+
+function mobileWatcherPaused(watcher) {
+  watcher.visibleSince = null;
+}
+
+async function mobileWatcherTick(watcher) {
+  const state = await getState();
+  if (mobileWatcher !== watcher) return;
+  if (!state.recording || !isMobileMode(state) || state.sessionId !== watcher.sessionId) {
+    stopMobileWatcher();
+    return;
+  }
+  if (state.paused || pendingCaptureCount > 0 || captureDrainInProgress) return;
+  const tab = await chrome.tabs.get(state.tabId).catch(() => null);
+  if (!tab) return mobileWatcherError('The recorded Perfecto tab is not available.');
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (!tab.active || win?.state === 'minimized') {
+    mobileWatcherPaused(watcher);
+    return mobileWatcherError('Mobile Mode records only the Perfecto tab. Switch back to the Perfecto tab to continue capturing.');
+  }
+  const probe = await mobileProbe(tab.id);
+  if (mobileWatcher !== watcher) return;
+  if (probe) {
+    watcher.pendingEvents.push(...(probe.events || []));
+    watcher.layout = { viewportWidth: probe.viewportWidth, viewportHeight: probe.viewportHeight, region: probe.region };
+    const r = probe.region;
+    const regionKey = r ? `${r.tag || 'element'} ${Math.round(r.width)}x${Math.round(r.height)} at ${Math.round(r.left)},${Math.round(r.top)}` : 'whole page';
+    if (regionKey !== watcher.regionKey) {
+      watcher.regionKey = regionKey;
+      logLine(`MOBILE_DEVICE_REGION ${regionKey} viewport=${probe.viewportWidth}x${probe.viewportHeight}`);
+    }
+  }
+  const now = Date.now();
+  let dataUrl;
+  try {
+    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+  } catch (error) {
+    return mobileWatcherError(`Perfecto screen could not be read: ${error.message}`);
+  }
+  const frame = { ...(await mobileFrameSignature(dataUrl, watcher.layout)), dataUrl, at: now };
+  if (mobileWatcher !== watcher) return;
+
+  // Taps and keys are named against the screen sampled before them: the one the user acted on.
+  const events = watcher.pendingEvents.splice(0);
+  if (events.length) await resolveMobileInput(watcher, events, watcher.lastFrame || frame);
+  if (mobileWatcher !== watcher) return;
+
+  if (probe?.visible === false) {
+    // Whatever Perfecto paints while hidden is its placeholder; never save a screen that matches it.
+    const known = [watcher.tracker?.baseline, watcher.tracker?.previous].filter(Boolean);
+    if (!mobileMatchesAny(known, frame.signature) && !mobileMatchesAny(watcher.placeholders, frame.signature)) {
+      watcher.placeholders = [...watcher.placeholders, frame.signature].slice(-4);
+      logLine('MOBILE_PLACEHOLDER_LEARNED');
+    }
+    mobileWatcherPaused(watcher);
+    return mobileWatcherError('The Perfecto page is hidden or covered by another window; bring it to the front to continue capturing.');
+  }
+  if (state.mobileCaptureError) await mobileWatcherError(null);
+  watcher.lastFrame = frame;
+  if (watcher.visibleSince === null) {
+    watcher.visibleSince = now;
+    logLine('MOBILE_WATCH_RESUMED waiting for the device stream');
+  }
+  if (!watcher.tracker && !watcher.captureFirst) {
+    // Resumed after a worker restart or pause: the current screen was already saved.
+    watcher.tracker = { baseline: frame.signature, previous: frame.signature };
+    return;
+  }
+  if (now - watcher.visibleSince < MOBILE_RESUME_MS && !watcher.captureFirst) {
+    watcher.tracker = { ...watcher.tracker, previous: frame.signature, changeStartedAt: null };
+    return;
+  }
+  if (mobileMatchesAny(watcher.placeholders, frame.signature)) {
+    watcher.tracker = { ...watcher.tracker, previous: frame.signature, changeStartedAt: null };
+    return;
+  }
+  const before = watcher.tracker;
+  const step = mobileCaptureStep(before, frame.signature, now);
+  watcher.tracker = step.tracker;
+  if (!step.capture) return;
+  if (!(await mobileTabStillShown(tab))) {
+    // The tab was switched or covered while the frame was taken: it may show something else.
+    watcher.tracker = before;
+    mobileWatcherPaused(watcher);
+    logLine('MOBILE_FRAME_DISCARDED reason=perfecto-not-shown');
+    return;
+  }
+  watcher.captureFirst = false;
+
+  const actions = watcher.actions.splice(0);
+  const box = before?.baseline ? mobileChangedBox(before.baseline, frame.signature, frame.width) : null;
+  if (!actions.length && watcher.toastBaseline && !mobileScreenChanged(watcher.toastBaseline, frame.signature)) {
+    // The toast went away and the screen is back to what it was: nothing new to record.
+    watcher.toastBaseline = null;
+    logLine('MOBILE_TOAST_CLEARED');
+    return;
+  }
+  const toast = isMobileToastBox(box) ? await mobileToastText(frame, box) : null;
+  watcher.toastBaseline = toast ? before.baseline : null;
+  await fillMobileFieldValues(watcher, actions, frame);
+  const { heading, fieldLabel } = mobileActionHeading(actions, { fieldLabel: watcher.fieldLabel, toast });
+  watcher.fieldLabel = fieldLabel;
+  await captureMobileFrame({
+    dataUrl,
+    heading: !before?.baseline && !actions.length ? 'Mobile recording started' : heading,
+    actionAt: new Date(actions[0]?.t ?? step.actionAt).toISOString(),
+    captureGeneration: state.captureGeneration
+  }, state);
+}
+
+function scheduleMobileWatcher(watcher) {
+  watcher.timer = setTimeout(async () => {
+    try {
+      await mobileWatcherTick(watcher);
+    } catch (error) {
+      logLine(`MOBILE_WATCH_FAILED error=${String(error?.message || error).slice(0, 200)}`);
+    }
+    if (mobileWatcher === watcher) scheduleMobileWatcher(watcher);
+  }, MOBILE_POLL_MS);
+  watcher.timer.unref?.();
+}
+
+function ensureMobileWatcher(state, { captureFirst = false } = {}) {
+  if (!state?.recording || !isMobileMode(state)) return;
+  if (mobileWatcher?.sessionId === state.sessionId) return;
+  stopMobileWatcher();
+  mobileWatcher = {
+    sessionId: state.sessionId,
+    tracker: null,
+    captureFirst,
+    layout: null,
+    timer: null,
+    visibleSince: 0,
+    lastFrame: null,
+    pendingEvents: [],
+    actions: [],
+    placeholders: [],
+    fieldLabel: null,
+    fieldPoint: null,
+    toastBaseline: null
+  };
+  scheduleMobileWatcher(mobileWatcher);
+  logLine(`MOBILE_WATCH_STARTED tabId=${state.tabId} captureFirst=${captureFirst}`);
+  // Load the text reader now so the first tap does not wait for it.
+  mobileScreenText({ dataUrl: null, crop: null }).catch(() => {});
+}
+
+async function beginMobileCapture({ captureFirst = false } = {}) {
+  const state = await getState();
+  ensureMobileWatcher(state, { captureFirst });
+  return state;
+}
+
+function captureMobileFrame(message, requested) {
+  const epoch = capturePipelineEpoch;
+  const requestSequence = ++captureRequestSequence;
+  pendingCaptureCount += 1;
+  const operation = captureChain.then(async () => {
+    const state = await getState();
+    if (epoch !== capturePipelineEpoch || !isMobileMode(state) ||
+        !isActiveCapture(state, requested.sessionId, message.captureGeneration)) {
+      logLine(`MOBILE_FRAME_SKIPPED request=${requestSequence} reason=recording-paused-or-changed`);
+      return { skipped: true };
+    }
+    const entry = await persistCapture({
+      rawDataUrl: message.dataUrl,
+      title: 'Perfecto mobile screen',
+      url: '',
+      reason: message.heading || 'Screen changed',
+      startedAt: Date.now(),
+      actionAt: message.actionAt,
+      requestSequence,
+      sessionId: state.sessionId,
+      captureGeneration: message.captureGeneration,
+      mode: 'mobile',
+      titleBar: false
+    });
+    if (!entry) throw new Error('Mobile screenshot was not saved; recording changed during capture.');
+    return { ok: true };
+  });
+  captureChain = operation.catch(async (error) => {
+    logLine(`MOBILE_CAPTURE_FAILED error=${error.message}`);
+    await setState({ mobileCaptureError: `Mobile screenshot failed: ${error.message}` });
+  }).finally(() => {
+    if (epoch === capturePipelineEpoch) pendingCaptureCount = Math.max(0, pendingCaptureCount - 1);
+    if (!pendingCaptureCount && queuedInterimOutputRequest && !interimOutputRunning) startInterimOutputWorker();
+  });
+  return operation;
+}
+
 async function switchCaptureMode(newMode) {
   const switchGeneration = ++modeSwitchGeneration;
   const state = await getState();
   const previousMode = state.settings.captureMode;
+  if ((isMobileMode(state) || state.mobileModeLocked) && newMode !== 'mobile') {
+    throw new Error('Mobile Mode is locked for this flow. Stop recording before selecting another mode.');
+  }
+  if (newMode === 'mobile') {
+    // Let already accepted evidence finish before changing capture ownership.
+    await captureChain;
+    await closeScreenWindow();
+    await configureApiHooks(state.trackedTabIds, false);
+    await configureDiagnosticHooks(state.trackedTabIds, false);
+    apiQueue = [];
+    resetActionFrameState();
+    await setState({
+      mobileModeLocked: true,
+      settings: { captureMode: 'mobile', captureApi: true, mobileApiTable: true, devToolsCaptureRequested: false }
+    });
+    await injectRecordingScripts(state.tabId, true);
+    return beginMobileCapture({ captureFirst: true });
+  }
   const reusableScreenStream = hasConfirmedScreenShare(state) && Number.isSafeInteger(state.screenWindowId);
   logLine(`MODE_SWITCH ${previousMode} -> ${newMode}`);
   await flushLog();
@@ -6091,7 +6503,7 @@ async function switchCaptureMode(newMode) {
     settings: {
       ...state.settings,
       captureMode: newMode,
-      captureApi: newMode === 'api',
+      captureApi: captureApiEnabled({ ...state.settings, captureMode: newMode }),
       devToolsCaptureRequested: newMode === 'screen',
       ...(CLEAN_DOCUMENT_DEFAULT_MODES.has(newMode) && !state.settings.cleanDocumentOptOut
         ? { cleanDocument: true }
@@ -6222,6 +6634,14 @@ async function configureDiagnosticHooks(tabIds, enabled) {
 
 async function injectRecordingScripts(tabId, captureApi = false) {
   if (!Number.isSafeInteger(tabId)) return;
+  const state = await getState();
+  // Mobile Mode takes no page-driven captures, but the API table still needs content.js: it is the
+  // only bridge from page-hook.js to the extension, and tabs opened before JShotz loaded lack it.
+  const mobile = isMobileMode(state);
+  if (mobile && !captureApi) {
+    await configureApiHookForTab(tabId, false);
+    return;
+  }
   for (const script of RECORDING_SCRIPT_TARGETS) {
     await chrome.scripting
       .executeScript({ target: { tabId }, ...script })
@@ -6232,7 +6652,7 @@ async function injectRecordingScripts(tabId, captureApi = false) {
   await chrome.tabs
     .sendMessage(tabId, { type: 'RECORDING_SESSION_STARTED' })
     .catch(() => {});
-  await configureDiagnosticHooks([tabId], true);
+  if (!mobile) await configureDiagnosticHooks([tabId], true);
   await configureApiHookForTab(tabId, captureApi);
 }
 
@@ -6355,6 +6775,16 @@ async function recoverRecordingSession(preferredTabId, force = false) {
 }
 
 async function startRecording(tab, settings, outputFolderName = null, requestedSessionFolderName = null) {
+  const previous = await getState();
+  if (settings?.captureMode === 'mobile' && !previous.mobileModeLocked) {
+    throw new Error('Confirm the Mobile Mode warning before starting.');
+  }
+  if (mobileFlowLocked(previous) && settings?.captureMode && settings.captureMode !== 'mobile') {
+    throw new Error('Mobile Mode is locked until this recording stops.');
+  }
+  if (previous.mobileModeLocked && settings?.captureMode && settings.captureMode !== 'mobile') {
+    await setState({ mobileModeLocked: false });
+  }
   await interimOutputChain.catch(() => {});
   const startedAt = new Date();
   const sessionId = `session_${fileTimestamp(startedAt)}`;
@@ -6397,7 +6827,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   // DevTools already open when recording starts was weighed in the mode the user chose (the popup
   // preselects Screen); only a DevTools that opens later should trigger an automatic switch.
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
-  merged.captureApi = merged.captureMode === 'api';
+  merged.captureApi = captureApiEnabled(merged);
   let screenShare = null;
 
   try {
@@ -6472,7 +6902,8 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
     `SESSION_START mode=${merged.captureMode} folder=${outputFolderName || sessionFolderName} url=${shortUrl(tab.url || '')}`
   );
   await writeInitialManifest(state);
-  await captureNow('start');
+  if (isMobileMode(state)) return beginMobileCapture({ captureFirst: true });
+  else await captureNow('start');
   return getState();
 }
 
@@ -6648,6 +7079,13 @@ async function prepareResumeFromFolder() {
 }
 
 async function resumeRecordingFromFolder(tab, settings) {
+  const currentMode = await getState();
+  if (mobileFlowLocked(currentMode) && settings?.captureMode !== 'mobile') {
+    throw new Error('Mobile Mode is locked until this recording stops.');
+  }
+  if (currentMode.mobileModeLocked && settings?.captureMode !== 'mobile') {
+    await setState({ mobileModeLocked: false });
+  }
   await interimOutputChain.catch(() => {});
   const folder = await writableCaptureFolder();
   const previousState = await getState();
@@ -6673,7 +7111,7 @@ async function resumeRecordingFromFolder(tab, settings) {
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
   resolveCleanDocumentSetting(merged, settings);
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
-  merged.captureApi = merged.captureMode === 'api';
+  merged.captureApi = captureApiEnabled(merged);
   let screenShare = null;
   let restoredFrames;
 
@@ -6787,7 +7225,8 @@ async function resumeRecordingFromFolder(tab, settings) {
   await saveRecoveryAnchor(state);
   logLine(`SESSION_RESUMED folder=${restored.folderName} captures=${restoredFrames.captures.length}`);
   await writeInitialManifest(state, state.captures);
-  await captureNow('start');
+  if (isMobileMode(state)) await beginMobileCapture();
+  else await captureNow('start');
   const resumed = await getState();
   return restoredFrames.skippedFiles.length
     ? { ...resumed, notice: skippedUnreadableCaptureNotice(restoredFrames.skippedFiles.length) }
@@ -6799,6 +7238,9 @@ async function resumeRecordingFromFolder(tab, settings) {
 async function continueInterruptedRecording(tab, settings) {
   await interimOutputChain.catch(() => {});
   const previousState = await getState();
+  if (previousState.mobileModeLocked && settings?.captureMode && settings.captureMode !== 'mobile') {
+    throw new Error('Mobile Mode is locked until this recording stops.');
+  }
   const target = interruptedResumeTarget(previousState);
   if (!target) throw new Error('There is no interrupted recording to continue.');
   await startSessionDiagnostics(previousState.sessionId, sessionDiagnosticMetadata({
@@ -6825,7 +7267,7 @@ async function continueInterruptedRecording(tab, settings) {
   merged.devToolsCaptureRequested = merged.captureMode === 'screen';
   resolveCleanDocumentSetting(merged, settings);
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
-  merged.captureApi = merged.captureMode === 'api';
+  merged.captureApi = captureApiEnabled(merged);
   let screenShare = null;
 
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
@@ -6905,7 +7347,8 @@ async function continueInterruptedRecording(tab, settings) {
     `captures=${state.captures.length} next=${state.sequence + 1}`
   );
   await writeInitialManifest(state, state.captures);
-  await captureNow('start');
+  if (isMobileMode(state)) return beginMobileCapture();
+  else await captureNow('start');
   return getState();
 }
 
@@ -6964,7 +7407,7 @@ function normalizeOutputFormats(value, settings = {}) {
   if (value && typeof value === 'object') {
     return { pdf: value.pdf === true, docx: value.docx === true };
   }
-  return { pdf: settings.savePdf !== false, docx: false };
+  return { pdf: settings.captureMode === 'mobile' || settings.savePdf !== false, docx: false };
 }
 
 function hasOutputFormat(formats) {
@@ -7040,10 +7483,12 @@ function evidenceFolderName(directory) {
 }
 
 async function chooseOutputFiles(
-  requestedFilename, folderName, formats, directoryHandle, downloadDirectory, withClean = false
+  requestedFilename, folderName, formats, directoryHandle, downloadDirectory, withClean = false, mobile = false
 ) {
   const customName = typeof requestedFilename === 'string' && requestedFilename.trim().length > 0;
-  const base = customName ? outputFilenameBase(requestedFilename, folderName) : sanitize(folderName, 100);
+  const base = mobileDocumentName(
+    customName ? outputFilenameBase(requestedFilename, folderName) : sanitize(folderName, 100), mobile
+  );
   const timestamp = fileTimestamp(new Date());
   for (let index = 0; index < 100; index += 1) {
     const candidate = customName && index === 0
@@ -7082,7 +7527,8 @@ async function evidenceOutputFiles(evidence, formats, directoryHandle, requested
     formats,
     directoryHandle,
     downloadDirectory,
-    withClean
+    withClean,
+    evidence.captureMode === 'mobile'
   );
 }
 
@@ -7196,7 +7642,9 @@ async function exportOutputNow(requestedOutputFilename, outputFormats, excludedS
     selectedFolder?.name || evidenceFolderName(downloadDirectory),
     formats,
     selectedFolder,
-    downloadDirectory
+    downloadDirectory,
+    false,
+    isMobileMode(state)
   );
   const result = selectedFolder
     ? await exportOutputsToSelectedFolder(selectedFolder, outputFiles, excluded)
@@ -7351,6 +7799,7 @@ async function setRecordingPaused(paused) {
   }
 
   const next = await setState({ lastError: null });
+  if (!paused) ensureMobileWatcher(next);
   await updateBadge(next);
   await flushLog();
   return next;
@@ -7365,6 +7814,7 @@ async function stopRecording(
   outputFormats
 ) {
   const stateBeforeStop = await getState();
+  stopMobileWatcher();
   const capturesWerePending = pendingCaptureCount > 0;
   captureDrainInProgress = Boolean(keepFiles && stateBeforeStop.recording);
   if (!keepFiles && capturesWerePending && stateBeforeStop.recording && stateBeforeStop.sessionId) {
@@ -7432,11 +7882,12 @@ async function stopRecording(
         outputFolderName: savedToFolder ? state.outputFolder?.name || null : null,
         downloadDirectory: savedToFolder ? null : sessionDownloadDirectory(state),
         completedAt: new Date().toISOString(),
-        cleanDocument: Boolean(state.settings.cleanDocument)
+        captureMode: state.settings.captureMode,
+        cleanDocument: !isMobileMode(state) && Boolean(state.settings.cleanDocument)
       }
     : null;
   const deletedFileCount = savedToFolder ? state.folderWrittenFiles.length : state.downloadIds.length;
-  let lastError = null;
+  let lastError = isMobileMode(state) ? state.mobileCaptureError : null;
   let revealId = state.downloadIds[state.downloadIds.length - 1];
   let outputFiles = [];
   let fileLocationResult = null;
@@ -7474,7 +7925,8 @@ async function stopRecording(
         formats,
         selectedFolder,
         downloadDirectory,
-        cleanDocumentWanted(Boolean(state.settings.cleanDocument), await storedFrames())
+        cleanDocumentWanted(!isMobileMode(state) && Boolean(state.settings.cleanDocument), await storedFrames()),
+        isMobileMode(state)
       );
       const result = selectedFolder
         ? await exportOutputsToSelectedFolder(selectedFolder, outputFiles, excluded)
@@ -7591,6 +8043,7 @@ async function stopRecording(
 
   const next = await setState({
     recording: false,
+    ...stoppedRecordingDefaults(),
     paused: false,
     captureGeneration: 0,
     tabId: null,
@@ -7608,8 +8061,6 @@ async function stopRecording(
     interimOutputError,
     folderWrittenFiles: [],
     folderAccessNeeded: false,
-    // Clean Document only lasts for the flow that enabled it; the evidence keeps the decision.
-    settings: { cleanDocument: false, cleanDocumentOptOut: false },
     lastError:
       lastError ?? (keepFiles ? null : `Deleted ${deletedFileCount} file(s) from this session.`)
   });
@@ -7688,6 +8139,8 @@ function isTrackableFlowTab(tab) {
 async function adoptActiveTab(tabId) {
   const state = await getState();
   if (!state.recording || tabId === state.tabId) return;
+  // Mobile Mode stays on the Perfecto tab it started on; other tabs and windows are never recorded.
+  if (isMobileMode(state)) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !isTrackableFlowTab(tab)) return;
   if (Number.isSafeInteger(state.screenWindowId) && tab.windowId === state.screenWindowId) {
@@ -7726,6 +8179,7 @@ async function captureRecordedPageEvent(details, reason, label, expectedTitle = 
   await trackingUpdateChain.catch(() => {});
   const state = await recoverRecordingSession(details.tabId);
   if (!state.recording || !state.trackedTabIds.includes(details.tabId)) return;
+  if (isMobileMode(state) && details.tabId !== state.tabId) return;
   const capture = captureNow(reason, label, state, undefined, {
     tabId: details.tabId,
     actionAt: Date.now(),
@@ -7816,6 +8270,11 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
   await untrackSessionTab(state, tabId);
   const latest = await getState();
   if (tabId === latest.tabId) {
+    if (isMobileMode(latest)) {
+      // Never fall back to another tab: only the Perfecto tab may be recorded in Mobile Mode.
+      logLine(`MOBILE_PERFECTO_TAB_CLOSED tabId=${tabId}`);
+      return;
+    }
     // The active tab closed (a popup or sign-in window that finished, for instance) but the session
     // has other known tabs - follow to whichever one is on screen, or any remaining one, instead of
     // ending the recording and dropping the shared screen with it.
@@ -7847,6 +8306,10 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     const sourceTabId = linkTarget?.sourceTabId ?? tab.openerTabId;
     const state = await recoverRecordingSession(sourceTabId);
     if (!state.recording) return;
+    if (isMobileMode(state)) {
+      logLine(`MOBILE_OTHER_TAB_IGNORED tabId=${tab.id}`);
+      return;
+    }
     if (Number.isSafeInteger(state.screenWindowId) && tab.windowId === state.screenWindowId) return;
     if (state.trackedTabIds.includes(sourceTabId)) {
       await trackAndFocusNewTab(state, tab);
@@ -7869,7 +8332,7 @@ chrome.tabs.onAttached.addListener(async (tabId, attachInfo) => {
 // automatic pixel changes, while these commands provide explicit instant and Screen + DevTools shots.
 chrome.commands.onCommand.addListener(async (command) => {
   const state = await getActiveRecordingState();
-  if (!state.recording || state.paused) return;
+  if (!state.recording || state.paused || isMobileMode(state)) return;
 
   const target = { tabId: state.tabId, windowId: state.windowId };
   if (command === 'capture-panel') await captureNow('instant-screenshot', undefined, state, undefined, target);
@@ -8034,18 +8497,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   };
 
   (async () => {
+    if (['CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'CAPTURE_CLIPBOARD'].includes(message.type) &&
+        isMobileMode(await getState())) {
+      throw new Error('Manual and other capture features are disabled in Mobile Mode.');
+    }
     switch (message.type) {
       case 'GET_STATE':
         {
           await logPreviousWorkerCheckpoint();
           const state = await withDevToolsStatus(await recoverRecordingSession());
+          ensureMobileWatcher(state);
           await flushLog();
           const diagnosticLogError = (await chrome.storage.local.get(DIAGNOSTIC_ERROR_KEY))[DIAGNOSTIC_ERROR_KEY] || diagnosticLogWarning;
           const outputFolderName = state.outputFolder?.name || state.completedEvidence?.outputFolderName ||
             evidenceFolderName(state.completedEvidence?.downloadDirectory || sessionDownloadDirectory(state));
           sendResponse({
             ...state,
-            suggestedOutputFilename: versionedEvidenceBase(sanitize(outputFolderName, 100), fileTimestamp(new Date()), 0),
+            suggestedOutputFilename: mobileDocumentName(
+              versionedEvidenceBase(sanitize(outputFolderName, 100), fileTimestamp(new Date()), 0),
+              isMobileMode(state) || state.completedEvidence?.captureMode === 'mobile'
+            ),
             diagnosticLogError,
             pendingCaptureCount,
             lifecycleBusy: lifecycleBusy(),
@@ -8465,10 +8936,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               message.outputFormats
             );
           } catch (error) {
-            await cleanupCaptureResources();
+            const failedState = await getState();
+            await cleanupCaptureResources({ clearFrames: message.keepFiles === false });
+            captureDrainInProgress = false;
+            await chrome.storage.local.remove(SESSION_CONTROL_KEY);
             return setState({
               recording: false,
-              settings: { cleanDocument: false, cleanDocumentOptOut: false },
+              ...stoppedRecordingDefaults(),
+              paused: false,
+              captureGeneration: 0,
+              tabId: null,
+              windowId: null,
+              streamActive: false,
+              screenShareStatus: 'not-required',
+              screenShareId: null,
+              fullPageProgress: null,
+              pendingResumeFolder: null,
+              completedEvidence: message.keepFiles === false
+                ? null
+                : interruptedCompletedEvidence(failedState),
               folderAccessNeeded: needsFolderReconnect(error),
               lastError: error.message
             });
@@ -8559,6 +9045,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .then(async () => {
             const state = await recoverRecordingSession();
             const { captureMode, ...rest } = message.settings;
+            if (mobileFlowLocked(state) && captureMode && captureMode !== 'mobile') {
+              throw new Error('Mobile Mode is locked for this flow. Stop recording before selecting another mode.');
+            }
+            if (captureMode === 'mobile' && !state.mobileModeLocked && !isMobileMode(state) &&
+                message.mobileConfirmed !== true) {
+              throw new Error('Confirm the Mobile Mode warning before switching.');
+            }
+            const restKeys = Object.keys(rest);
+            if (state.recording && isMobileMode(state)) {
+              const invalidMobileKeys = restKeys.filter((key) => key !== 'mobileApiTable');
+              if (invalidMobileKeys.length) {
+                throw new Error('Only "Mobile API mode" can be changed while Mobile Mode is active.');
+              }
+            }
             // Re-selecting the current mode also invalidates an older automatic share offer.
             if (captureMode) {
               ++modeSwitchGeneration;
@@ -8579,14 +9079,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const optOutSettings = typeof message.settings.cleanDocument === 'boolean'
               ? { cleanDocumentOptOut: !message.settings.cleanDocument }
               : {};
-            return setState({
+            const requestedSettingsBase = state.recording ? rest : message.settings;
+            const requestedSettings =
+              captureMode === 'mobile' && !Object.prototype.hasOwnProperty.call(requestedSettingsBase, 'mobileApiTable')
+                ? { ...requestedSettingsBase, mobileApiTable: true }
+                : requestedSettingsBase;
+            const withDerivedCaptureApi = {
+              ...next.settings,
+              ...switchedModeSettings,
+              ...requestedSettings,
+              ...optOutSettings
+            };
+            const mergedSettings = {
+              ...withDerivedCaptureApi,
+              captureApi: captureApiEnabled(withDerivedCaptureApi)
+            };
+            const updated = await setState({
               settings: {
-                ...next.settings,
-                ...switchedModeSettings,
-                ...(state.recording ? rest : message.settings),
-                ...optOutSettings
-              }
+                ...mergedSettings
+              },
+              ...(captureMode === 'mobile'
+                ? { mobileModeLocked: true }
+                : captureMode && !state.recording ? { mobileModeLocked: false } : {})
             });
+            if (isMobileMode(updated) && restKeys.includes('mobileApiTable')) {
+              await injectRecordingScripts(updated.tabId, updated.settings.captureApi);
+              await configureApiHooks(updated.trackedTabIds, updated.settings.captureApi);
+            }
+            return updated;
           });
         sendResponse(await settingsUpdateChain);
         break;
@@ -8602,7 +9122,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ? state.settings.captureOnScroll
             : state.settings.captureOnClick && (!isFieldEdit || state.settings.captureFieldEdits !== false));
         const tabId = sender.tab?.id;
-        if (state.recording && allowed && tabId !== undefined && state.trackedTabIds.includes(tabId)) {
+        if (state.recording && !isMobileMode(state) && allowed && tabId !== undefined && state.trackedTabIds.includes(tabId)) {
           const capture = !state.paused
             ? captureNow(reason, message.label, state, message.modal, {
               tabId,
@@ -8658,6 +9178,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         break;
       }
 
+      case 'EDIT_TRACE': {
+        const tabId = sender.tab?.id;
+        const state = await getState();
+        if (state.recording && Number.isSafeInteger(tabId) && state.trackedTabIds.includes(tabId)) {
+          logLine(
+            `CONTENT_EDIT tabId=${tabId} decision=${String(message.decision || '').slice(0, 60)} ` +
+              `tag=${String(message.tag || '').slice(0, 20)} type=${String(message.inputType || '').slice(0, 20)} ` +
+              `url=${shortUrl(String(message.pageUrl || sender.url || ''))}`
+          );
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
       case 'ACTION_TRACE': {
         const tabId = sender.tab?.id;
         if (Number.isSafeInteger(tabId) && (sender.frameId ?? 0) === 0) {
@@ -8704,7 +9238,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const state = await recoverRecordingSession(sender.tab?.id);
         if (state.recording && state.settings.captureApi && (await isRecordedTab(sender.tab?.id))) {
           if (!state.apiHookReady) await setState({ apiHookReady: true });
-          if (!state.paused) await queueApiCall({ ...message.detail, tabId: sender.tab.id });
+          const mobile = isMobileMode(state);
+          if (mobile && sender.tab.id !== state.tabId) {
+            logLine(`MOBILE_API_OTHER_TAB tabId=${sender.tab.id} ${shortUrl(String(message.detail?.url || ''))}`);
+          } else if (mobile && isMobileApiNoise(message.detail?.url)) {
+            logLine(`MOBILE_API_IGNORED ${String(message.detail?.method || '').slice(0, 10)} ${shortUrl(String(message.detail?.url || ''))}`);
+          } else if (!state.paused) {
+            await queueApiCall({ ...message.detail, tabId: sender.tab.id, mobile });
+          }
         }
         sendResponse({ ok: true });
         break;
@@ -8724,3 +9265,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return true;
 });
+
+// The worker can be restarted mid-recording; resume watching the Perfecto tab when it wakes.
+getState().then((state) => ensureMobileWatcher(state)).catch(() => {});

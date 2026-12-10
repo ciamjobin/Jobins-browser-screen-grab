@@ -562,6 +562,75 @@ test('an open cookie banner does not stop edits, scrolls and selections on the p
   assert.equal(environment.captures().at(-1).reason, 'scrolled');
 });
 
+test('records every field of a burst of edits, not only the last one', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const email = new FakeInputElement('input', { attributes: { 'aria-label': 'Email address' }, parent: body });
+  const phone = new FakeInputElement('input', { attributes: { 'aria-label': 'Phone number' }, parent: body });
+
+  window.dispatch('input', { target: email });
+  window.dispatch('input', { target: phone });
+  environment.runTimers();
+  assert.deepEqual(
+    environment.captures().map((capture) => capture.label),
+    ['Email address edited', 'Phone number edited']
+  );
+});
+
+test('reads the real field of an event that a shadow root reports as its host', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const host = new FakeElement('div', { parent: body });
+  const inner = new FakeInputElement('input', { attributes: { 'aria-label': 'Email address' }, parent: host });
+
+  window.dispatch('input', { target: host, composedPath: () => [inner, host, body] });
+  environment.runTimers();
+  assert.equal(environment.captures().at(-1).label, 'Email address edited');
+});
+
+test('records a value that changed without any input event once the field is left', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  const email = new FakeInputElement('input', { attributes: { 'aria-label': 'Email address' }, parent: body, value: '' });
+  const other = new FakeInputElement('input', { attributes: { 'aria-label': 'Nickname' }, parent: body, value: 'kept' });
+
+  window.dispatch('focusin', { target: email });
+  email.value = 'jo@example.test';
+  window.dispatch('focusout', { target: email });
+  assert.equal(environment.captures().at(-1).label, 'Email address edited');
+
+  // A field that was only focused, or whose edit an input event already reported, is not repeated.
+  window.dispatch('focusin', { target: other });
+  window.dispatch('focusout', { target: other });
+  environment.setNow(5000);
+  window.dispatch('focusin', { target: email });
+  window.dispatch('input', { target: email });
+  window.dispatch('focusout', { target: email });
+  environment.runTimers();
+  assert.deepEqual(environment.captures().map((capture) => capture.label), ['Email address edited', 'Email address edited']);
+});
+
+test('explains in the log why an edit was ignored', () => {
+  const environment = createContentEnvironment();
+  const { body, window } = environment;
+  new FakeElement('div', {
+    attributes: { role: 'dialog' },
+    parent: body,
+    text: 'Confirm',
+    rect: { left: 240, top: 120, width: 800, height: 460 }
+  });
+  const behind = new FakeInputElement('input', { attributes: { 'aria-label': 'Email address' }, parent: body });
+  environment.notifyMutations();
+  environment.runTimers();
+
+  window.dispatch('input', { target: behind });
+  environment.runTimers();
+  const traces = environment.sent.filter((message) => message.type === 'EDIT_TRACE');
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].decision, 'ignored-behind-dialog');
+  assert.equal(traces[0].tag, 'input');
+});
+
 test('answers where the marked element is now, so the marker can follow a page that moved', () => {
   const environment = createContentEnvironment();
   const { body, window } = environment;

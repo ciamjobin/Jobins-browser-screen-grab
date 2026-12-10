@@ -1,0 +1,11 @@
+Third-party OCR engine used locally by Mobile Mode (no network access)
+
+- tesseract.esm.min.js, worker.min.js: tesseract.js 7.0.0, Apache License 2.0 (LICENSE-tesseract.js.md).
+  worker.min.js bundles: buffer (MIT, Feross Aboukhadijeh), ieee754 (BSD-3-Clause, Feross Aboukhadijeh),
+  regenerator-runtime (MIT, Facebook, Inc.), zlib.js (MIT, imaya).
+- tesseract-core-simd-lstm.wasm.js: tesseract.js-core 7.0.0 (Tesseract OCR compiled to WebAssembly),
+  Apache License 2.0 (LICENSE-tesseract.js-core.txt).
+- eng.traineddata.gz: English LSTM model (tessdata_best, integer) from @tesseract.js-data/eng 1.0.0,
+  originally from tesseract-ocr/tessdata_best, Apache License 2.0.
+
+Update by installing the same packages and copying these files from node_modules.

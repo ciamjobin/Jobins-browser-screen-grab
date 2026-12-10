@@ -1,4 +1,4 @@
-import { styledLines } from './api-text.js';
+import { API_STATUS_COLORS, apiCellLines, apiStatusTone, styledLines } from './api-text.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -196,6 +196,17 @@ function styledRun(text, bold) {
     `<w:t xml:space="preserve">${xml(text, 20000)}</w:t></w:r>`;
 }
 
+// The API name with its status code on a green (success) or bright red (failure) background.
+function apiNameParagraph(row) {
+  const fonts = '<w:rFonts w:ascii="Verdana" w:hAnsi="Verdana" w:cs="Verdana"/>';
+  const runs = apiCellLines(row, 'name', row.name).map((segments, index) => `${index ? '<w:r><w:br/></w:r>' : ''}${segments.map((part) => {
+    const shading = part.status ? `<w:shd w:val="clear" w:color="auto" w:fill="${API_STATUS_COLORS[part.status].slice(1)}"/>` : '';
+    return `<w:r><w:rPr>${fonts}<w:b/><w:color w:val="000000"/><w:sz w:val="18"/>${shading}</w:rPr>` +
+      `<w:t xml:space="preserve">${xml(part.status ? ` ${part.text} ` : part.text, 2000)}</w:t></w:r>`;
+  }).join('')}`);
+  return `<w:p><w:pPr><w:spacing w:after="100"/></w:pPr>${runs.join('')}</w:p>`;
+}
+
 function apiTextParagraph(label, value, kind, maxLength) {
   const lines = styledLines(String(value ?? '').slice(0, maxLength), kind);
   const runs = lines.map((segments, index) =>
@@ -208,7 +219,7 @@ function apiParagraphs(rows) {
   if (!Array.isArray(rows) || !rows.length) return '';
   const paragraphs = [textParagraph('API calls in this step', { bold: true, size: 18 })];
   for (const row of rows) {
-    paragraphs.push(textParagraph(row?.name || 'API call', { bold: true, size: 18 }));
+    paragraphs.push(apiStatusTone(row) ? apiNameParagraph(row) : textParagraph(row?.name || 'API call', { bold: true, size: 18 }));
     paragraphs.push(apiTextParagraph('Headers:', row?.headers ?? row?.origin ?? '(unknown)', 'headers', 12000));
     paragraphs.push(apiTextParagraph('Payload:', row?.payload || '(none)', 'body', 4000));
     paragraphs.push(apiTextParagraph('Response:', row?.response || '(empty)', 'body', 4000));

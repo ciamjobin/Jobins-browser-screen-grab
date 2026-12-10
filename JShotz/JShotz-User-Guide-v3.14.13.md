@@ -1,6 +1,6 @@
 # JShotz User Guide
 
-**Version 3.14.12**
+**Version 3.14.13**
 
 JShotz is a browser extension for Chrome, Edge, and Firefox that records a browsing flow as clean
 screenshots and exports PDF or Word documents. Each document shows the action time above its image
@@ -26,14 +26,14 @@ happened in a browser session.
 ## 1. Installing the extension
 
 **Chrome / Edge**
-1. Unzip `JShotz-3.14.12-chrome-edge.zip`.
+1. Unzip `JShotz-3.14.13-chrome-edge.zip`.
 2. Go to `chrome://extensions` (or `edge://extensions`).
 3. Turn on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the unzipped folder that contains `manifest.json`.
 5. If updating, remove or disable the old version first so only one JShotz copy is loaded.
 
 **Firefox**
-1. Unzip `JShotz-3.14.12-firefox.zip`.
+1. Unzip `JShotz-3.14.13-firefox.zip`.
 2. Go to `about:debugging#/runtime/this-firefox`.
 3. Click **Load Temporary Add-on** and select the `manifest.json` inside the unzipped folder.
 4. Firefox 128+ is required.
@@ -42,7 +42,7 @@ Once loaded, pin the JShotz icon to your toolbar for easy access.
 
 ### Sharing with other teams
 
-Distribute only `JShotz-3.14.12-team-release.zip`, which contains both browser packages and
+Distribute only `JShotz-3.14.13-team-release.zip`, which contains both browser packages and
 the PDF guides. Shipped JavaScript and CSS are minified without source maps. Tests, build
 scripts, dependencies, and the development repository are not included. The readable
 development files remain private and unchanged by the build.
@@ -64,6 +64,76 @@ indicate a problem with a newly opened or refreshed recording page.
 ---
 
 ## 2. The popup
+
+### Mobile Mode for Perfecto
+
+Choose **Mobile Mode (Perfecto visual changes)** in Capture source. The warning has **Continue**
+and **Cancel** buttons. Cancel leaves the current mode unchanged. After Continue, you can still
+choose another source until you click **Start recording**; once recording starts, the flow is
+locked to Mobile Mode until you stop recording, including when you reopen the popup.
+
+Stopping resets the capture source and feature flags to fresh-session defaults and closes the
+recording prompts. You can choose another source and start again without reopening the popup.
+Completed screenshots remain available for evidence generation, including after an export error.
+
+Start recording on the Perfecto tab. No screen or window sharing is needed: JShotz watches the
+Perfecto tab itself from the extension background. Keep the Perfecto tab open, selected, and its
+window not minimized while recording. If the tab is hidden, the popup shows a warning, and
+capture resumes when the tab is visible again. There is no fallback to another capture mode.
+
+Mobile Mode records only the tab Perfecto is open in. Opening or switching to other tabs or windows
+never moves the recording: their pages, screenshots, and API calls are ignored, and the popup asks
+you to switch back to the Perfecto tab. If the Perfecto tab is closed, nothing else is recorded.
+
+About every 0.8 s, Mobile Mode samples the device display (the largest canvas, video, or image
+on the Perfecto page). It ignores the device status bar (clock, battery), the mouse pointer, and
+browser chrome, so device changes do not need DOM, click, scroll, or API events. A screenshot of
+the Perfecto tab is saved once the device settles on a screen that differs from the last saved one.
+A transition produces one screenshot of where it landed, not one per frame. An unchanged screen
+is never captured again. A screen that keeps changing (a video or spinner) is captured once after
+5 s, then again only after it settles. Transitions shorter than the sampling interval and hidden
+device content cannot be guaranteed.
+
+Phones, tablets (portrait or landscape), Perfecto virtual devices, and desktop VMs are all
+supported. The comparison detail follows the size the device is shown at, so a small change is
+noticed as reliably on a large tablet or a full HD desktop as on a phone (up to about 1980 pixels
+wide; beyond that, very small changes may be missed). Rotating the device produces one
+new screenshot. On landscape screens the bottom-right corner (a desktop taskbar clock) is ignored.
+The chosen device area is written to the log as `MOBILE_DEVICE_REGION` for troubleshooting.
+
+While the Perfecto page is hidden (minimized, behind another window, or another tab selected),
+Perfecto stops streaming the device and shows a placeholder picture. Mobile Mode never saves that
+placeholder: it pauses, waits about 3 s after the page is shown again for the stream to resume,
+and checks that the Perfecto tab is still in front before it saves each screenshot.
+
+Each screenshot's **Action performed** heading describes what you did on the device since the
+previous screenshot, for example *Username entered: "RPS251744904"*, *Password entered:
+"Secret1!"*, *Sign in button clicked*, *"Retirement" tapped*, or *Perfecto Home button clicked*.
+JShotz reads the text on the device screen locally in the browser (no data leaves your computer)
+to find the field or button under your tap. The value entered in each field is shown, including
+password, PIN, passcode, OTP, and security-code fields, so use test credentials and handle the
+evidence documents accordingly. Text typed on your computer keyboard (including Backspace
+corrections and pastes) is shown exactly, and text typed on the device's own on-screen keyboard is
+read from the field on the screen. If the device itself shows that value only as dots, its real
+value cannot be known and the heading says *entered (hidden on the device)*. When a toast or pop-up message appears at the
+bottom of the device screen, it is recorded as *Toast message shown: "…"*. If nothing was clicked
+or typed in the Perfecto page, the heading is *Screen changed*. Text recognition depends on how
+clearly the device text is shown; when it cannot name a target, the heading says *Screen tapped*.
+
+All existing feature flags and manual screenshot actions are disabled and ignored in Mobile Mode,
+except **Mobile API mode**, which appears only while Mobile Mode is active. When it is enabled,
+the XHR/fetch calls made by the Perfecto web page in the recorded tab are captured in the
+background, as in API mode, and added as the API table under the next Mobile screenshot. The
+remote device app's own network traffic is not visible to the browser. Perfecto's own background
+polling (usage, active-client, device-task and token refresh calls) is left out, and an identical
+call (same request, payload, and response) is listed only once per screenshot. Status codes are
+shown in bold black on green for success (200–399) and on bright red for failures. The flag is reset when
+the Mobile recording stops. Mobile Mode always saves PNG evidence and supports PDF/Word export,
+without full-page stitching, click highlights, or Clean Document copies. Existing non-mobile flag
+preferences are not overwritten.
+Pause/Continue, screenshot selection, checkpoint saving, and Stop remain available.
+Every mobile output document, including checkpoints, interim PDFs, and later regenerated evidence,
+is prefixed **MobileTest-**, even when you enter a custom name.
 
 Click the JShotz icon to open the popup. It has five parts:
 
@@ -197,8 +267,9 @@ shows how many flags are selected; expand the list to review or change individua
   scroll, roughly every 60% of a screenful (so consecutive shots overlap), plus one at the very
   bottom of the page.
 - **Capture field edits** — on by default. Takes a screenshot after each field you edit, with the
-  field marked, as soon as you leave it (click, Tab, Enter) or scroll. Untick it to record clicks,
-  scrolls and page changes only. A cookie banner left open does not stop edits, scrolls or
+  field marked, as soon as you leave it (click, Tab, Enter) or scroll. Fields filled by autofill,
+  paste, a script or a custom component are recorded too, each as its own step. Untick it to record
+  clicks, scrolls and page changes only. A cookie banner left open does not stop edits, scrolls or
   selections elsewhere on the page from being recorded.
 - **Whole-page shots for manual captures** — see [Section 6](#6-full-page-whole-page-capture).
 - **Save individual PNG files** — save each screenshot as its own PNG in the session folder.

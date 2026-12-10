@@ -72,6 +72,28 @@ export function styledLines(text, kind = 'plain') {
   return lines.map((line) => mergeNeighbours(style(line)));
 }
 
+// Mobile Mode rows mark their status code: a bold code on green for success, on bright red for a
+// failure. Other modes keep their existing table styling.
+export const API_STATUS_COLORS = { success: '#4ADE80', failure: '#FF2D2D' };
+const STATUS_LINE = /^\[(\d{3}|failed)\]$/;
+
+export function apiStatusTone(row) {
+  if (!row?.statusHighlight) return null;
+  const code = Number(STATUS_LINE.exec(String(row.name ?? '').split('\n').at(-1)?.trim() ?? '')?.[1]);
+  return code >= 200 && code < 400 ? 'success' : 'failure';
+}
+
+/** Styled lines for a column of an API row, with the status line of a highlighted row tagged. */
+export function apiCellLines(row, key, text) {
+  const lines = styledLines(text, apiColumnKind(key));
+  const tone = key === 'name' ? apiStatusTone(row) : null;
+  if (!tone) return lines;
+  return lines.map((segments) => {
+    const value = segments.map((part) => part.text).join('').trim();
+    return STATUS_LINE.test(value) ? [{ text: value, bold: true, status: tone }] : segments;
+  });
+}
+
 export function apiColumnKind(key) {
   return key === 'headers' ? 'headers' : key === 'payload' || key === 'response' ? 'body' : 'plain';
 }
@@ -85,10 +107,10 @@ export function wrapStyled(lines, measure, maxWidth) {
   for (const segments of lines) {
     let line = [];
     let width = 0;
-    const add = (text, bold) => {
+    const add = (text, bold, status) => {
       const last = line.at(-1);
-      if (last && last.bold === bold) last.text += text;
-      else line.push({ text, bold });
+      if (last && last.bold === bold && last.status === status) last.text += text;
+      else line.push(status ? { text, bold, status } : { text, bold });
     };
     const finishLine = () => {
       const last = line.at(-1);
@@ -98,13 +120,13 @@ export function wrapStyled(lines, measure, maxWidth) {
       width = 0;
     };
 
-    for (const { text, bold } of segments) {
+    for (const { text, bold, status } of segments) {
       for (const token of text.split(/(\s+)/).filter(Boolean)) {
         const tokenWidth = measure(token, bold);
         const isSpace = /^\s+$/.test(token);
         if (width + tokenWidth <= maxWidth) {
           if (!(isSpace && !line.length)) {
-            add(token, bold);
+            add(token, bold, status);
             width += tokenWidth;
           }
           continue;
@@ -115,14 +137,14 @@ export function wrapStyled(lines, measure, maxWidth) {
         }
         if (line.length) finishLine();
         if (tokenWidth <= maxWidth) {
-          add(token, bold);
+          add(token, bold, status);
           width = tokenWidth;
           continue;
         }
         for (const char of token) {
           const charWidth = measure(char, bold);
           if (width + charWidth > maxWidth && line.length) finishLine();
-          add(char, bold);
+          add(char, bold, status);
           width += charWidth;
         }
       }

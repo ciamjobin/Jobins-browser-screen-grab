@@ -1,7 +1,7 @@
 // Pure canvas work, shared by the Chromium offscreen document and the Firefox background page.
 // Must not touch any extension API so both hosts can load it.
 
-import { apiColumnKind, styledLines, wrapStyled } from './api-text.js';
+import { API_STATUS_COLORS, apiCellLines, wrapStyled } from './api-text.js';
 
 function drawCapturedTitleBar(canvas, title, url) {
   const ctx = canvas.getContext('2d');
@@ -245,7 +245,7 @@ function layoutApiTable(rows, width) {
   const wrapped = rows.map((row) => ({
     row,
     cells: columns.map((column) => wrapStyled(
-      styledLines(apiCell(row, column.key), apiColumnKind(column.key)),
+      apiCellLines(row, column.key, apiCell(row, column.key)),
       measure,
       column.width - TABLE_PAD * 2
     ))
@@ -330,8 +330,15 @@ function drawApiTable(ctx, table, top, width) {
         let textX = column.x + TABLE_PAD;
         for (const part of line) {
           ctx.font = tableFont(part.bold);
-          ctx.fillText(part.text, textX, y + TABLE_PAD + lineIndex * TABLE_LINE);
-          textX += ctx.measureText(part.text).width;
+          const partWidth = ctx.measureText(part.text).width;
+          const textY = y + TABLE_PAD + lineIndex * TABLE_LINE;
+          if (part.status) {
+            ctx.fillStyle = API_STATUS_COLORS[part.status];
+            ctx.fillRect(textX - 4, textY - 2, partWidth + 8, TABLE_LINE);
+            ctx.fillStyle = TABLE_TEXT_COLOR;
+          }
+          ctx.fillText(part.text, textX, textY);
+          textX += partWidth;
         }
       });
     });
@@ -679,10 +686,89 @@ function wrapLines(ctx, text, maxWidth) {
   return lines;
 }
 
+// Mobile Mode reads the device screen's text locally (no network) to name what was tapped and to
+// report toast messages. The OCR engine is loaded on first use and then kept for the session.
+const OCR_WIDTH = 1200;
+let ocrEngine = null;
+
+function ocrAssetUrl(file) {
+  return globalThis.chrome?.runtime?.getURL?.(`vendor/tesseract/${file}`) ?? `vendor/tesseract/${file}`;
+}
+
+function loadOcrEngine() {
+  if (!ocrEngine) {
+    ocrEngine = (async () => {
+      const { default: Tesseract } = await import(ocrAssetUrl('tesseract.esm.min.js'));
+      const worker = await Tesseract.createWorker('eng', 1, {
+        workerPath: ocrAssetUrl('worker.min.js'),
+        corePath: ocrAssetUrl('tesseract-core-simd-lstm.wasm.js'),
+        langPath: ocrAssetUrl('').replace(/\/$/, ''),
+        workerBlobURL: false,
+        gzip: true,
+        cacheMethod: 'none'
+      });
+      // Sparse text: a phone screen is scattered labels, not a page of paragraphs.
+      // A fixed DPI stops Tesseract printing "Estimating resolution as N" for every frame, which
+      // the browser lists as extension errors.
+      await worker.setParameters({ tessedit_pageseg_mode: '11', user_defined_dpi: '300', debug_file: '/dev/null' });
+      return worker;
+    })().catch((error) => {
+      ocrEngine = null;
+      throw error;
+    });
+  }
+  return ocrEngine;
+}
+
+async function recognizeText({ dataUrl, crop }) {
+  const worker = await loadOcrEngine();
+  if (!dataUrl) return { ok: true, lines: [] };
+  const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob());
+  const canvas = document.createElement('canvas');
+  try {
+    const sx = Math.max(0, Math.round(crop?.sx ?? 0));
+    const sy = Math.max(0, Math.round(crop?.sy ?? 0));
+    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(crop?.sw ?? bitmap.width)));
+    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(crop?.sh ?? bitmap.height)));
+    // Phone text is small in the console view; enlarging it is what makes it readable.
+    const scale = Math.min(4, Math.max(1, OCR_WIDTH / sw));
+    canvas.width = Math.round(sw * scale);
+    canvas.height = Math.round(sh * scale);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingQuality = 'high';
+    ctx.filter = 'grayscale(1)';
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
+    const lines = [];
+    for (const block of data.blocks || []) {
+      for (const paragraph of block.paragraphs || []) {
+        for (const line of paragraph.lines || []) {
+          const text = String(line.text || '').replace(/\s+/g, ' ').trim();
+          if (!text) continue;
+          lines.push({
+            text,
+            confidence: line.confidence,
+            x0: line.bbox.x0 / scale,
+            y0: line.bbox.y0 / scale,
+            x1: line.bbox.x1 / scale,
+            y1: line.bbox.y1 / scale
+          });
+        }
+      }
+    }
+    return { ok: true, width: sw, height: sh, lines };
+  } finally {
+    bitmap.close?.();
+    canvas.width = 1;
+    canvas.height = 1;
+  }
+}
+
 const handlers = {
   OFFSCREEN_PING: () => ({ ok: true }),
   OFFSCREEN_SCORE_CAPTURE: (message) => scoreCapture(message.dataUrl),
-  OFFSCREEN_PROCESS: (message) => processCapture(message)
+  OFFSCREEN_PROCESS: (message) => processCapture(message),
+  OFFSCREEN_OCR: (message) => recognizeText(message)
 };
 
 export {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildDocx, buildDocxParts } from '../flow-screenshot-extension/docx.js';
 import { buildPdf, buildPdfParts, textWidth } from '../flow-screenshot-extension/pdf.js';
-import { styledLines, wrapStyled } from '../flow-screenshot-extension/api-text.js';
+import { apiCellLines, styledLines, wrapStyled } from '../flow-screenshot-extension/api-text.js';
 
 function readUint16(bytes, offset) {
   return bytes[offset] | (bytes[offset + 1] << 8);
@@ -290,6 +290,23 @@ test('shows the complete request and response headers in the PDF and Word API ta
   assert.match(documentXml, /<w:b\/><w:color w:val="000000"\/><w:sz w:val="16"\/><\/w:rPr><w:t xml:space="preserve">&quot;orders&quot;:<\/w:t>/);
   assert.match(documentXml, /Payload:/);
   assert.match(documentXml, /Response:/);
+});
+
+test('Mobile API status codes are bold black on green for success and bright red for failure', () => {
+  const row = (status) => ({ name: `POST /login\n[${status}]`, payload: '(none)', response: 'ok', statusHighlight: true });
+  assert.deepEqual(apiCellLines(row(204), 'name', row(204).name).at(-1), [{ text: '[204]', bold: true, status: 'success' }]);
+  assert.equal(apiCellLines(row(401), 'name', row(401).name).at(-1)[0].status, 'failure');
+  assert.equal(apiCellLines(row('failed'), 'name', row('failed').name).at(-1)[0].status, 'failure');
+  const plain = { name: 'GET /x\n[500]', payload: '', response: '' };
+  assert.ok(apiCellLines(plain, 'name', plain.name).flat().every((part) => !part.status), 'other modes keep their styling');
+
+  const page = { title: 'Mobile', width: 1, height: 1, jpeg: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]), apiRows: [row(200), row(500)] };
+  const pdfText = Buffer.from(buildPdf([page])).toString('latin1');
+  assert.match(pdfText, /0\.290 0\.871 0\.502 rg [\d.]+ [\d.]+ [\d.]+ [\d.]+ re f/);
+  assert.match(pdfText, /1\.000 0\.176 0\.176 rg [\d.]+ [\d.]+ [\d.]+ [\d.]+ re f/);
+  const documentXml = new TextDecoder().decode(zipEntries(buildDocx([page])).get('word/document.xml'));
+  assert.match(documentXml, /<w:b\/><w:color w:val="000000"\/><w:sz w:val="18"\/><w:shd w:val="clear" w:color="auto" w:fill="4ADE80"\/><\/w:rPr><w:t xml:space="preserve"> \[200\] <\/w:t>/);
+  assert.match(documentXml, /w:fill="FF2D2D"\/><\/w:rPr><w:t xml:space="preserve"> \[500\] <\/w:t>/);
 });
 
 test('still renders API rows saved before full headers were captured', () => {

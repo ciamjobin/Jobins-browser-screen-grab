@@ -27,16 +27,23 @@
 
     <div class="settings">
       <label class="field mode-switch">
-        <span>Capture source (can be changed mid-recording)</span>
+        <span>Capture source (Mobile Mode locks once recording starts)</span>
         <select id="captureMode" required>
           <option value="" disabled>Choose an available capture source</option>
           <option value="tab">Tab viewport only</option>
           <option value="api">API + Screenshot</option>
           <option value="screen">Screen / window (DevTools + taskbar)</option>
+          <option value="mobile">Mobile Mode (Perfecto visual changes)</option>
         </select>
       </label>
       <p class="note" id="captureModeStatus" aria-live="polite" hidden></p>
       <p class="note" id="devToolsStatus" aria-live="polite" hidden></p>
+      <p class="note" id="mobileModeHint" hidden>
+        Mobile Mode watches the device screen in this Perfecto tab (no screen sharing) independently
+        of the other feature flags. Keep the Perfecto tab visible while recording.
+        You can change this selection until you start recording; then other modes stay disabled
+        until recording stops. Documents use the MobileTest- prefix.
+      </p>
 
       <p class="note" id="shortcutHint" hidden>
         JShotz automatically buffers settled DevTools changes, including opened API requests, detail tabs,
@@ -56,6 +63,18 @@
         </ul>
       </div>
 
+      <dialog id="mobileModeWarning" aria-labelledby="mobileModeWarningTitle">
+        <h2 id="mobileModeWarningTitle">Switch to Mobile Mode?</h2>
+        <p>Once you start recording, you cannot switch back to any other mode in the current flow
+          until you stop recording. Before you start, you can still choose another mode.
+          All other modes and feature flags will be disabled. JShotz captures each new device screen
+          shown in the Perfecto tab; no screen or window sharing is needed.</p>
+        <div class="actions">
+          <button id="mobileModeContinue" class="primary">Continue</button>
+          <button id="mobileModeCancel">Cancel</button>
+        </div>
+      </dialog>
+
       <details id="captureOptions" class="check-listbox">
         <summary>
           <span>Feature Flags</span>
@@ -69,6 +88,7 @@
           <label class="check" role="option" aria-selected="true"><input type="checkbox" id="savePng" checked /> Save individual PNG files</label>
           <label class="check" role="option" aria-selected="true"><input type="checkbox" id="savePdf" checked /> Preselect PDF in output dialogs</label>
           <label class="check" role="option" aria-selected="false"><input type="checkbox" id="cleanDocument" /> Clean Document (extra tab-viewport-only copy with a Clean_ prefix)</label>
+          <label class="check" id="mobileApiTableFlag" role="option" aria-selected="false" hidden><input type="checkbox" id="mobileApiTable" /> Mobile API mode (adds API table to Mobile Mode screenshots)</label>
         </div>
       </details>
     </div>

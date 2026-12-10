@@ -3,6 +3,10 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
+  isDuplicateApiRow, isMobileApiNoise, isMobileToastBox, mobileActionHeading, mobileCaptureStep, mobileChangedBox,
+  mobileFieldValue, mobileScreenChanged, mobileSignature, mobileSignatureSize, mobileTapTarget
+} from '../flow-screenshot-extension/mobile-mode.js';
+import {
   requestReadWritePermissionFromUserGesture,
   saveCaptureFolder,
   scanCaptureFolder,
@@ -329,6 +333,7 @@ function createChrome() {
     markRenderSettleStarted = resolve;
   });
   let executeScriptHandler = null;
+  let offscreenOcr = null;
 
   const screenDiagnostics = (reason = 'healthy') => ({
     reason,
@@ -473,6 +478,7 @@ function createChrome() {
         if (message.target !== 'offscreen') throw new Error(`Unexpected runtime message: ${message.type}`);
         if (message.type === 'OFFSCREEN_PING') return { ok: true };
         if (message.type === 'OFFSCREEN_SCORE_CAPTURE') return { paintedRatio: 0.5 };
+        if (message.type === 'OFFSCREEN_OCR') return offscreenOcr ? offscreenOcr(message) : { ok: true, lines: [] };
         if (message.type === 'OFFSCREEN_PROCESS') {
           offscreenMessages.push(message);
           if (offscreenProcessGate) await offscreenProcessGate;
@@ -756,6 +762,9 @@ function createChrome() {
     setExecuteScriptHandler(handler) {
       executeScriptHandler = handler;
     },
+    setOffscreenOcr(handler) {
+      offscreenOcr = handler;
+    },
     setStorage(patch) {
       return storage.set(normalizeScreenState(patch));
     },
@@ -776,6 +785,551 @@ function sendMessage(listener, message, sender = {}) {
     }
   });
 }
+
+function mobileTestScreen(value, changedCells = 0, size = 4000) {
+  const screen = new Uint8Array(size).fill(value);
+  for (let index = 0; index < changedCells; index += 1) screen[index] = value + 100;
+  return screen;
+}
+
+test('mobile API rows skip Perfecto console polling and exact repeats', () => {
+  for (const url of [
+    'https://acme.app.perfectomobile.com/services/usageInfo/usageCache/accountInfo',
+    'https://acme.app.perfectomobile.com/devices-webapp/rest/v1/clients/active',
+    'https://acme.app.perfectomobile.com/devices-webapp/rest/v2/devices/tasks?id=1',
+    'https://auth.perfectomobile.com/auth/realms/acme/protocol/openid-connect/token'
+  ]) assert.equal(isMobileApiNoise(url), true, url);
+  assert.equal(isMobileApiNoise('https://api.bank.test/v1/login'), false);
+  const rows = [{ name: 'POST /login\n[200]', payload: '{}', response: 'ok' }];
+  assert.equal(isDuplicateApiRow(rows, { ...rows[0] }), true);
+  assert.equal(isDuplicateApiRow(rows, { ...rows[0], response: 'locked' }), false);
+});
+
+test('mobile headings show the value entered in each field, including passwords', () => {
+  const lines = [
+    { text: 'Login ID', confidence: 90, x0: 20, y0: 100, x1: 120, y1: 120 },
+    { text: 'Ab12cd34', confidence: 90, x0: 20, y0: 130, x1: 120, y1: 150 },
+    { text: 'q w e r t y u i o p', confidence: 80, x0: 0, y0: 600, x1: 400, y1: 630 }
+  ];
+  assert.deepEqual(mobileTapTarget(lines, { x: 60, y: 140 }, { maxDistance: 60 }), { keyboard: false, label: 'Login ID' });
+  assert.equal(mobileTapTarget(lines, { x: 200, y: 615 }).keyboard, true);
+  const keys = (text) => text.split('').map((character) => ({ kind: 'text', text: character }));
+  assert.deepEqual(mobileActionHeading([{ kind: 'tap', label: 'Login ID' }, ...keys('RPS25')]),
+    { heading: 'Login ID entered: "RPS25"', fieldLabel: 'Login ID' });
+  const corrected = [...keys('jonh'), { kind: 'key', key: 'Backspace' }, { kind: 'key', key: 'Backspace' }, ...keys('hn')];
+  assert.equal(mobileActionHeading(corrected, { fieldLabel: 'Login ID' }).heading, 'Login ID entered: "john"');
+  assert.equal(mobileActionHeading([{ kind: 'tap', label: 'Enter your PIN' }, ...keys('1234')]).heading, 'Password entered: "1234"');
+  assert.equal(mobileActionHeading([{ kind: 'tap', label: 'Login ID' }, ...keys('ab'), { kind: 'tap', label: 'Password' }, ...keys('Secret1!'),
+    { kind: 'tap', label: 'Sign in' }]).heading, 'Login ID entered: "ab"; Password entered: "Secret1!"; Sign in button clicked');
+  // Typing on the phone's own keyboard: the value read from the field on screen is shown.
+  const onScreen = [{ kind: 'tap', label: 'Login ID' }, { kind: 'text', text: null, screenValue: 'RPS251744904' }, { kind: 'text', text: null }];
+  assert.equal(mobileActionHeading(onScreen).heading, 'Login ID entered: "RPS251744904"');
+  assert.equal(mobileActionHeading([{ kind: 'text', text: null, screenValue: '??????' }], { fieldLabel: 'Memorable word' }).heading,
+    'Memorable word entered (hidden on the device)');
+  assert.equal(mobileActionHeading([{ kind: 'text', text: null }], { fieldLabel: 'Login ID' }).heading, 'Login ID entered');
+  assert.equal(mobileFieldValue([
+    { text: 'Username', confidence: 96, x0: 72, y0: 215, x1: 106, y1: 222 },
+    { text: 'RPS251744904', confidence: 91, x0: 72, y0: 237, x1: 155, y1: 246 },
+    { text: 'q w e r t y u i o p', confidence: 80, x0: 0, y0: 600, x1: 400, y1: 630 }
+  ], { x: 120, y: 240 }, { label: 'Username', maxDistance: 60 }), 'RPS251744904');
+  assert.equal(mobileActionHeading([{ kind: 'tap', label: 'Sign In' }]).heading, 'Sign In button clicked');
+  assert.equal(mobileActionHeading([{ kind: 'tap', label: 'Retirement' }]).heading, '"Retirement" tapped');
+  assert.equal(mobileActionHeading([{ kind: 'control', label: 'Home' }]).heading, 'Perfecto Home button clicked');
+  assert.equal(mobileActionHeading([]).heading, 'Screen changed');
+  assert.equal(mobileActionHeading([], { toast: 'Invalid password' }).heading, 'Toast message shown: "Invalid password"');
+});
+
+test('phones, tablets and desktop VMs are compared at the same detail per displayed pixel', () => {
+  assert.deepEqual(mobileSignatureSize(400, 800), { width: 121, height: 242 });
+  assert.deepEqual(mobileSignatureSize(300, 620), { width: 120, height: 248 });
+  const tablet = mobileSignatureSize(1000, 700);
+  assert.equal(tablet.width, 303);
+  assert.equal(tablet.height, 212);
+  assert.deepEqual(mobileSignatureSize(1600, 900), { width: 485, height: 273 });
+  assert.equal(mobileSignatureSize(1920, 1080).width, 582, 'a full HD VM keeps phone-level detail');
+  assert.equal(mobileSignatureSize(2600, 1400).width, 600, 'very large pictures are capped');
+  assert.equal(mobileSignatureSize(700, 1000).height, 303, 'a portrait tablet keeps its shape');
+
+  // A 10x10 cell change (about one word on screen) is seen on a large tablet and a desktop VM as well as on a phone.
+  for (const { width, height } of [tablet, mobileSignatureSize(1920, 1080)]) {
+    const blank = mobileSignature(new Uint8ClampedArray(width * height * 4), width, height, { landscape: true });
+    const word = Uint8Array.from(blank);
+    for (let y = 50; y < 60; y += 1) for (let x = 100; x < 110; x += 1) word[y * width + x] = 200;
+    assert.equal(mobileScreenChanged(blank, word), true, `${width}x${height}`);
+  }
+});
+
+test('a desktop VM taskbar clock never counts as a screen change, but the same corner does on a phone', () => {
+  const draw = (width, height, clock) => {
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    if (clock) {
+      for (let y = height - 8; y < height - 1; y += 1) {
+        for (let x = width - 30; x < width - 4; x += 1) rgba.fill(255, (y * width + x) * 4, (y * width + x) * 4 + 3);
+      }
+    }
+    return rgba;
+  };
+  const vm = mobileSignatureSize(1600, 900);
+  const sign = (clock, landscape, size) => mobileSignature(draw(size.width, size.height, clock), size.width, size.height, { landscape });
+  assert.equal(mobileScreenChanged(sign(false, true, vm), sign(true, true, vm)), false);
+  const phone = mobileSignatureSize(400, 800);
+  assert.equal(mobileScreenChanged(sign(false, false, phone), sign(true, false, phone)), true);
+});
+
+test('a small centred change in the lower screen is recognised as a toast', () => {
+  const width = 20;
+  const before = new Uint8Array(width * 40);
+  const toast = Uint8Array.from(before);
+  for (let y = 30; y < 34; y += 1) for (let x = 5; x < 15; x += 1) toast[y * width + x] = 200;
+  assert.equal(isMobileToastBox(mobileChangedBox(before, toast, width)), true);
+  const page = Uint8Array.from(before).fill(200, 0, width * 30);
+  assert.equal(isMobileToastBox(mobileChangedBox(before, page, width)), false);
+});
+
+test('mobile comparison ignores cursor-sized noise but keeps small real device changes', () => {
+  const screen = mobileTestScreen(40);
+  assert.equal(mobileScreenChanged(null, screen), true);
+  assert.equal(mobileScreenChanged(screen, mobileTestScreen(40, 10)), false);
+  assert.equal(mobileScreenChanged(screen, mobileTestScreen(45)), false, 'compression jitter is ignored');
+  assert.equal(mobileScreenChanged(screen, mobileTestScreen(40, 20)), true);
+  assert.equal(mobileScreenChanged(screen, new Uint8Array(10)), true);
+});
+
+test('mobile capture saves one shot per settled screen and never loops on an animation', () => {
+  const home = mobileTestScreen(40);
+  const settingsScreen = mobileTestScreen(200);
+  let step = mobileCaptureStep(null, home, 0);
+  assert.equal(step.capture, false, 'the first sample waits for the screen to settle');
+  step = mobileCaptureStep(step.tracker, home, 800);
+  assert.equal(step.capture, true);
+  assert.equal(step.actionAt, 0);
+  for (const at of [1600, 2400]) {
+    step = mobileCaptureStep(step.tracker, mobileTestScreen(40, 10), at);
+    assert.equal(step.capture, false, 'an unchanged screen is never captured again');
+  }
+  step = mobileCaptureStep(step.tracker, mobileTestScreen(120), 3200);
+  assert.equal(step.capture, false, 'a transition in progress is not captured');
+  step = mobileCaptureStep(step.tracker, settingsScreen, 4000);
+  assert.equal(step.capture, false);
+  step = mobileCaptureStep(step.tracker, settingsScreen, 4800);
+  assert.equal(step.capture, true);
+  assert.equal(step.actionAt, 3200);
+
+  let captures = 0;
+  for (let at = 5600; at < 30000; at += 800) {
+    step = mobileCaptureStep(step.tracker, mobileTestScreen(at % 1600 ? 20 : 120), at);
+    if (step.capture) captures += 1;
+  }
+  assert.equal(captures, 1, 'a screen that never settles is captured once, not in a loop');
+  step = mobileCaptureStep(step.tracker, settingsScreen, 30400);
+  step = mobileCaptureStep(step.tracker, settingsScreen, 31200);
+  assert.equal(step.capture, true, 'capturing resumes once the device settles on a new screen');
+});
+
+test('Mobile startup bypasses legacy capture flags, needs no sharing window, and installs the API bridge', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const fixture = createChrome();
+    globalThis.chrome = fixture.chrome;
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: false, sequence: 0, captures: [],
+        settings: { captureMode: 'tab', fullPage: true, savePng: false, savePdf: false }
+      }
+    });
+    fixture.chrome.windows.create = async () => { throw new Error('Mobile Mode must not open a window'); };
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, {
+      type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true
+    });
+    const started = await sendMessage(listener, {
+      type: 'START', settings: { captureMode: 'mobile', savePng: false, savePdf: false, fullPage: true }
+    });
+    assert.equal(started.recording, true);
+    assert.equal(started.settings.captureMode, 'mobile');
+    assert.equal(started.settings.captureApi, true);
+    assert.equal(started.settings.mobileApiTable, true);
+    assert.equal(fixture.captureCount(), 0);
+    assert.deepEqual(fixture.injectedFiles, ['page-hook.js', 'content.js']);
+    assert.ok(fixture.tabMessages.some(({ message }) => message.type === 'API_HOOK_CONFIG' && message.enabled));
+    assert.ok(!fixture.tabMessages.some(({ message }) => message.type === 'DIAGNOSTIC_HOOK_CONFIG' && message.enabled));
+    assert.deepEqual(started.captures, []);
+    assert.equal(started.mobileCaptureError, null);
+    const stopped = await sendMessage(listener, { type: 'STOP', keepFiles: false });
+    assert.equal(stopped.recording, false);
+    assert.equal(stopped.mobileModeLocked, false);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('completed Mobile sessions unlock after both normal stop and stop failure', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    for (const outcome of ['normal', 'failure']) {
+      const fixture = createChrome();
+      globalThis.chrome = fixture.chrome;
+      const sessionId = 'mobile-stop-reset';
+      await fixture.setStorage({
+        flowRecorderState: {
+          recording: true, sessionId, tabId: 7, windowId: 11,
+          mobileModeLocked: true, sequence: 1,
+          captures: [{ sequence: 1, title: 'Mobile screen', mode: 'mobile' }],
+          settings: {
+            captureMode: 'mobile', mobileApiTable: true, captureApi: true,
+            devToolsCaptureRequested: true, fullPage: false, savePng: false, savePdf: false
+          }
+        },
+        flowRecorderSessionControl: { sessionId, paused: false, captureGeneration: 0 },
+        flowRecorderSessionTracking: { sessionId, tabIds: [7], windowIds: [11] }
+      });
+      if (outcome === 'failure') {
+        fixture.chrome.downloads.download = async () => { throw new Error('Final manifest write denied'); };
+      }
+      await loadBackground();
+      const listener = fixture.chrome.runtime.onMessage.listeners[0];
+      const stopped = await sendMessage(listener, { type: 'STOP', keepFiles: true, createPdf: false });
+      assert.equal(stopped.recording, false);
+      assert.equal(stopped.mobileModeLocked, false);
+      assert.equal(stopped.settings.captureMode, 'tab');
+      assert.equal(stopped.settings.devToolsCaptureRequested, false);
+      assert.equal(stopped.settings.mobileApiTable, false);
+      assert.equal(stopped.settings.captureApi, false);
+      assert.equal(stopped.settings.fullPage, true);
+      assert.equal(stopped.settings.savePng, true);
+      assert.equal(stopped.settings.savePdf, true);
+      assert.equal(stopped.captures.length, 1);
+      assert.equal(stopped.completedEvidence.captureMode, 'mobile');
+      if (outcome === 'failure') assert.match(stopped.lastError, /Final manifest write denied/);
+      const chosen = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+      assert.equal(chosen.settings.captureMode, 'api');
+    }
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('an idle Mobile selection stays changeable until recording starts', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  try {
+    await fixture.setStorage({ flowRecorderState: { recording: false, settings: { captureMode: 'tab' } } });
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    const selected = await sendMessage(listener, {
+      type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true
+    });
+    assert.equal(selected.settings.captureMode, 'mobile');
+    assert.equal(selected.mobileModeLocked, true);
+    const reselected = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(reselected.settings.captureMode, 'mobile');
+    const switched = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(switched.settings.captureMode, 'api');
+    assert.equal(switched.mobileModeLocked, false);
+    assert.equal(switched.settings.captureApi, true);
+    const unconfirmed = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'mobile' } });
+    assert.match(unconfirmed.error, /Confirm the Mobile Mode warning/);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('Mobile Mode requires confirmation, locks mode and flags, captures settled device screens from the tab, and prefixes all document exports', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const originalOffscreenCanvas = globalThis.OffscreenCanvas;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  let deviceScreen = 'home';
+  const screenShade = { home: 30, settings: 180, paused: 90 };
+  fixture.chrome.tabs.captureVisibleTab = async (windowId) => {
+    assert.equal(windowId, fixture.liveTab.windowId);
+    return `data:image/png;base64,${Buffer.from(deviceScreen).toString('base64')}`;
+  };
+  globalThis.createImageBitmap = async (blob) => ({
+    width: 400, height: 800, screen: Buffer.from(await blob.arrayBuffer()).toString()
+  });
+  globalThis.OffscreenCanvas = class {
+    getContext() {
+      let drawn = null;
+      return {
+        drawImage(bitmap) { drawn = bitmap.screen; },
+        getImageData(x, y, width, height) {
+          return { data: new Uint8ClampedArray(width * height * 4).fill(screenShade[drawn]) };
+        }
+      };
+    }
+  };
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true, sessionId: 'mobile-flow', tabId: 7, windowId: 11,
+        sequence: 0, captures: [],
+        settings: {
+          captureMode: 'tab', captureOnClick: false, captureOnScroll: false, captureFieldEdits: false,
+          savePng: false, savePdf: false, fullPage: true, cleanDocument: true
+        }
+      },
+      flowRecorderSessionControl: { sessionId: 'mobile-flow', paused: false, captureGeneration: 0 },
+      flowRecorderSessionTracking: { sessionId: 'mobile-flow', tabIds: [7], windowIds: [11] }
+    });
+    await loadBackground();
+    let listener = fixture.chrome.runtime.onMessage.listeners[0];
+    const unconfirmed = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'mobile' } });
+    assert.match(unconfirmed.error, /Confirm/);
+    const selected = await sendMessage(listener, {
+      type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true
+    });
+    assert.equal(selected.settings.captureMode, 'mobile');
+    assert.equal(selected.mobileModeLocked, true);
+    const mobileApiEnabled = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { mobileApiTable: true } });
+    assert.equal(mobileApiEnabled.settings.mobileApiTable, true);
+    assert.equal(mobileApiEnabled.settings.captureApi, true);
+    await sendMessage(listener, {
+      type: 'API_CAPTURE',
+      detail: {
+        method: 'GET',
+        url: 'https://api.example.test/mobile',
+        path: '/mobile',
+        requestBody: '{"input":"mobile"}',
+        responseBody: '{"ok":true}',
+        statusCode: 200
+      }
+    }, { tab: { id: fixture.liveTab.id, windowId: fixture.liveTab.windowId } });
+    for (const mode of ['tab', 'api', 'screen']) {
+      const rejected = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: mode } });
+      assert.match(rejected.error, /locked/);
+    }
+    const flags = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureOnClick: true } });
+    assert.match(flags.error, /Mobile API mode/);
+    const manual = await sendMessage(listener, { type: 'CAPTURE_CLIPBOARD', dataUrl: 'data:image/png;base64,cHJvYmU=' });
+    assert.match(manual.error, /disabled/);
+    const captures = () => fixture.storageSnapshot().flowRecorderState.captures;
+    await waitForCondition(() => captures().length === 1, 'the first device screen is captured from the tab', 4000);
+    let state = fixture.storageSnapshot().flowRecorderState;
+    assert.equal(state.captures[0].mode, 'mobile');
+    assert.equal(state.captures[0].apiCalls, 1);
+    assert.equal(state.captures[0].role, undefined);
+    assert.match(state.captures[0].filename, /\.png$/);
+    assert.equal(state.settings.savePng, false, 'Mobile Mode must not overwrite existing feature flag choices');
+    assert.equal(fixture.offscreenMessages.find((message) => message.type === 'OFFSCREEN_PROCESS').wantPng, true);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    assert.equal(captures().length, 1, 'an unchanged device screen is not captured again');
+    deviceScreen = 'settings';
+    await waitForCondition(() => captures().length === 2, 'a new device screen is captured once it settles', 4000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    assert.equal(captures().length, 2);
+    await sendMessage(listener, { type: 'SET_PAUSED', paused: true });
+    deviceScreen = 'paused';
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    assert.equal(captures().length, 2, 'a paused recording does not capture device changes');
+    await loadBackground();
+    listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const reloadMode = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.match(reloadMode.error, /locked/);
+    state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.settings.captureMode, 'mobile');
+    assert.equal(state.mobileCaptureError, null);
+    const checkpoint = await sendMessage(listener, {
+      type: 'SAVE_FLOW', outputFilename: 'custom', outputFormats: ['pdf', 'docx']
+    });
+    assert.deepEqual(checkpoint.savedOutputFilenames, ['MobileTest-custom.pdf', 'MobileTest-custom.docx']);
+    const stopped = await sendMessage(listener, {
+      type: 'STOP', keepFiles: true, outputFilename: 'MobileTest-final', outputFormats: ['pdf', 'docx']
+    });
+    assert.equal(stopped.recording, false);
+    assert.equal(stopped.mobileModeLocked, false);
+    assert.equal(stopped.settings.captureMode, 'tab');
+    assert.equal(stopped.settings.mobileApiTable, false);
+    assert.deepEqual(stopped.savedOutputFilenames, ['MobileTest-final.pdf', 'MobileTest-final.docx']);
+    const generated = await sendMessage(listener, {
+      type: 'GENERATE_EVIDENCE', outputFilename: 'later', outputFormats: ['pdf']
+    });
+    assert.deepEqual(generated.savedOutputFilenames, ['MobileTest-later.pdf']);
+    const unlocked = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(unlocked.settings.captureMode, 'api');
+    // Let watchers from the reloaded worker see the stopped recording and exit.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
+
+test('Mobile Mode names device actions with the values entered, including passwords, and never saves Perfecto\'s hidden-page placeholder', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const originalOffscreenCanvas = globalThis.OffscreenCanvas;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  let deviceScreen = 'login';
+  let pageVisible = true;
+  let pendingEvents = [];
+  const screenShade = { login: 30, typed: 60, typed2: 90, placeholder: 220, home: 150 };
+  fixture.chrome.tabs.captureVisibleTab = async () =>
+    `data:image/png;base64,${Buffer.from(deviceScreen).toString('base64')}`;
+  globalThis.createImageBitmap = async (blob) => ({
+    width: 400, height: 800, screen: Buffer.from(await blob.arrayBuffer()).toString()
+  });
+  globalThis.OffscreenCanvas = class {
+    getContext() {
+      let drawn = null;
+      return {
+        drawImage(bitmap) { drawn = bitmap.screen; },
+        getImageData(x, y, width, height) {
+          return { data: new Uint8ClampedArray(width * height * 4).fill(screenShade[drawn]) };
+        }
+      };
+    }
+  };
+  fixture.setExecuteScriptHandler((details) => {
+    if (details.func?.name !== 'mobilePageProbe') return undefined;
+    const events = pendingEvents;
+    pendingEvents = [];
+    return [{ result: {
+      visible: pageVisible, viewportWidth: 400, viewportHeight: 800,
+      region: { left: 0, top: 0, width: 400, height: 800 }, events
+    } }];
+  });
+  fixture.setOffscreenOcr(() => ({
+    ok: true,
+    lines: [
+      { text: 'Username', confidence: 90, x0: 40, y0: 200, x1: 180, y1: 230 },
+      { text: 'Password', confidence: 90, x0: 40, y0: 300, x1: 180, y1: 330 },
+      { text: 'Sign in', confidence: 90, x0: 150, y0: 500, x1: 250, y1: 530 }
+    ]
+  }));
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true, sessionId: 'mobile-actions', tabId: 7, windowId: 11, sequence: 0, captures: [],
+        settings: { captureMode: 'tab', savePng: false, savePdf: false, fullPage: true, cleanDocument: true }
+      },
+      flowRecorderSessionControl: { sessionId: 'mobile-actions', paused: false, captureGeneration: 0 },
+      flowRecorderSessionTracking: { sessionId: 'mobile-actions', tabIds: [7], windowIds: [11] }
+    });
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true });
+    const captures = () => fixture.storageSnapshot().flowRecorderState.captures;
+    await waitForCondition(() => captures().length === 1, 'the first device screen is captured', 4000);
+    assert.equal(captures()[0].reason, 'Mobile recording started');
+
+    pageVisible = false;
+    deviceScreen = 'placeholder';
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    assert.equal(captures().length, 1, 'the placeholder shown while Perfecto is hidden is never saved');
+    assert.match(fixture.storageSnapshot().flowRecorderState.mobileCaptureError, /hidden/);
+    pageVisible = true;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 4500));
+    assert.equal(captures().length, 1, 'a placeholder still on screen after returning is not a device change');
+
+    deviceScreen = 'login';
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    const typing = (text) => text.split('').map((character) => ({ type: 'key', key: 'char', text: character, t: Date.now() }));
+    pendingEvents = [{ type: 'tap', x: 100, y: 215, t: Date.now() }, ...typing('RPS251744904')];
+    deviceScreen = 'typed';
+    await waitForCondition(() => captures().length === 2, 'typing into the username field is captured', 5000);
+    assert.equal(captures()[1].reason, 'Username entered: "RPS251744904"');
+
+    pendingEvents = [{ type: 'tap', x: 100, y: 315, t: Date.now() }, ...typing('secret-value-1')];
+    deviceScreen = 'typed2';
+    await waitForCondition(() => captures().length === 3, 'typing into the password field is captured', 5000);
+    assert.equal(captures()[2].reason, 'Password entered: "secret-value-1"');
+
+    pendingEvents = [{ type: 'tap', x: 200, y: 512, t: Date.now() }];
+    deviceScreen = 'home';
+    await waitForCondition(() => captures().length === 4, 'the sign in tap is captured', 5000);
+    assert.equal(captures()[3].reason, 'Sign in button clicked');
+    await sendMessage(listener, { type: 'STOP', keepFiles: false });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
+
+test('Mobile Mode stays on the Perfecto tab when the user opens or switches to other tabs', async () => {
+  const originalChrome = globalThis.chrome;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const originalOffscreenCanvas = globalThis.OffscreenCanvas;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  let deviceScreen = 'login';
+  let perfectoActive = true;
+  const screenShade = { login: 30, home: 150, other: 220 };
+  const otherTab = { id: 8, windowId: fixture.liveTab.windowId, openerTabId: fixture.liveTab.id, active: true, url: 'https://contacts.example.test/' };
+  const originalGet = fixture.chrome.tabs.get;
+  fixture.chrome.tabs.get = async (id) => id === otherTab.id ? { ...otherTab } : { ...(await originalGet(id)), active: perfectoActive };
+  fixture.chrome.tabs.captureVisibleTab = async () =>
+    `data:image/png;base64,${Buffer.from(perfectoActive ? deviceScreen : 'other').toString('base64')}`;
+  globalThis.createImageBitmap = async (blob) => ({
+    width: 400, height: 800, screen: Buffer.from(await blob.arrayBuffer()).toString()
+  });
+  globalThis.OffscreenCanvas = class {
+    getContext() {
+      let drawn = null;
+      return {
+        drawImage(bitmap) { drawn = bitmap.screen; },
+        getImageData(x, y, width, height) {
+          return { data: new Uint8ClampedArray(width * height * 4).fill(screenShade[drawn]) };
+        }
+      };
+    }
+  };
+  const apiFrom = (tab, path) => ({
+    type: 'API_CAPTURE',
+    detail: { outcome: 'success', url: `https://api.example.test${path}`, method: 'GET', status: 200, body: '{}' }
+  });
+  try {
+    await fixture.setStorage({
+      flowRecorderState: {
+        recording: true, sessionId: 'mobile-pin', tabId: fixture.liveTab.id, windowId: fixture.liveTab.windowId, sequence: 0, captures: [],
+        settings: { captureMode: 'tab', savePng: false, savePdf: false, fullPage: true, cleanDocument: true }
+      },
+      flowRecorderSessionControl: { sessionId: 'mobile-pin', paused: false, captureGeneration: 0 },
+      // The other tab was already part of the session before Mobile Mode was chosen.
+      flowRecorderSessionTracking: { sessionId: 'mobile-pin', tabIds: [fixture.liveTab.id, otherTab.id], windowIds: [fixture.liveTab.windowId] }
+    });
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true });
+    await sendMessage(listener, { type: 'SET_SETTINGS', settings: { mobileApiTable: true } });
+    const captures = () => fixture.storageSnapshot().flowRecorderState.captures;
+    await waitForCondition(() => captures().length === 1, 'the first device screen is captured', 4000);
+
+    perfectoActive = false;
+    await fixture.chrome.tabs.onCreated.listeners.at(-1)({ ...otherTab });
+    await fixture.chrome.tabs.onActivated.listeners.at(-1)({ tabId: otherTab.id, windowId: otherTab.windowId });
+    await sendMessage(listener, apiFrom(otherTab, '/other-page'), { tab: { ...otherTab }, url: otherTab.url });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2000));
+    let state = fixture.storageSnapshot().flowRecorderState;
+    assert.equal(state.tabId, fixture.liveTab.id, 'the Perfecto tab stays the recorded tab');
+    assert.equal(captures().length, 1, 'nothing is captured from the other tab');
+    assert.match(state.mobileCaptureError, /Switch back to the Perfecto tab/);
+
+    perfectoActive = true;
+    await fixture.chrome.tabs.onActivated.listeners.at(-1)({ tabId: fixture.liveTab.id, windowId: fixture.liveTab.windowId });
+    await sendMessage(listener, apiFrom(fixture.liveTab, '/login'), { tab: { id: fixture.liveTab.id, windowId: fixture.liveTab.windowId } });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 3500));
+    deviceScreen = 'home';
+    await waitForCondition(() => captures().length === 2, 'the next Perfecto screen is captured', 6000);
+    state = fixture.storageSnapshot().flowRecorderState;
+    assert.equal(state.tabId, fixture.liveTab.id);
+    assert.equal(captures()[1].apiCalls, 1, 'only the Perfecto tab\'s API call is in the table');
+    assert.equal(state.mobileCaptureError, null);
+    await sendMessage(listener, { type: 'STOP', keepFiles: false });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+  } finally {
+    globalThis.chrome = originalChrome;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+    globalThis.OffscreenCanvas = originalOffscreenCanvas;
+  }
+});
 
 test('recovers a recording after stale tab IDs, then pauses, continues, and captures', async () => {
   const originalChrome = globalThis.chrome;
@@ -8129,6 +8683,32 @@ test('a step that could only be grabbed after its page was replaced says so and 
     assert.equal(fixture.offscreenMessages.at(-1).highlight, null);
     const state = await sendMessage(listener, { type: 'GET_STATE' });
     assert.equal(state.captures.find(({ sequence }) => sequence === 41).pageChanged, true);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('logs why the page ignored an edit', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, { type: 'GET_STATE' });
+    await sendMessage(
+      listener,
+      { type: 'EDIT_TRACE', decision: 'ignored-behind-dialog', tag: 'input', inputType: 'email', pageUrl: fixture.liveTab.url },
+      { tab: fixture.liveTab, url: fixture.liveTab.url }
+    );
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    const state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.recording, true);
+    assert.ok(
+      log.some((line) => line.includes('CONTENT_EDIT') && line.includes('ignored-behind-dialog') && line.includes('type=email')),
+      'the trace is in the debug log'
+    );
   } finally {
     globalThis.chrome = originalChrome;
   }

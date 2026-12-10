@@ -1,6 +1,6 @@
 # JShotz Quick Guide
 
-**Version 3.14.12**
+**Version 3.14.13**
 
 JShotz records your browsing as a series of screenshots and turns them into a PDF or Word document - handy for
 documenting a process, a support case, or a step-by-step walkthrough.

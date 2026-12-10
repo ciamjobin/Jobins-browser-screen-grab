@@ -1,6 +1,6 @@
 // Minimal PDF writer: one page per screenshot, each with a title heading and an embedded JPEG.
 
-import { apiColumnKind, styledLines, verdanaWidth, wrapStyled } from './api-text.js';
+import { API_STATUS_COLORS, apiCellLines, verdanaWidth, wrapStyled } from './api-text.js';
 
 const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
@@ -84,9 +84,9 @@ function apiColumns() {
 }
 
 // Cells are lists of lines, each line a list of styled segments (bold parameter names, regular values).
-function wrapCell(text, width, key) {
+function wrapCell(row, width, key) {
   return wrapStyled(
-    styledLines(text, apiColumnKind(key)),
+    apiCellLines(row, key, apiCell(row, key)),
     (piece, bold) => verdanaWidth(piece, API_FONT, bold),
     width
   );
@@ -94,7 +94,7 @@ function wrapCell(text, width, key) {
 
 function wrapApiRows(rows, columns) {
   return rows.map((row) => {
-    const cells = columns.map((column) => wrapCell(apiCell(row, column.key), column.textWidth, column.key));
+    const cells = columns.map((column) => wrapCell(row, column.textWidth, column.key));
     return { cells, outcome: row.outcome, lineCount: Math.max(...cells.map((lines) => lines.length)) };
   });
 }
@@ -136,6 +136,10 @@ function takeApiRows(wrapped, maxHeight) {
   return { taken, remaining: wrapped.slice(index), height: used };
 }
 
+function pdfColor(hex) {
+  return [1, 3, 5].map((index) => (parseInt(hex.slice(index, index + 2), 16) / 255).toFixed(3)).join(' ');
+}
+
 function apiTableOps(table, bottom, heading) {
   const ops = [];
   const right = PAGE_WIDTH - MARGIN;
@@ -170,6 +174,15 @@ function apiTableOps(table, bottom, heading) {
       lines.forEach((line, lineIndex) => {
         if (!line.length) return;
         const baseline = y - (lineIndex + 1) * API_LINE + 2.5;
+        let statusX = column.x + cellPad;
+        for (const part of line) {
+          const partWidth = verdanaWidth(part.text, API_FONT, part.bold);
+          if (part.status) {
+            ops.push(`${pdfColor(API_STATUS_COLORS[part.status])} rg ${(statusX - 1.5).toFixed(2)} ${(baseline - 2.2).toFixed(2)} ` +
+              `${(partWidth + 3).toFixed(2)} ${API_LINE.toFixed(2)} re f`);
+          }
+          statusX += partWidth;
+        }
         // One text object per line; switching fonts inside it lets the viewer place each piece
         // after the previous one with the real font metrics.
         const shown = line

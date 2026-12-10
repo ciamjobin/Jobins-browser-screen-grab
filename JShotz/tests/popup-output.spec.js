@@ -34,6 +34,56 @@ async function fulfillPopupAsset(route) {
   }
 }
 
+test('Mobile Mode warning cancels without changing mode, then confirms and locks controls across popup refresh', async ({ page }) => {
+  await openPopup(page);
+  await expect(page.locator('#mobileApiTableFlag')).toBeHidden();
+  await page.locator('#captureMode').selectOption('mobile');
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByRole('dialog')).toContainText('until you stop recording');
+  await page.locator('#mobileModeCancel').click();
+  await expect(page.locator('#captureMode')).toHaveValue('tab');
+  expect(await page.evaluate(() => window.__popupMessages.filter(
+    (message) => message.type === 'SET_SETTINGS' && message.settings.captureMode === 'mobile'
+  ))).toHaveLength(0);
+  await page.locator('#captureMode').selectOption('mobile');
+  await page.locator('#mobileModeContinue').click();
+  await expect(page.locator('#captureMode')).toHaveValue('mobile');
+  await expect(page.locator('#captureMode')).toBeDisabled();
+  await expect(page.locator('#captureOnClick')).toBeDisabled();
+  await expect(page.locator('#captureOnClick').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#captureOnScroll').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#captureFieldEdits').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#fullPage').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#savePng').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#savePdf').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#cleanDocument').locator('xpath=ancestor::label[contains(@class,"check")]')).toBeHidden();
+  await expect(page.locator('#mobileApiTableFlag')).not.toHaveAttribute('hidden', '');
+  await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#mobileApiTable')).toBeEnabled();
+  await expect(page.locator('#captureOptionsSummary')).toHaveText('0 selected');
+  await page.locator('#mobileApiTable').check();
+  await expect(page.locator('#captureOptionsSummary')).toHaveText('1 selected');
+  await expect.poll(() => page.evaluate(() =>
+    window.__popupMessages.filter(
+      (message) => message.type === 'SET_SETTINGS' && message.settings.mobileApiTable === true
+    ).length
+  )).toBeGreaterThan(0);
+  await expect(page.locator('#captureNow')).toBeDisabled();
+  await expect(page.locator('#captureClipboard')).toBeDisabled();
+  await expect(page.locator('#captureModeStatus')).toContainText('locked until recording stops');
+  await page.waitForTimeout(1100);
+  await expect(page.locator('#captureMode')).toBeDisabled();
+  expect(await page.evaluate(() => window.__popupMessages.find(
+    (message) => message.type === 'SET_SETTINGS' && message.settings.captureMode === 'mobile'
+  ))).toMatchObject({ mobileConfirmed: true });
+  await page.evaluate(() => window.__updatePopupState({
+    settings: { captureMode: 'mobile', savePdf: false }, suggestedOutputFilename: 'MobileTest-test'
+  }));
+  await page.waitForTimeout(1100);
+  await page.locator('#saveFlow').click();
+  await expect(page.locator('#outputPdf')).toBeChecked();
+});
+
 const reconnectedFolderState = {
   recording: true,
   paused: false,
@@ -232,6 +282,14 @@ async function openPopup(
                 ...currentState,
                 recording: false,
                 paused: false,
+                mobileModeLocked: false,
+                mobileCaptureError: null,
+                settings: {
+                  captureMode: 'tab', devToolsCaptureRequested: false, captureApi: false,
+                  mobileApiTable: false, captureOnClick: true, captureOnScroll: true,
+                  captureFieldEdits: true, fullPage: true, savePng: true, savePdf: true,
+                  cleanDocument: false, cleanDocumentOptOut: false
+                },
                 ...(message.reveal ? { fileLocationOpened: true } : {}),
                 savedOutputFilenames: (message.outputFormats || []).map(
                   (format) => `${message.outputFilename}.${format}`
@@ -1466,6 +1524,59 @@ test('requires a unique replacement when an evidence folder already exists', asy
     window.__popupMessages.find((message) => message.type === 'START')
   );
   expect(startMessage.sessionFolderName).toBe('Claims_Evidence_September');
+});
+
+test('stopping Mobile Mode resets the popup and allows a new session without reopening', async ({ page }) => {
+  await openPopup(page, {
+    ...reconnectedFolderState,
+    outputFolder: null,
+    mobileModeLocked: true,
+    settings: { ...reconnectedFolderState.settings, captureMode: 'mobile', mobileApiTable: true }
+  });
+  await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#captureMode')).toBeDisabled();
+  await page.locator('#toggle').click();
+  await page.locator('#keepWithoutPdf').click();
+  await expect(page.locator('#captureMode')).toBeEnabled();
+  await expect(page.locator('#captureMode')).toHaveValue('tab');
+  await expect(page.locator('#mobileModeHint')).toBeHidden();
+  await expect(page.locator('#mobileApiTableFlag')).toBeHidden();
+  await expect(page.locator('#mobileApiTable')).not.toBeChecked();
+  await expect(page.locator('#captureOptions')).not.toHaveAttribute('open', '');
+  await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#captureOnClick')).toBeVisible();
+  await expect(page.locator('#captureOnClick')).toBeEnabled();
+  await expect(page.locator('#captureOnClick')).toBeChecked();
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.locator('#filenamePrompt')).toBeHidden();
+  await page.locator('#captureMode').selectOption('api');
+  await page.locator('#toggle').click();
+  await page.locator('#sessionFolderStart').click();
+  await expect(page.locator('#toggle')).toHaveText('Stop recording');
+  const starts = await page.evaluate(() => window.__popupMessages.filter(({ type }) => type === 'START'));
+  expect(starts.at(-1).settings.captureMode).toBe('api');
+});
+
+test('an idle Mobile Mode selection can be changed before recording starts', async ({ page }) => {
+  await openPopup(page, { ...completedEvidenceState });
+  await page.locator('#captureMode').selectOption('mobile');
+  await page.locator('#mobileModeContinue').click();
+  await expect(page.locator('#captureMode')).toHaveValue('mobile');
+  await page.waitForTimeout(1100);
+  await expect(page.locator('#captureMode')).toBeEnabled();
+  await expect(page.locator('#captureMode')).toHaveValue('mobile');
+  await expect(page.locator('#mobileModeHint')).toBeVisible();
+  await expect(page.locator('#mobileApiTableFlag')).not.toHaveAttribute('hidden', '');
+  await page.locator('#captureMode').selectOption('tab');
+  await expect(page.locator('#captureMode')).toHaveValue('tab');
+  await expect(page.locator('#mobileModeHint')).toBeHidden();
+  await expect(page.locator('#mobileApiTableFlag')).toBeHidden();
+  await page.locator('#captureOptions > summary').click();
+  await expect(page.locator('#captureOnClick')).toBeVisible();
+  await expect(page.locator('#captureOnClick')).toBeEnabled();
+  expect(await page.evaluate(() => window.__popupMessages
+    .filter(({ type, settings }) => type === 'SET_SETTINGS' && settings.captureMode)
+    .map(({ settings }) => settings.captureMode))).toEqual(['mobile', 'tab']);
 });
 
 test('shows Feature Flags in a collapsed checkable listbox', async ({ page }) => {

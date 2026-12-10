@@ -442,7 +442,13 @@ function describeEditedField(element) {
 
 function requestEditCapture(element, actionAt) {
   const dialog = modalForElement(element);
-  if (blockingModal() && !dialog) return;
+  if (blockingModal() && !dialog) {
+    traceEdit('ignored-behind-dialog', element);
+    return;
+  }
+  // Two fields edited back to back (autofill, paste into several) must each be recorded.
+  if (pendingEdit && pendingEdit.element !== element) flushPendingEdit();
+  editedSinceFocus.add(element);
   rememberActionElement(element);
   pendingEdit = { element, dialog, actionAt, inputAt: Date.now() };
   clearTimeout(editTimer);
@@ -475,7 +481,10 @@ function flushPendingEdit({ keepScrollGate = false } = {}) {
   if (!pending) return;
   const { element, dialog, actionAt } = pending;
   const currentDialog = blockingModal();
-  if (currentDialog && currentDialog !== dialog) return;
+  if (currentDialog && currentDialog !== dialog) {
+    traceEdit('dropped-dialog-opened-meanwhile', element);
+    return;
+  }
   const activeDialog = dialog && isVisible(dialog) ? dialog : null;
   const scrollGate = suppressScrollUntil;
   requestCapture(
@@ -1161,18 +1170,64 @@ window.addEventListener(
   true
 );
 
+// The element an event really came from: a field inside a shadow root or a custom component is
+// reported to window listeners as its host, which is not an input.
+function eventTarget(event) {
+  const path = typeof event?.composedPath === 'function' ? event.composedPath() : [];
+  return path[0] instanceof Element ? path[0] : event?.target;
+}
+
+function isTextEditable(element) {
+  return (
+    (element instanceof HTMLInputElement && element.type !== 'checkbox' && element.type !== 'radio') ||
+    element instanceof HTMLTextAreaElement ||
+    Boolean(element?.isContentEditable)
+  );
+}
+
+function fieldValue(element) {
+  return element?.isContentEditable ? String(element.textContent ?? '') : String(element?.value ?? '');
+}
+
+// Records why an edit was not turned into a step, so a missing field edit can be explained from the
+// debug log. Capped per page so a noisy page cannot flood it.
+let editTraceCount = 0;
+function traceEdit(decision, element) {
+  if (editTraceCount >= 20) return;
+  editTraceCount += 1;
+  sendRuntimeMessage({
+    type: 'EDIT_TRACE',
+    decision,
+    tag: element?.tagName ? element.tagName.toLowerCase() : '',
+    inputType: String(element?.type || ''),
+    pageUrl: String(window.location?.href || '')
+  });
+}
+
 window.addEventListener(
   'input',
   (event) => {
     reportPageVisualActivity();
-    const element = event.target;
-    if (
-      (element instanceof HTMLInputElement && element.type !== 'checkbox' && element.type !== 'radio') ||
-      element instanceof HTMLTextAreaElement ||
-      element?.isContentEditable
-    ) {
-      requestEditCapture(element, Date.now());
-    }
+    const element = eventTarget(event);
+    if (isTextEditable(element)) requestEditCapture(element, Date.now());
+    else if (event.isTrusted && element instanceof Element) traceEdit('ignored-not-text-field', element);
+  },
+  true
+);
+
+// A value can change without an input event (script-filled fields, some autofill). The value when
+// the field was focused is compared with the value when it was left, and a change that no input event
+// reported is recorded as an edit.
+const focusValues = new WeakMap();
+const editedSinceFocus = new WeakSet();
+
+window.addEventListener(
+  'focusin',
+  (event) => {
+    const element = eventTarget(event);
+    if (!isTextEditable(element)) return;
+    focusValues.set(element, fieldValue(element));
+    editedSinceFocus.delete(element);
   },
   true
 );
@@ -1186,7 +1241,7 @@ const EDIT_SCROLL_QUIET_MS = 150;
 
 function flushEditWhenPointerLeaves(event) {
   if (!pendingEdit) return;
-  const target = event?.target;
+  const target = eventTarget(event);
   if (target instanceof Element && (target === pendingEdit.element || pendingEdit.element.contains?.(target))) return;
   flushPendingEdit();
 }
@@ -1204,7 +1259,14 @@ window.addEventListener(
 window.addEventListener(
   'focusout',
   (event) => {
-    if (pendingEdit && event.target === pendingEdit.element) flushPendingEdit();
+    const element = eventTarget(event);
+    if (pendingEdit && element === pendingEdit.element) flushPendingEdit();
+    if (!isTextEditable(element) || !focusValues.has(element)) return;
+    const valueWhenFocused = focusValues.get(element);
+    focusValues.delete(element);
+    if (editedSinceFocus.has(element) || fieldValue(element) === valueWhenFocused) return;
+    requestEditCapture(element, Date.now());
+    flushPendingEdit();
   },
   true
 );
