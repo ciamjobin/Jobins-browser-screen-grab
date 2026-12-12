@@ -125,11 +125,15 @@ export function mobilePageProbe() {
       return String(control.getAttribute('aria-label') || control.getAttribute('title') || control.textContent || '')
         .replace(/\s+/g, ' ').trim().slice(0, 40);
     };
+    // JShotz's own floating clipboard button and share banner are not device actions.
+    const fromJShotz = (event) => (typeof event.composedPath === 'function' ? event.composedPath() : [])
+      .some((node) => node?.id === 'jshotz-page-clipboard' || node?.id === 'jshotz-screen-share-alert');
     window.addEventListener('pointerdown', (event) => {
-      if (!event.isPrimary || event.button > 0) return;
+      if (!event.isPrimary || event.button > 0 || fromJShotz(event)) return;
       push({ type: 'tap', x: event.clientX, y: event.clientY, t: Date.now(), control: controlLabel(event.target) });
     }, true);
     window.addEventListener('keydown', (event) => {
+      if (fromJShotz(event)) return;
       if (event.isComposing || event.repeat || ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.length === 1) return;
       // Characters typed on the computer keyboard are kept so the heading can show the value entered.

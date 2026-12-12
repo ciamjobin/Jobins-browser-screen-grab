@@ -792,6 +792,14 @@ function clickPathElements(event) {
   return elements;
 }
 
+// JShotz's own in-page controls (share banner, floating clipboard button) are not part of the flow.
+const JSHOTZ_OVERLAY_IDS = new Set(['jshotz-screen-share-alert', 'jshotz-page-clipboard']);
+
+function isJShotzOverlayEvent(event) {
+  const path = typeof event?.composedPath === 'function' ? event.composedPath() : [event?.target];
+  return path.some((node) => node instanceof Element && JSHOTZ_OVERLAY_IDS.has(node.id));
+}
+
 function closestClickTarget(event, selector) {
   for (const element of clickPathElements(event)) {
     const match = element.closest?.(selector);
@@ -884,7 +892,7 @@ function requestOutputDialog(mode) {
 let userInputReportedUrl = '';
 function reportFirstUserInput(event) {
   const pageUrl = String(window.location?.href || '');
-  if (userInputReportedUrl === pageUrl || !event.isTrusted) return;
+  if (userInputReportedUrl === pageUrl || !event.isTrusted || isJShotzOverlayEvent(event)) return;
   userInputReportedUrl = pageUrl;
   sendRuntimeMessage({ type: 'USER_INPUT_STARTED', input: event.type, pageUrl });
 }
@@ -920,7 +928,7 @@ let lastPreClickGrabAt = 0;
 window.addEventListener(
   'pointerdown',
   (event) => {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || isJShotzOverlayEvent(event)) return;
     const target = clickPathElements(event)[0];
     if (!target || !modalForElement(target)) return;
     const now = Date.now();
@@ -935,6 +943,7 @@ window.addEventListener(
 window.addEventListener(
   'click',
   (event) => {
+    if (isJShotzOverlayEvent(event)) return;
     reportPageVisualActivity();
     const target = clickPathElements(event)[0];
     if (!target) return;
@@ -1240,7 +1249,7 @@ const EDIT_LEAVING_KEYS = new Set(['Tab', 'Enter', 'PageUp', 'PageDown']);
 const EDIT_SCROLL_QUIET_MS = 150;
 
 function flushEditWhenPointerLeaves(event) {
-  if (!pendingEdit) return;
+  if (!pendingEdit || isJShotzOverlayEvent(event)) return;
   const target = eventTarget(event);
   if (target instanceof Element && (target === pendingEdit.element || pendingEdit.element.contains?.(target))) return;
   flushPendingEdit();
@@ -1363,38 +1372,239 @@ function removeScreenShareAlert() {
 }
 
 // A reminder in the recorded page itself: the sharing helper window can sit behind the browser.
+// The banner lives in a shadow root so the page's own CSS cannot restyle its text or buttons.
 function showScreenShareAlert(text) {
   if (window !== window.top) return;
   let banner = document.getElementById(SCREEN_ALERT_ID);
-  if (!banner) {
+  if (!banner || !banner.jshotzLabel) {
+    banner?.remove();
     banner = document.createElement('div');
     banner.id = SCREEN_ALERT_ID;
-    banner.setAttribute('role', 'alert');
-    banner.style.cssText = 'position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:2147483647;' +
-      'display:flex;align-items:center;gap:12px;max-width:min(720px,94vw);padding:10px 14px;' +
-      'border-radius:0 0 8px 8px;background:#b71c1c;color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.4);' +
-      'font:600 13px/1.4 "Segoe UI",sans-serif';
+    banner.style.cssText = 'all:initial;position:fixed;top:0;left:50%;transform:translateX(-50%);' +
+      'z-index:2147483647;display:flex';
+    const root = banner.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .bar { display:flex; align-items:center; gap:14px; box-sizing:border-box; width:min(820px,96vw); padding:12px 14px 12px 16px;
+        border-radius:0 0 14px 14px; border:1px solid rgba(255,255,255,.14); border-top:0;
+        background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 60%,#4338ca 100%);
+        box-shadow:0 10px 30px rgba(15,23,42,.45); font:500 13px/1.45 "Segoe UI",Arial,sans-serif; color:#fff; }
+      .icon { flex:none; display:grid; place-items:center; width:34px; height:34px; border-radius:50%;
+        background:rgba(251,191,36,.18); color:#fbbf24; font-size:18px; }
+      .body { flex:1 1 auto; min-width:0; }
+      .title { display:block; color:#fbbf24; font-weight:800; font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
+      .text { display:block; color:#fff; font-weight:600; }
+      .actions { flex:none; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+      button { padding:8px 14px; border:0; border-radius:999px; cursor:pointer; font:700 12.5px "Segoe UI",Arial,sans-serif;
+        transition:transform .12s ease, filter .12s ease; white-space:nowrap; }
+      button:hover { transform:translateY(-1px); filter:brightness(1.08); }
+      button:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+      .view { background:linear-gradient(135deg,#10b981,#059669); color:#fff; box-shadow:0 2px 8px rgba(16,185,129,.45); }
+      .share { background:#fbbf24; color:#1f2937; }
+      .close { padding:4px 9px; background:transparent; color:#cbd5e1; font-size:16px; line-height:1; }
+      .close:hover { color:#fff; background:rgba(255,255,255,.12); }`;
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.setAttribute('role', 'alert');
+    const icon = document.createElement('span');
+    icon.className = 'icon';
+    icon.textContent = '\u26A0';
+    const body = document.createElement('div');
+    body.className = 'body';
+    const title = document.createElement('span');
+    title.className = 'title';
+    title.textContent = 'JShotz \u00B7 Screen sharing needed';
     const label = document.createElement('span');
-    label.className = 'jshotz-screen-alert-text';
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = 'Share screen now';
-    button.style.cssText = 'flex:none;padding:6px 12px;border:0;border-radius:4px;background:#fff;color:#b71c1c;' +
-      'font:700 12px "Segoe UI",sans-serif;cursor:pointer';
-    button.addEventListener('click', () => sendRuntimeMessage({ type: 'SCREEN_SHARE_ALERT_ACTION' }));
-    banner.append(label, button);
+    label.className = 'text';
+    body.append(title, label);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const continueView = document.createElement('button');
+    continueView.type = 'button';
+    continueView.className = 'view';
+    continueView.textContent = 'Capture this window + DevTools';
+    continueView.title = 'Use this browser window (the page and its DevTools) as the screen JShotz records';
+    continueView.addEventListener('click', () => {
+      removeScreenShareAlert();
+      sendRuntimeMessage({ type: 'SCREEN_SHARE_CONTINUE_TAB' });
+    });
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'share';
+    share.textContent = 'Choose screen\u2026';
+    share.title = 'Open the JShotz sharing helper to pick an entire screen or another window';
+    share.addEventListener('click', () => sendRuntimeMessage({ type: 'SCREEN_SHARE_ALERT_ACTION' }));
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'close';
+    close.textContent = '\u00D7';
+    close.title = 'Hide this reminder';
+    close.setAttribute('aria-label', 'Hide this reminder');
+    close.addEventListener('click', removeScreenShareAlert);
+    actions.append(continueView, share, close);
+    bar.append(icon, body, actions);
+    root.append(style, bar);
+    banner.jshotzLabel = label;
     document.documentElement.append(banner);
   }
-  banner.querySelector('.jshotz-screen-alert-text').textContent =
-    `JShotz: ${String(text || 'Screen sharing needs to be selected again.').slice(0, 220)}`;
+  banner.jshotzLabel.textContent =
+    String(text || 'Screen sharing needs to be selected again.').replace(/^JShotz:\s*/, '').slice(0, 220);
   clearTimeout(screenAlertTimer);
   screenAlertTimer = setTimeout(removeScreenShareAlert, SCREEN_ALERT_LIFETIME_MS);
 }
 
+// A floating button that adds the clipboard image to the flow without opening the popup.
+const PAGE_CLIPBOARD_ID = 'jshotz-page-clipboard';
+let pageClipboardWanted = false;
+let pageClipboardHiddenForCapture = false;
+let pageClipboardBusy = false;
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Could not read the clipboard image.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function pageClipboardToast(host, text, tone) {
+  const toast = host.jshotzToast;
+  toast.textContent = text;
+  toast.className = `toast ${tone}`;
+  clearTimeout(host.jshotzToastTimer);
+  host.jshotzToastTimer = setTimeout(() => { toast.className = 'toast'; }, 3500);
+}
+
+async function pastePageClipboard(host) {
+  if (pageClipboardBusy) return;
+  pageClipboardBusy = true;
+  host.jshotzButton.disabled = true;
+  try {
+    // The read must start inside the click so the browser treats it as a user gesture.
+    if (typeof navigator.clipboard?.read !== 'function') throw new Error('This browser cannot read clipboard images.');
+    const items = await navigator.clipboard.read();
+    const item = items.find((entry) => entry.types.some((type) => /^image\/(png|jpeg|webp)$/.test(type)));
+    const type = item?.types.find((entry) => /^image\/(png|jpeg|webp)$/.test(entry));
+    if (!item || !type) throw new Error('No screenshot on the clipboard. Copy an image first.');
+    const dataUrl = await blobToDataUrl(await item.getType(type));
+    const result = await chrome.runtime.sendMessage({ type: 'CAPTURE_CLIPBOARD_FROM_PAGE', dataUrl });
+    if (!result?.ok) throw new Error(result?.error || 'JShotz did not accept the screenshot.');
+    pageClipboardToast(host, 'Clipboard screenshot added to the flow', 'ok');
+  } catch (error) {
+    const message = error?.name === 'NotAllowedError'
+      ? 'Clipboard access was blocked. Allow clipboard access for this site, then try again.'
+      : String(error?.message || error);
+    pageClipboardToast(host, message, 'error');
+  } finally {
+    pageClipboardBusy = false;
+    host.jshotzButton.disabled = false;
+  }
+}
+
+async function capturePageCamera(host) {
+  if (pageClipboardBusy) return;
+  pageClipboardBusy = true;
+  host.jshotzButton.disabled = true;
+  host.jshotzCamera.disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'CAPTURE_CAMERA_FROM_PAGE' });
+    if (!result?.ok) throw new Error(result?.error || 'JShotz could not capture the screen.');
+    pageClipboardToast(host, 'Screenshot added to the flow', 'ok');
+  } catch (error) {
+    pageClipboardToast(host, String(error?.message || error), 'error');
+  } finally {
+    pageClipboardBusy = false;
+    host.jshotzButton.disabled = false;
+    host.jshotzCamera.disabled = false;
+  }
+}
+
+function ensurePageClipboardButton() {
+  let host = document.getElementById(PAGE_CLIPBOARD_ID);
+  if (host?.jshotzButton) return host;
+  host?.remove();
+  host = document.createElement('div');
+  host.id = PAGE_CLIPBOARD_ID;
+  // Docked to the middle of the right edge, clear of page footers and the bottom-right chat widgets.
+  host.style.cssText = 'all:initial;position:fixed;right:0;top:50%;transform:translateY(-50%);z-index:2147483646;display:block';
+  const root = host.attachShadow({ mode: 'closed' });
+  const style = document.createElement('style');
+  style.textContent = `
+    .wrap { position:relative; display:flex; flex-direction:column; align-items:stretch; gap:8px; font:600 13px/1.3 -apple-system,"Segoe UI",Arial,sans-serif; }
+    button { display:flex; align-items:center; gap:8px; padding:10px 14px 10px 16px; border:0; border-radius:14px 0 0 14px; cursor:pointer;
+      color:#fff; font:600 13px -apple-system,"Segoe UI",Arial,sans-serif; letter-spacing:.1px;
+      background:linear-gradient(180deg,#9f1239,#4c0519); box-shadow:0 6px 18px rgba(76,5,25,.45), inset 0 1px 0 rgba(255,255,255,.22);
+      opacity:.94; transition:transform .12s ease, opacity .12s ease; }
+    button.camera { background:linear-gradient(180deg,#0d9488,#134e4a); box-shadow:0 6px 18px rgba(19,78,74,.45), inset 0 1px 0 rgba(255,255,255,.22); }
+    button:hover { opacity:1; transform:translateX(-3px); }
+    button:active { transform:translateX(-3px) scale(.97); }
+    button:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+    button:disabled { cursor:progress; opacity:.6; transform:none; }
+    .toast { display:none; position:absolute; right:calc(100% + 10px); top:50%; transform:translateY(-50%); width:max-content; max-width:280px; padding:8px 12px; border-radius:10px; color:#fff; box-shadow:0 4px 14px rgba(0,0,0,.3); }
+    .toast.ok { display:block; background:#047857; }
+    .toast.error { display:block; background:#b91c1c; }`;
+  const wrap = document.createElement('div');
+  wrap.className = 'wrap';
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.setAttribute('role', 'status');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = '\uD83D\uDCCB Paste screenshot';
+  button.title = 'JShotz: add the image on your clipboard to the recorded flow';
+  button.addEventListener('click', () => pastePageClipboard(host));
+  const camera = document.createElement('button');
+  camera.type = 'button';
+  camera.className = 'camera';
+  camera.textContent = '\uD83D\uDCF7 Capture screen';
+  camera.title = 'JShotz: capture the visible screen into the recorded flow';
+  camera.addEventListener('click', () => capturePageCamera(host));
+  wrap.append(toast, button, camera);
+  root.append(style, wrap);
+  host.jshotzButton = button;
+  host.jshotzCamera = camera;
+  host.jshotzToast = toast;
+  document.documentElement.append(host);
+  return host;
+}
+
+function renderPageClipboardButton() {
+  if (window !== window.top) return;
+  if (!pageClipboardWanted) {
+    document.getElementById(PAGE_CLIPBOARD_ID)?.remove();
+    return;
+  }
+  const host = ensurePageClipboardButton();
+  host.style.display = pageClipboardHiddenForCapture || fullPageCaptureActive ? 'none' : 'block';
+}
+
+function setPageClipboardButton(visible) {
+  pageClipboardWanted = Boolean(visible);
+  renderPageClipboardButton();
+}
+
+async function refreshPageClipboardButton() {
+  if (window !== window.top) return;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'PAGE_CLIPBOARD_STATE_REQUEST' });
+    if (result && typeof result.visible === 'boolean') setPageClipboardButton(result.visible);
+  } catch {
+    // The extension was reloaded or the worker is unavailable; keep the current state.
+  }
+}
+
+window.addEventListener('focus', refreshPageClipboardButton);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshPageClipboardButton();
+});
+
+// Hides JShotz's own overlays while the tab itself is photographed.
 async function setScreenShareAlertVisibility(hidden) {
   const banner = document.getElementById(SCREEN_ALERT_ID);
-  if (!banner) return;
-  banner.style.display = hidden ? 'none' : 'flex';
+  if (banner) banner.style.display = hidden ? 'none' : 'flex';
+  pageClipboardHiddenForCapture = hidden;
+  renderPageClipboardButton();
   if (hidden) await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 }
 
@@ -1410,6 +1620,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === 'SCREEN_SHARE_ALERT_CLEAR') {
     removeScreenShareAlert();
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === 'PAGE_CLIPBOARD_BUTTON') {
+    setPageClipboardButton(message.visible);
     sendResponse({ ok: true });
     return false;
   }
@@ -1432,14 +1647,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
-  if (message?.type === 'FULL_PAGE_PROGRESS') showFullPageProgress(message.progress);
+  if (message?.type === 'FULL_PAGE_PROGRESS') {
+    showFullPageProgress(message.progress);
+    renderPageClipboardButton();
+  }
   if (message?.type === 'FULL_PAGE_PROGRESS_VISIBILITY') {
     setFullPageProgressVisibility(Boolean(message.hidden)).then(() => sendResponse({ ok: true }));
     return true;
   }
-  if (message?.type === 'FULL_PAGE_PROGRESS_CLEAR') clearFullPageProgress();
+  if (message?.type === 'FULL_PAGE_PROGRESS_CLEAR') {
+    clearFullPageProgress();
+    renderPageClipboardButton();
+  }
   return false;
 });
 
-sendRuntimeMessage({ type: 'API_HOOK_CONFIG_REQUEST' });
+try {
+  Promise.resolve(chrome.runtime.sendMessage({ type: 'API_HOOK_CONFIG_REQUEST' }))
+    .then((result) => {
+      if (typeof result?.pageClipboardButton === 'boolean') setPageClipboardButton(result.pageClipboardButton);
+    })
+    .catch(() => {});
+} catch {}
 })();

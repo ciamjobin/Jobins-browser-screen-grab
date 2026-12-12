@@ -20,6 +20,7 @@ const saveFlowEl = document.getElementById('saveFlow');
 const screenRecoveryEl = document.getElementById('screenRecovery');
 const screenRecoveryMessageEl = document.getElementById('screenRecoveryMessage');
 const reopenScreenShareEl = document.getElementById('reopenScreenShare');
+const reshareScreenEl = document.getElementById('reshareScreen');
 const resetRecordingSafelyEl = document.getElementById('resetRecordingSafely');
 const captureListEl = document.getElementById('captureList');
 const settingsEl = document.querySelector('.settings');
@@ -92,6 +93,8 @@ let selectedCaptureFolderHandleLoad = null;
 let captureModeChosenByUser = false;
 // The capture source Clean Document was last defaulted for in the idle popup.
 let cleanDocumentDefaultMode = '';
+// Set only by a manual Clean Document change in this popup; START then forwards that choice.
+let cleanDocumentChangedByUser = false;
 let settingsChangeChain = Promise.resolve();
 let clipboardCaptureInFlight = false;
 
@@ -296,7 +299,9 @@ function readSettings() {
     fullPage: controls.fullPage.checked,
     savePng: controls.savePng.checked,
     savePdf: controls.savePdf.checked,
-    cleanDocument: controls.cleanDocument.checked,
+    // An untouched checkbox may not have caught up with the API/Screen default yet; only a manual
+    // change is sent, so the recorder applies (or keeps) the Clean Document default itself.
+    ...(cleanDocumentChangedByUser ? { cleanDocument: controls.cleanDocument.checked } : {}),
     mobileApiTable: controls.mobileApiTable.checked
   };
 }
@@ -384,6 +389,11 @@ function interruptedResumeTarget(state) {
   return interrupted.resumeTarget || null;
 }
 
+function finishedDownloadsFolder(state) {
+  if (!hasCompletedEvidence(state) || state.interruptedRecording || !state.captures?.length) return null;
+  return state.completedEvidence.outputFolderName ? null : state.completedEvidence.downloadDirectory || null;
+}
+
 async function continueFromAttachedFolder() {
   if (!requireAvailableCaptureMode()) return false;
   const interruptedTarget = interruptedResumeTarget(renderedState);
@@ -407,6 +417,10 @@ async function continueFromAttachedFolder() {
       return false;
     }
     return continueFromAttachedFolder();
+  }
+  if (directoryHandle?.kind !== 'directory' && finishedDownloadsFolder(renderedState)) {
+    // A recording stopped into Downloads continues in that same folder; no folder is chosen.
+    return sendContinueRecording(null);
   }
   if (directoryHandle?.kind !== 'directory') {
     showToast('Choose the folder containing earlier screenshots to continue.');
@@ -770,7 +784,7 @@ function describeCaptureFolder(state) {
   if (hasCompletedEvidence(state) && state.completedEvidence.downloadDirectory) {
     return {
       name: `Downloads/${state.completedEvidence.downloadDirectory}`,
-      hint: 'Holds the finished screenshots; Generate evidences writes here.'
+      hint: 'Holds the finished screenshots. Continue recording adds to this folder; Generate evidences writes here.'
     };
   }
   return {
@@ -875,6 +889,7 @@ function render(state) {
   const recordingJustStopped = Boolean(renderedState?.recording) && !state?.recording;
   if (recordingJustStopped) {
     captureModeChosenByUser = false;
+    cleanDocumentChangedByUser = false;
     cleanDocumentDefaultMode = '';
     pendingOutputAction = null;
     returnToStopChoice = false;
@@ -1000,6 +1015,21 @@ function render(state) {
     captureModeStatusEl.textContent = screenPending
       ? 'Selected source: Screen / window; screen evidence is paused until a healthy share is confirmed.'
       : `Active source: ${modeLabels[settings.captureMode] || 'Unknown capture source'}.`;
+    const shareTarget = settings.captureMode === 'screen' ? state?.screenShareTarget : null;
+    if (shareTarget && !screenPending) {
+      // The browser only reports the kind of surface picked, never which window, so the target is
+      // shown as requested and the actual surface separately.
+      const surface = state?.screenDiagnostics?.displaySurface;
+      const actualSurface = {
+        window: ' A window is shared; check it is that Chrome window.',
+        monitor: ' The entire screen is shared.',
+        browser: ' A browser tab is shared.'
+      }[surface] || '';
+      captureModeStatusEl.textContent +=
+        ` Requested share: the Chrome window "${shareTarget.title || 'recorded tab'}"` +
+        `${shareTarget.devToolsOpen ? ' with DevTools' : ''}.${actualSurface}`;
+    }
+    if (state?.modeNotice && (!screenPending || shareTarget)) captureModeStatusEl.textContent += ` ${state.modeNotice}`;
     if (paused) captureModeStatusEl.textContent += ' Recording paused.';
   }
   screenRecoveryEl.hidden = !screenEvidencePaused;
@@ -1057,9 +1087,14 @@ function render(state) {
   captureInstantEl.disabled = !recording || paused || screenEvidencePaused;
   captureNowEl.disabled = !recording || paused || screenEvidencePaused || Boolean(state?.fullPageProgress?.active);
   captureLaterEl.disabled = !recording || paused || screenEvidencePaused || !state?.screenCaptureAvailable;
-  captureClipboardEl.disabled = !recording || paused || Boolean(busyLabel) || clipboardCaptureInFlight;
+  // Clipboard screenshots are manual evidence: allowed in every mode and while automatic capture is paused.
+  captureClipboardEl.disabled = !recording || Boolean(busyLabel) || clipboardCaptureInFlight;
+  // Reshare stays directly reachable in DevTools/Screen mode, also while the share is pending or paused.
+  reshareScreenEl.hidden = !recording || mobile || mobileLocked ||
+    (settings.captureMode !== 'screen' && !state?.devToolsOpen);
+  reshareScreenEl.disabled = standalonePopup || Boolean(busyLabel);
   if (mobileLocked) {
-    for (const control of [captureInstantEl, captureNowEl, captureLaterEl, captureClipboardEl]) control.disabled = true;
+    for (const control of [captureInstantEl, captureNowEl, captureLaterEl]) control.disabled = true;
   }
   saveFlowEl.disabled = !recording || !state?.captures?.length;
   updateResumeCaptureButton(state);
@@ -1152,6 +1187,27 @@ reopenScreenShareEl.addEventListener('click', async () => {
     if (!standalonePopup && renderedState?.screenShareStatus !== 'awaiting-share') {
       reopenScreenShareEl.disabled = false;
     }
+  }
+});
+
+reshareScreenEl.addEventListener('click', async () => {
+  reshareScreenEl.disabled = true;
+  try {
+    // With DevTools open in another mode, resharing means switching to Screen mode, which opens the helper.
+    const state = currentSettings.captureMode === 'screen'
+      ? await send('REOPEN_SCREEN_SHARE', { source: 'popup-reshare' })
+      : await send('SET_SETTINGS', { settings: { captureMode: 'screen' } });
+    if (state?.error) throw new Error(state.error);
+    render(state);
+    if (state?.screenShareStatus === 'awaiting-share') {
+      showToast('Choose the new screen or window in the sharing helper. It will minimize after a healthy frame is confirmed.');
+    } else if (state?.lastError) {
+      showToast(state.lastError, 'error');
+    }
+  } catch (error) {
+    showActionError('Could not reshare the screen', error);
+  } finally {
+    reshareScreenEl.disabled = standalonePopup;
   }
 });
 
@@ -1839,6 +1895,7 @@ document.addEventListener('keydown', (event) => {
 for (const [setting, control] of Object.entries(controls)) {
   control.addEventListener('change', () => {
     const value = control.type === 'checkbox' ? control.checked : control.value;
+    if (setting === 'cleanDocument') cleanDocumentChangedByUser = true;
     if (setting === 'captureMode') {
       captureModeChosenByUser = true;
       shortcutHintEl.hidden = value !== 'screen';

@@ -94,6 +94,7 @@
     </div>
 
     <div class="actions" id="mainActions">
+      <button id="captureClipboard" disabled title="Add the image currently on the clipboard to the flow">Clipboard screenshot</button>
       <button id="toggle" class="primary">Start new recording</button>
       <button id="continueRecording">Continue recording</button>
       <div class="confirm session-folder-prompt" id="sessionFolderPrompt" hidden>
@@ -123,11 +124,11 @@
           <button id="stopCancel">Cancel – continue recording</button>
         </div>
       </div>
+      <button id="reshareScreen" hidden title="Open the JShotz sharing helper to pick a different screen or window">Reshare screen</button>
       <button id="pauseResume" hidden>Pause recording</button>
       <button id="captureInstant" disabled>Instant screenshot (Alt+Shift+K)</button>
       <button id="captureNow" disabled>Capture whole page (Alt+Shift+J)</button>
       <button id="captureLater" disabled>Capture shared screen (Alt+Shift+D)</button>
-      <button id="captureClipboard" disabled>Clipboard screenshot</button>
       <button id="saveFlow" class="primary" disabled>Save checkpoint (Ctrl+Shift+S)</button>
     </div>
 

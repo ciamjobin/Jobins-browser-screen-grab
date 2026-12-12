@@ -10,9 +10,8 @@ import {
 } from './capture-folder.js';
 import { LATE_IMAGE_MS, orderCaptureFlow, verifyStepLedger } from './capture-order.js';
 import { handlers as localImageWorkerHandlers } from './image-worker.js';
-import { buildDocxParts } from './docx.js';
-import { buildPdfParts } from './pdf.js';
-import { cleanFrameAvailable, cleanFrameView, pageFieldsFor } from './page-fields.js';
+import { outputBlob, outputHandlers, outputPages } from './output-build.js';
+import { cleanFrameAvailable } from './page-fields.js';
 import { getMemoryStatus, readRuntimeMemory } from './memory-monitor.js';
 import {
   isDuplicateApiRow, isMobileApiNoise, isMobileMode, isMobileToastBox, mobileActionHeading, mobileCaptureSettings,
@@ -344,6 +343,10 @@ const defaultState = {
   screenWindowId: null,
   mobileModeLocked: false,
   mobileCaptureError: null,
+  // Why JShotz changed the capture source on its own (e.g. a cancelled share at Start).
+  modeNotice: null,
+  // The browser tab (and its window/DevTools) the user asked to share from the in-page banner.
+  screenShareTarget: null,
   // A screen stream is usable only after the helper reports a newly selected, healthy share.
   // Do not infer this from the existence of a MediaStream: a stopped/blank stream can remain alive.
   screenShareStatus: 'not-required',
@@ -396,6 +399,8 @@ function stoppedRecordingDefaults() {
   return {
     mobileModeLocked: false,
     mobileCaptureError: null,
+    modeNotice: null,
+    screenShareTarget: null,
     settings: { ...defaultState.settings }
   };
 }
@@ -470,7 +475,54 @@ async function writeStatePatch(patch) {
   delete storedState.trackedTabIds;
   delete storedState.trackedWindowIds;
   await chrome.storage.local.set({ [STATE_KEY]: storedState });
+  syncPageClipboardButtons(next);
   return next;
+}
+
+// The floating "Paste screenshot" button in recorded pages follows the recording: visible in every
+// mode (Mobile Mode included) and while automatic capture is paused, so manual screenshots can go on.
+// Pages also ask for it on load and when they regain focus.
+function pageClipboardButtonWanted(state, tabId) {
+  return Boolean(
+    state?.recording && Number.isSafeInteger(tabId) && (state.trackedTabIds || []).includes(tabId)
+  );
+}
+
+// The floating button and its message sit at the vertical middle of the page's right edge (CSS pixels).
+function pageOverlayOverlapsRegion(layout) {
+  const region = layout?.region;
+  const width = Number(layout?.viewportWidth);
+  const height = Number(layout?.viewportHeight);
+  if (!region || !width || !height) return true;
+  const overlay = { left: width - 480, top: height / 2 - 70, right: width, bottom: height / 2 + 70 };
+  return region.left < overlay.right && region.left + region.width > overlay.left &&
+    region.top < overlay.bottom && region.top + region.height > overlay.top;
+}
+
+let pageClipboardSignature = null;
+let pageClipboardTabIds = [];
+
+function syncPageClipboardButtons(state) {
+  const visibleTabIds = (state?.trackedTabIds || []).filter((tabId) => pageClipboardButtonWanted(state, tabId));
+  const signature = visibleTabIds.join(',');
+  if (pageClipboardSignature === null) {
+    // The worker just started: pages already asked for their state when they loaded.
+    pageClipboardSignature = signature;
+    pageClipboardTabIds = visibleTabIds;
+    return;
+  }
+  if (signature === pageClipboardSignature) return;
+  const affected = [...new Set([...pageClipboardTabIds, ...visibleTabIds])];
+  pageClipboardSignature = signature;
+  pageClipboardTabIds = visibleTabIds;
+  for (const tabId of affected) {
+    try {
+      Promise.resolve(chrome.tabs.sendMessage(tabId, { type: 'PAGE_CLIPBOARD_BUTTON', visible: visibleTabIds.includes(tabId) }))
+        .catch(() => null);
+    } catch {
+      // The tab is gone.
+    }
+  }
 }
 
 function normalizeIdList(values) {
@@ -790,6 +842,9 @@ async function updateBadge(state) {
 /* ------------------------------------------------------ screen share alerts */
 
 const SCREEN_SHARE_NOTIFICATION_ID = 'jshotz-screen-share';
+const MODE_NOTICE_NOTIFICATION_ID = 'jshotz-mode-notice';
+const SCREEN_SHARE_CANCELLED_API_NOTICE =
+  'Screen sharing was cancelled, so JShotz will continue recording in API mode (browser tab + API calls).';
 const SCREEN_SHARE_NOTIFICATION_REPOP_MS = 5000;
 const HAS_NOTIFICATIONS = typeof chrome.notifications?.create === 'function';
 let screenShareNotificationShownAt = 0;
@@ -873,6 +928,21 @@ async function notifyScreenShareNeeded(message, { missedCapture = false } = {}) 
   logLine(`SCREEN_SHARE_NOTIFIED missed=${missedScreenCaptureCount} message=${message}`);
 }
 
+// A one-off message about a mode JShotz chose for the user. The popup is usually closed by then (the
+// share picker takes focus), so it is also kept in the state for the popup and shown on the desktop.
+async function showModeNotice(text) {
+  logLine(`MODE_NOTICE ${text}`);
+  if (!HAS_NOTIFICATIONS) return;
+  await chrome.notifications.clear(MODE_NOTICE_NOTIFICATION_ID).catch(() => {});
+  await chrome.notifications.create(MODE_NOTICE_NOTIFICATION_ID, {
+    type: 'basic',
+    iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+    title: 'JShotz: continuing in API mode',
+    message: text.slice(0, 500),
+    priority: 1
+  }).catch(() => {});
+}
+
 async function clearScreenShareNotification() {
   missedScreenCaptureCount = 0;
   await clearScreenShareAlertInPages().catch(() => {});
@@ -907,7 +977,7 @@ if (HAS_NOTIFICATIONS) {
 const HAS_OFFSCREEN = typeof chrome.offscreen !== 'undefined';
 
 function localImageWorker() {
-  return { handlers: localImageWorkerHandlers };
+  return { handlers: { ...localImageWorkerHandlers, ...outputHandlers } };
 }
 
 async function ensureOffscreen() {
@@ -1095,6 +1165,25 @@ async function closeStrayScreenWindows(keepWindowId = null) {
 
 let screenWindowOpening = null;
 
+const TARGET_HELPER_WIDTH = 820;
+const TARGET_HELPER_HEIGHT = 680;
+
+// With a "Capture this window + DevTools" target the helper opens the browser's picker by itself; it is
+// centred over the recorded window so the picker appears right where the user clicked.
+async function screenHelperBoundsForTarget(target) {
+  if (!Number.isSafeInteger(target?.windowId) || typeof chrome.windows?.get !== 'function') return {};
+  const win = await chrome.windows.get(target.windowId).catch(() => null);
+  if (![win?.left, win?.top, win?.width, win?.height].every(Number.isFinite)) return {};
+  const width = Math.min(TARGET_HELPER_WIDTH, Math.max(560, win.width));
+  const height = Math.min(TARGET_HELPER_HEIGHT, Math.max(420, win.height));
+  return {
+    width,
+    height,
+    left: Math.round(win.left + Math.max(0, (win.width - width) / 2)),
+    top: Math.round(win.top + Math.max(0, (win.height - height) / 2))
+  };
+}
+
 // getDisplayMedia needs a real user click in a real window; a service worker cannot host the picker.
 // Concurrent requests (DevTools opening, a reshare request, the popup) share one window.
 function openScreenWindow() {
@@ -1169,11 +1258,13 @@ async function openScreenWindowOnce() {
   const remindUser = async () => {
     if (settled || !win || !Number.isSafeInteger(win.id)) return;
     const current = await getState();
-    if (!current.recording) return;
+    if (!current.recording || current.settings.captureMode !== 'screen') return;
     await chrome.windows.update(win.id, { drawAttention: true }).catch(() => {});
     await showScreenShareAlertInPages(
       current,
-      'Select Entire Screen in the JShotz sharing window so DevTools and the taskbar are captured.'
+      current.screenShareTarget
+        ? `In the browser's share picker, pick the Chrome window "${current.screenShareTarget.title || 'with this tab'}" on the "Window" pane and click Share.`
+        : 'Select Entire Screen in the JShotz sharing window so DevTools and the taskbar are captured.'
     ).catch(() => {});
   };
   let reminderTimer = 0;
@@ -1187,6 +1278,7 @@ async function openScreenWindowOnce() {
       type: 'popup',
       width: 520,
       height: 340,
+      ...(await screenHelperBoundsForTarget(existing.screenShareTarget)),
       focused: true
     });
     if (removedWindows.has(win.id)) {
@@ -2311,13 +2403,38 @@ async function grabPngDataUrl(captureRequest, tab) {
     logLine(`GRAB_PNG #${captureRequest.requestSequence} source=tab-fallback reason=${screenFailure}`);
   }
   logLine(`GRAB_PNG #${captureRequest.requestSequence} source=live-tab-capture`);
-  // The reminder banner must not end up in the evidence.
-  if (!screenShareAlertShown) return captureTabFrame(captureRequest, tab);
+  // The reminder banner and the floating clipboard button must not end up in the evidence.
+  if (!screenShareAlertShown && !pageClipboardTabIds.includes(tab?.id)) return captureTabFrame(captureRequest, tab);
   await chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: true }).catch(() => null);
   try {
     return await captureTabFrame(captureRequest, tab);
   } finally {
     chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: false }).catch(() => null);
+  }
+}
+
+const CAMERA_SCREENSHOT_TITLE = 'Manual screenshot (Camera)';
+
+// The floating Camera button: a hand-taken shot of what is visible now. A live, healthy screen share
+// (Screen/DevTools mode) is used so DevTools shows; otherwise the visible tab. JShotz overlays are
+// hidden for the shot. Works while automatic capture is paused.
+async function grabCameraScreenshot(state, tab) {
+  const hide = (hidden) => chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden }).catch(() => null);
+  await hide(true);
+  try {
+    // Let the page repaint without the overlays before the frame is taken.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (!isMobileMode(state) && state.settings.captureMode === 'screen' && hasConfirmedScreenShare(state) &&
+        (await screenShareStillHeld(state))) {
+      const result = await askScreen('SCREEN_CAPTURE').catch(() => null);
+      if (result?.dataUrl) return { dataUrl: result.dataUrl, source: 'screen' };
+      logLine(`CAMERA_SCREEN_FRAME_UNAVAILABLE error=${result?.error || 'no frame'} fallback=tab`);
+    }
+    const dataUrl = await captureTabFrame({ requestSequence: 'camera' }, tab);
+    if (!dataUrl) throw new Error('The visible screen could not be captured.');
+    return { dataUrl, source: 'tab' };
+  } finally {
+    await hide(false);
   }
 }
 
@@ -2369,7 +2486,11 @@ async function acceptHealthyScreenShare(message) {
     return { accepted: false, state };
   }
 
-  const next = await setState(screenSharePatch(message));
+  const next = await setState({
+    ...screenSharePatch(message),
+    // The "share this window" instruction is answered once the share is healthy.
+    ...(state.screenShareTarget ? { modeNotice: null } : {})
+  });
   screenDiagnosticLog('screen-ready', next.screenDiagnostics);
   logLine(
     `SCREEN_SHARE_READY id=${message.shareId} surface=${message.displaySurface || 'unknown'} ` +
@@ -2720,13 +2841,15 @@ function isDevToolsOpenForTab(tabId) {
   );
 }
 
-async function markDevToolsPresence(tabId, open) {
+async function markDevToolsPresence(tabId, open, { resumed = false } = {}) {
   if (!Number.isSafeInteger(tabId)) return;
   clearTimeout(devToolsExpiryTimersByTab.get(tabId));
   devToolsExpiryTimersByTab.delete(tabId);
   if (open) {
     devToolsObservedOpenByTab.add(tabId);
     devToolsLastSeenByTab.set(tabId, Date.now());
+    if (resumed) devToolsResumedByTab.add(tabId);
+    else devToolsResumedByTab.delete(tabId);
   }
   else devToolsLastSeenByTab.delete(tabId);
   await applyDevToolsPresence(tabId, open);
@@ -2742,69 +2865,69 @@ const devToolsAppliedByTab = new Map();
 // DevTools sessions (one per open) already considered for an automatic switch to Screen mode, so
 // a user who deliberately goes back to another mode is not switched again until DevTools reopens.
 const devToolsEvaluatedByTab = new Set();
+// Tabs whose DevTools page reconnected after a worker restart, i.e. was already open before it.
+const devToolsResumedByTab = new Set();
 let autoScreenSwitchInFlight = false;
 
-// Screen evidence cannot fall back to tab pixels, and the share picker needs a real click. So the
-// switch is share-first: Tab capture continues untouched until a healthy share exists, then the
-// mode changes. Nothing is lost if the picker is ignored or cancelled.
+// The mode a system (DevTools) switch to Screen came from. Declining the share or closing DevTools
+// returns there instead of to a fixed mode; any other mode change forgets it.
+let devToolsAutoSwitchFrom = null;
+
+function devToolsAutoSwitchReturnMode(state, fallback) {
+  return devToolsAutoSwitchFrom?.sessionId === state.sessionId ? devToolsAutoSwitchFrom.mode : fallback;
+}
+
+// The share prompt belongs to Screen + DevTools mode only, so the mode is switched first and the
+// prompt follows from it. Until a share is confirmed, Screen mode takes each screenshot from the
+// browser tab, so nothing is lost if the picker is ignored; declining it returns to the earlier mode.
 async function autoSwitchToScreenForDevTools(tabId) {
   if (devToolsEvaluatedByTab.has(tabId) || autoScreenSwitchInFlight || !isDevToolsOpenForTab(tabId)) return;
-  const state = await getState();
-  // A tab that is not being recorded yet is considered once it becomes the recording tab.
-  if (!state.recording || state.tabId !== tabId || isMobileMode(state) || state.mobileModeLocked) return;
-  devToolsEvaluatedByTab.add(tabId);
-  if (state.settings.captureMode === 'screen') return;
-
+  // Claimed before any await: the port connection and the heartbeat of one opening arrive together.
   autoScreenSwitchInFlight = true;
-  const { sessionId } = state;
-  const generation = modeSwitchGeneration;
-  const commitScreenMode = async () => {
-    const latest = await getState();
-    if (!latest.recording || latest.sessionId !== sessionId || latest.tabId !== tabId ||
-        generation !== modeSwitchGeneration || !isDevToolsOpenForTab(tabId)) {
-      logLine('DEVTOOLS_AUTO_SCREEN not-switched reason=state-changed');
-      await flushLog();
-      return latest;
+  let started = false;
+  try {
+    const state = await getState();
+    // A tab that is not being recorded yet is considered once it becomes the recording tab.
+    if (!state.recording || state.tabId !== tabId || isMobileMode(state) || state.mobileModeLocked) return;
+    devToolsEvaluatedByTab.add(tabId);
+    if (state.settings.captureMode === 'screen') return;
+    // A DevTools page reconnecting after the worker restarted was open before; it was weighed then
+    // (or when recording started) and must not switch the mode or prompt for a share now.
+    if (devToolsResumedByTab.has(tabId)) {
+      logLine(`DEVTOOLS_AUTO_SCREEN skipped reason=resumed mode=${state.settings.captureMode}`);
+      return;
     }
-    return switchCaptureMode('screen');
-  };
-  logLine(`DEVTOOLS_AUTO_SCREEN started from=${state.settings.captureMode}`);
+    started = true;
+    startDevToolsAutoSwitch(state, tabId);
+  } finally {
+    if (!started) autoScreenSwitchInFlight = false;
+  }
+}
+
+function startDevToolsAutoSwitch(state, tabId) {
+  const { sessionId } = state;
+  const fromMode = state.settings.captureMode;
+  const generation = modeSwitchGeneration;
+  logLine(`DEVTOOLS_AUTO_SCREEN started from=${fromMode}`);
   void (async () => {
     try {
-      // A healthy share kept from earlier (Screen mode, then DevTools closed) is reused as is, so
-      // closing and reopening DevTools does not ask for the screen again each time.
-      const current = await getState();
-      if (hasConfirmedScreenShare(current) && Number.isSafeInteger(current.screenWindowId)) {
-        settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(commitScreenMode);
-        const switched = await settingsUpdateChain;
-        if (switched.settings.captureMode === 'screen') {
-          logLine('DEVTOOLS_AUTO_SCREEN switched to=screen reusedShare=true');
+      settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(async () => {
+        const latest = await getState();
+        if (!latest.recording || latest.sessionId !== sessionId || latest.tabId !== tabId ||
+            generation !== modeSwitchGeneration || !isDevToolsOpenForTab(tabId) ||
+            latest.settings.captureMode !== fromMode) {
+          logLine('DEVTOOLS_AUTO_SCREEN not-switched reason=state-changed');
+          return latest;
         }
-        return;
+        const switched = await switchCaptureMode('screen');
+        devToolsAutoSwitchFrom = { sessionId, mode: fromMode };
+        return switched;
+      });
+      const switched = await settingsUpdateChain;
+      if (switched.settings.captureMode === 'screen') {
+        logLine(`DEVTOOLS_AUTO_SCREEN switched to=screen reusedShare=${hasConfirmedScreenShare(switched)}`);
       }
-      await ensureOffscreen();
-      const result = await openScreenWindow();
-      const latest = await getState();
-      const stale =
-        !latest.recording ||
-        latest.sessionId !== sessionId ||
-        generation !== modeSwitchGeneration ||
-        !isDevToolsOpenForTab(tabId);
-      if (result.ok && isHealthyScreenReady(result.screen) && !stale) {
-        const accepted = await acceptHealthyScreenShare(result.screen);
-        if (accepted.accepted) {
-          settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(commitScreenMode);
-          const switched = await settingsUpdateChain;
-          if (switched.settings.captureMode === 'screen') logLine('DEVTOOLS_AUTO_SCREEN switched to=screen');
-          return;
-        }
-      }
-      // Never close a helper that another path (e.g. the user picking Screen) now depends on.
-      if (latest.settings.captureMode !== 'screen') await closeScreenWindow();
-      if (latest.recording && latest.sessionId === sessionId && latest.settings.captureMode !== 'screen') {
-        logLine(`DEVTOOLS_AUTO_SCREEN not-switched reason=${result.error || (stale ? 'state-changed' : 'share-rejected')}`);
-        await flushLog();
-      }
+      await flushLog();
     } catch (error) {
       logLine(`DEVTOOLS_AUTO_SCREEN failed error=${error?.message || error}`);
     } finally {
@@ -2840,7 +2963,8 @@ async function revertToTabWhenDevToolsClosed(tabId) {
   // A confirmed share is kept (standby) for when DevTools reopens; one that was never confirmed has
   // nothing worth keeping, and its picker window would only be in the way.
   if (!hasConfirmedScreenShare(state)) await closeScreenWindow();
-  settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('tab'));
+  const returnMode = devToolsAutoSwitchReturnMode(state, 'tab');
+  settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode(returnMode));
   await settingsUpdateChain;
 }
 
@@ -2854,6 +2978,7 @@ async function applyDevToolsPresence(tabId, open) {
   } else {
     devToolsObservedOpenByTab.delete(tabId);
     devToolsEvaluatedByTab.delete(tabId);
+    devToolsResumedByTab.delete(tabId);
   }
   const state = await getState();
   if (!open && wasOpen && generation === modeSwitchGeneration &&
@@ -2878,7 +3003,7 @@ async function applyDevToolsPresence(tabId, open) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-  const match = /^jshotz-devtools:(\d+)$/.exec(port.name || '');
+  const match = /^jshotz-devtools:(\d+)(:resumed)?$/.exec(port.name || '');
   if (!match) return;
   const tabId = Number(match[1]);
   let ports = devToolsPortsByTab.get(tabId);
@@ -2887,7 +3012,7 @@ chrome.runtime.onConnect.addListener((port) => {
     devToolsPortsByTab.set(tabId, ports);
   }
   ports.add(port);
-  markDevToolsPresence(tabId, true).catch(console.error);
+  markDevToolsPresence(tabId, true, { resumed: Boolean(match[2]) }).catch(console.error);
   port.onDisconnect.addListener(() => {
     ports.delete(port);
     if (ports.size) return;
@@ -4385,6 +4510,22 @@ function interruptedResumeTarget(state) {
   return interrupted.resumeTarget || null;
 }
 
+// A recording stopped normally into Downloads/Jshotz/<session> can be continued in that same
+// folder, with the next screenshot number, until a new recording replaces it.
+function finishedDownloadsResumeTarget(state) {
+  const evidence = completedEvidenceFor(state);
+  if (state?.recording || state?.interruptedRecording || !evidence || evidence.outputFolderName) return null;
+  if (!evidence.downloadDirectory || !state.captures?.length) return null;
+  return {
+    sessionId: state.sessionId,
+    sessionFolderName: state.sessionFolderName || null,
+    destination: 'downloads',
+    outputFolderName: null,
+    downloadDirectory: evidence.downloadDirectory,
+    finished: true
+  };
+}
+
 function interruptedCompletedEvidence(state, target = recoveryAnchorFor(state)) {
   if (!state.sessionId || !state.captures.length) return null;
   const savedToFolder = target.destination === 'selected-folder' && Boolean(target.outputFolderName);
@@ -4476,6 +4617,15 @@ async function interruptRecordingAfterBrowserRestart() {
   await updateBadge(next);
   await flushLog();
   return next;
+}
+
+// Images the user adds by hand (clipboard paste, the floating Camera button) are not automatic capture.
+const MANUAL_IMAGE_MODES = new Set(['clipboard', 'camera']);
+
+// Clipboard screenshots are added by hand, so they stay allowed while automatic capture is paused
+// (pausing bumps captureGeneration); they only need the same recording session.
+function isClipboardSessionActive(state, sessionId) {
+  return Boolean(state.recording && sessionId && state.sessionId === sessionId);
 }
 
 function isActiveCapture(state, sessionId, captureGeneration) {
@@ -5051,8 +5201,11 @@ async function persistCapture({
   cleanDataUrl = null,
   cleanModal = null
 }) {
+  const stillActive = (current) => MANUAL_IMAGE_MODES.has(mode)
+    ? isClipboardSessionActive(current, sessionId)
+    : isActiveCapture(current, sessionId, captureGeneration);
   const state = await getState();
-  if (!isActiveCapture(state, sessionId, captureGeneration)) return;
+  if (!stillActive(state)) return;
 
   const settings = mode === 'mobile' ? mobileCaptureSettings(state.settings) : state.settings;
   const operation = `capture:${requestSequence}`;
@@ -5067,7 +5220,7 @@ async function persistCapture({
     await diagnosticCheckpoint(operation, 'image-worker-failed', { ...processingDetails, error: error.message }, true);
     throw error;
   }
-  if (!isActiveCapture(await getState(), sessionId, captureGeneration)) {
+  if (!stillActive(await getState())) {
     await diagnosticCheckpoint(operation, 'image-worker-cancelled', processingDetails, true);
     return;
   }
@@ -5118,7 +5271,7 @@ async function persistCapture({
     restoreQueuedApiRows();
     throw new Error(processed.error);
   }
-  if (!isActiveCapture(await getState(), sessionId, captureGeneration)) {
+  if (!stillActive(await getState())) {
     restoreQueuedApiRows();
     return;
   }
@@ -5342,9 +5495,16 @@ async function persistCapture({
   return entry;
 }
 
-function captureClipboard(dataUrl, sessionId) {
+function captureClipboard(dataUrl, sessionId, {
+  title = 'Relevant Screenshots from Clipboard',
+  url = '',
+  reason = 'clipboard',
+  mode = 'clipboard',
+  titleBar = false,
+  kind = 'clipboard screenshot'
+} = {}) {
   if (captureDrainInProgress || lifecycleBusy()) {
-    throw new Error('Wait for the current recording operation before adding a clipboard screenshot.');
+    throw new Error(`Wait for the current recording operation before adding a ${kind}.`);
   }
   if (typeof dataUrl !== 'string' || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataUrl)) {
     throw new Error('The clipboard does not contain a supported screenshot image.');
@@ -5360,25 +5520,25 @@ function captureClipboard(dataUrl, sessionId) {
     if (
       pipelineEpoch !== capturePipelineEpoch ||
       !sessionId || requested.sessionId !== sessionId ||
-      !isActiveCapture(state, sessionId, requested.captureGeneration)
+      !isClipboardSessionActive(state, sessionId)
     ) {
-      throw new Error('The recording changed or is paused. Continue recording, then add the clipboard screenshot again.');
+      throw new Error(`The recording changed or stopped. Start or continue a recording, then add the ${kind} again.`);
     }
     const entry = await persistCapture({
       rawDataUrl: dataUrl,
-      title: 'Relevant Screenshots from Clipboard',
-      url: '',
-      reason: 'clipboard',
+      title,
+      url,
+      reason,
       startedAt,
       actionAt: startedAt,
       requestSequence,
       sessionId,
       captureGeneration: requested.captureGeneration,
-      mode: 'clipboard',
+      mode,
       apiRows: [],
-      titleBar: false
+      titleBar
     });
-    if (!entry) throw new Error('The recording changed before the clipboard screenshot could be saved. Try again.');
+    if (!entry) throw new Error(`The recording changed before the ${kind} could be saved. Try again.`);
     return getState();
   });
   captureChain = operation.catch((error) => {
@@ -5661,27 +5821,6 @@ async function exportOutputsInWindowOnce(outputFiles, excludedSequences) {
   return result;
 }
 
-const BASE64_SLICE_CHARS = 1 << 20;
-
-// atob() builds a binary string as large as the image; slicing keeps that transient copy small.
-function base64ToBytes(base64) {
-  const text = String(base64 || '');
-  if (!text || text.length % 4) {
-    const binary = atob(text);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    return bytes;
-  }
-  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
-  const bytes = new Uint8Array((text.length / 4) * 3 - padding);
-  let offset = 0;
-  for (let start = 0; start < text.length; start += BASE64_SLICE_CHARS) {
-    const binary = atob(text.slice(start, start + BASE64_SLICE_CHARS));
-    for (let index = 0; index < binary.length; index += 1) bytes[offset++] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
 // Compares the saved steps with the stored frames the documents are built from and records any
 // disagreement, so a step whose action and screenshot have drifted apart is visible, not silent.
 async function auditStepLedger(state, when) {
@@ -5915,35 +6054,63 @@ async function deleteCapturesNow(sessionId, sequences) {
   }
 }
 
-async function outputPages(frames, { clean = false } = {}) {
-  const pages = [];
-  for (const meta of frames) {
-    const stored = await getFrame(meta.sequence);
-    if (!stored) throw new Error(`Screenshot ${meta.sequence} is no longer available.`);
-    const frame = clean ? cleanFrameView(stored) : stored;
-    const jpeg = base64ToBytes(frame.base64);
-    pages.push({
-      title: frame.title,
-      note: frame.note,
-      apiRows: frame.apiRows || [],
-      ...pageFieldsFor(frame),
-      width: frame.width,
-      height: frame.height,
-      jpeg
-    });
-  }
-  return pages;
+async function interimPdfFrames() {
+  return orderCaptureFlow(await getFrameIndex()).map(({ apiRows, ...metadata }) => metadata);
 }
 
-// A Blob keeps the finished document in browser-managed storage instead of the JavaScript heap, and
-// the folder writer streams it to disk.
-function outputBlob(format, pages) {
-  const parts = format === 'docx' ? buildDocxParts(pages) : buildPdfParts(pages);
-  return new Blob(parts, {
-    type: format === 'docx'
-      ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      : 'application/pdf'
+async function downloadInterimPdf(url, filename) {
+  const downloadId = await downloadWithHiddenUi({
+    url,
+    filename,
+    conflictAction: 'overwrite',
+    saveAs: false
   });
+  const outcome = await waitForDownloadCompletion(downloadId);
+  if (outcome && outcome !== 'complete') throw new Error(`PDF download ${outcome}.`);
+  return Number.isSafeInteger(downloadId) ? [downloadId] : [];
+}
+
+// The interim PDF is rebuilt while the user is still recording, so it must never surface a tab or
+// window. The offscreen document (Firefox: this event page) builds it into a Blob URL and the
+// download is started from here.
+async function exportInterimPdfInBackground(filename) {
+  const frames = await interimPdfFrames();
+  if (!frames.length) throw new Error('No frames were captured, so no output was written.');
+  await ensureOffscreen();
+  const built = await askOffscreen('OUTPUT_BUILD_URL', { format: 'pdf', frames });
+  if (built?.error || !built?.url) {
+    throw new Error(built?.error || 'The background PDF builder did not return a document.');
+  }
+  try {
+    const downloadIds = await downloadInterimPdf(built.url, filename);
+    logLine(`INTERIM_OUTPUT_BACKGROUND pages=${built.pageCount} bytes=${built.bytes}`);
+    return { ok: true, downloadIds };
+  } finally {
+    await askOffscreen('OUTPUT_RELEASE_URL', { url: built.url });
+  }
+}
+
+// Fallback when the offscreen builder is unavailable: the worker builds the PDF itself and hands it
+// to the downloads API as a data URL (service workers cannot create Blob URLs). Still no tab.
+async function exportInterimPdfInWorker(filename) {
+  const frames = await interimPdfFrames();
+  if (!frames.length) throw new Error('No frames were captured, so no output was written.');
+  const blob = outputBlob('pdf', await outputPages(frames));
+  const dataUrl = `data:application/pdf;base64,${arrayBufferToBase64(await blob.arrayBuffer())}`;
+  const downloadIds = await downloadInterimPdf(dataUrl, filename);
+  logLine(`INTERIM_OUTPUT_WORKER pages=${frames.length} bytes=${blob.size}`);
+  return { ok: true, downloadIds };
+}
+
+async function writeInterimPdfToDownloads(state, filename) {
+  try {
+    return await exportInterimPdfInBackground(filename);
+  } catch (error) {
+    logLine(`INTERIM_OUTPUT_BACKGROUND_FAILED error=${error?.message || error}`);
+    // Never fall back to an extension tab: it would surface mid-recording (and, in incognito, in
+    // another window). A failed worker build is retried at the next interval.
+    return exportInterimPdfInWorker(filename);
+  }
 }
 
 function interimDownloadFilename(state) {
@@ -6036,7 +6203,7 @@ async function writeInterimOutput(sessionId, requestedSequence) {
       captureCount = frames.length;
       result = await writeCaptureFolderFile(selectedFolder, filename, outputBlob('pdf', await outputPages(frames)));
     } else {
-      result = await exportOutputsInWindow([{ format: 'pdf', filename, overwrite: true }]);
+      result = await writeInterimPdfToDownloads(state, filename);
     }
     if (result?.error) throw new Error(result.error);
 
@@ -6303,11 +6470,18 @@ async function mobileWatcherTick(watcher) {
     }
   }
   const now = Date.now();
+  // The floating clipboard button (and its message) must not count as a device screen change.
+  const hideOverlay = pageClipboardTabIds.includes(tab.id) && pageOverlayOverlapsRegion(watcher.layout);
   let dataUrl;
   try {
+    if (hideOverlay) {
+      await chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: true }).catch(() => null);
+    }
     dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
   } catch (error) {
     return mobileWatcherError(`Perfecto screen could not be read: ${error.message}`);
+  } finally {
+    if (hideOverlay) chrome.tabs.sendMessage(tab.id, { type: 'SCREEN_SHARE_ALERT_VISIBILITY', hidden: false }).catch(() => null);
   }
   const frame = { ...(await mobileFrameSignature(dataUrl, watcher.layout)), dataUrl, at: now };
   if (mobileWatcher !== watcher) return;
@@ -6462,6 +6636,7 @@ function captureMobileFrame(message, requested) {
 
 async function switchCaptureMode(newMode) {
   const switchGeneration = ++modeSwitchGeneration;
+  devToolsAutoSwitchFrom = null;
   const state = await getState();
   const previousMode = state.settings.captureMode;
   if ((isMobileMode(state) || state.mobileModeLocked) && newMode !== 'mobile') {
@@ -6486,6 +6661,8 @@ async function switchCaptureMode(newMode) {
   logLine(`MODE_SWITCH ${previousMode} -> ${newMode}`);
   await flushLog();
   const next = await setState({
+    modeNotice: null,
+    ...(newMode === 'screen' ? {} : { screenShareTarget: null }),
     streamActive: newMode === 'screen' ? reusableScreenStream : state.streamActive,
     screenShareStatus:
       newMode === 'screen'
@@ -6515,6 +6692,16 @@ async function switchCaptureMode(newMode) {
 
   if (reusableScreenStream) {
     await askScreen('SCREEN_SET_ACTIVE', { active: newMode === 'screen' });
+  }
+
+  if (newMode !== 'screen') {
+    // Continuing in another mode answers the share prompt: a picker that never got a share is
+    // closed together with its reminder. A confirmed share stays on standby, minimized.
+    if (!reusableScreenStream && Number.isSafeInteger(state.screenWindowId)) {
+      logLine(`SCREEN_HELPER_DISMISSED mode=${newMode}`);
+      await closeScreenWindow();
+    }
+    await clearScreenShareNotification();
   }
 
   if (newMode === 'screen') {
@@ -6829,6 +7016,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   if (isDevToolsOpenForTab(tab.id)) devToolsEvaluatedByTab.add(tab.id);
   merged.captureApi = captureApiEnabled(merged);
   let screenShare = null;
+  let modeNotice = null;
 
   try {
     await ensureOffscreen();
@@ -6836,9 +7024,19 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
     if (merged.captureMode === 'screen') {
       const result = await openScreenWindow();
       if (result.error || !isHealthyScreenReady(result.screen)) {
-        throw new Error(result.error || 'The selected screen did not produce healthy video frames.');
+        // A cancelled or unusable share must not leave Start waiting or failed: the recording goes
+        // on in API mode (tab viewport + API calls) and the user is told so.
+        const reason = result.error || 'The selected screen did not produce healthy video frames.';
+        logLine(`SESSION_START_SCREEN_FALLBACK to=api error=${reason}`);
+        await closeScreenWindow();
+        merged.captureMode = 'api';
+        merged.devToolsCaptureRequested = false;
+        merged.captureApi = captureApiEnabled(merged);
+        resolveCleanDocumentSetting(merged, {});
+        modeNotice = SCREEN_SHARE_CANCELLED_API_NOTICE;
+      } else {
+        screenShare = result.screen;
       }
-      screenShare = result.screen;
     }
   } catch (error) {
     logLine(`SESSION_START_FAILED error=${error.message}`);
@@ -6886,6 +7084,7 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
     interruptedRecording: null,
     interimOutput: null,
     interimOutputError: null,
+    modeNotice,
     settings: merged
   });
   sessionRecoveryPending = false;
@@ -6904,6 +7103,10 @@ async function startRecording(tab, settings, outputFolderName = null, requestedS
   await writeInitialManifest(state);
   if (isMobileMode(state)) return beginMobileCapture({ captureFirst: true });
   else await captureNow('start');
+  if (modeNotice) {
+    await showModeNotice(modeNotice);
+    return { ...(await getState()), notice: modeNotice };
+  }
   return getState();
 }
 
@@ -7241,7 +7444,7 @@ async function continueInterruptedRecording(tab, settings) {
   if (previousState.mobileModeLocked && settings?.captureMode && settings.captureMode !== 'mobile') {
     throw new Error('Mobile Mode is locked until this recording stops.');
   }
-  const target = interruptedResumeTarget(previousState);
+  const target = interruptedResumeTarget(previousState) || finishedDownloadsResumeTarget(previousState);
   if (!target) throw new Error('There is no interrupted recording to continue.');
   await startSessionDiagnostics(previousState.sessionId, sessionDiagnosticMetadata({
     ...previousState,
@@ -7272,7 +7475,7 @@ async function continueInterruptedRecording(tab, settings) {
 
   await chrome.storage.local.remove(SESSION_CONTROL_KEY).catch(() => {});
   await clearSessionTracking();
-  resetCapturePipeline('continue-after-restart');
+  resetCapturePipeline(target.finished ? 'continue-finished' : 'continue-after-restart');
   await setDownloadUi(false);
   apiQueue = [];
   lastRawCaptureHash = '';
@@ -7343,7 +7546,7 @@ async function continueInterruptedRecording(tab, settings) {
   resetActionFrameState();
   await saveRecoveryAnchor(state);
   logLine(
-    `SESSION_CONTINUED_AFTER_RESTART folder=${target.outputFolderName || target.downloadDirectory} ` +
+    `${target.finished ? 'SESSION_CONTINUED_AFTER_STOP' : 'SESSION_CONTINUED_AFTER_RESTART'} folder=${target.outputFolderName || target.downloadDirectory} ` +
     `captures=${state.captures.length} next=${state.sequence + 1}`
   );
   await writeInitialManifest(state, state.captures);
@@ -8363,12 +8566,13 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
       lastError: null
     });
     if (!screenSelected) return;
-    // A new pick needs a click in the helper, so keep capturing in API + Screenshot mode rather
-    // than leaving the recording waiting for a share the user just dismissed.
+    // A new pick needs a click in the helper, so keep capturing in the mode DevTools switched away
+    // from (API + Screenshot otherwise) rather than waiting for a share the user just dismissed.
     cancelRevertToTab(state.tabId);
-    settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode('api'));
+    const returnMode = devToolsAutoSwitchReturnMode(state, 'api');
+    settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(() => switchCaptureMode(returnMode));
     await settingsUpdateChain;
-    logLine('SCREEN_HELPER_CLOSED switched to=api');
+    logLine(`SCREEN_HELPER_CLOSED switched to=${returnMode}`);
   }
 });
 
@@ -8475,7 +8679,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === 'offscreen' || message?.target === 'screen') return false;
   const activityTypes = new Set([
     'START', 'STOP', 'RESUME_FROM_FOLDER', 'PREPARE_RESUME_FROM_FOLDER', 'SET_PAUSED',
-    'SET_SETTINGS', 'CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'CAPTURE_CLIPBOARD', 'GENERATE_EVIDENCE',
+    'SET_SETTINGS', 'CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'CAPTURE_CLIPBOARD',
+    'CAPTURE_CLIPBOARD_FROM_PAGE', 'CAPTURE_CAMERA_FROM_PAGE', 'GENERATE_EVIDENCE',
     'SAVE_FLOW', 'DELETE_CAPTURES', 'SET_PDF_EXCLUSIONS', 'RECONNECT_CAPTURE_FOLDER',
     'DETACH_CAPTURE_FOLDER', 'RESET_RECORDING', 'REOPEN_SCREEN_SHARE', 'EXPORT_SESSION_LOGS',
     'SET_CAPTURE_NOTE', 'OPEN_OUTPUT_DIALOG', 'CANCEL_ACTION'
@@ -8497,7 +8702,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   };
 
   (async () => {
-    if (['CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER', 'CAPTURE_CLIPBOARD'].includes(message.type) &&
+    if (['CAPTURE_NOW', 'CAPTURE_PANEL', 'CAPTURE_WHOLE_PAGE', 'CAPTURE_LATER'].includes(message.type) &&
         isMobileMode(await getState())) {
       throw new Error('Manual and other capture features are disabled in Mobile Mode.');
     }
@@ -8601,7 +8806,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'DEVTOOLS_HEARTBEAT':
         if (message.source === 'devtools-page') {
-          await markDevToolsPresence(Number(message.tabId), true);
+          await markDevToolsPresence(Number(message.tabId), true, { resumed: message.resumed === true });
         }
         sendResponse({ ok: true });
         break;
@@ -8783,7 +8988,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (current.recording) return recoverRecordingSession();
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab) return setState({ lastError: 'No active tab found.' });
-          if (interruptedResumeTarget(current)) {
+          const continuesFinished = !interruptedResumeTarget(current) &&
+            Boolean(finishedDownloadsResumeTarget(current)) &&
+            !(await getSavedCaptureFolder().catch(() => null));
+          if (interruptedResumeTarget(current) || continuesFinished) {
             try {
               return await continueInterruptedRecording(tab, message.settings);
             } catch (error) {
@@ -8831,6 +9039,62 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         break;
 
+      case 'SCREEN_SHARE_CONTINUE_TAB': {
+        // "Capture this window + DevTools": the page the banner was clicked in becomes the recording tab and
+        // the Chrome window holding it (with any docked DevTools) becomes the share target. Screen +
+        // DevTools mode is kept and the helper opens the browser's share picker straight away (no click
+        // inside the helper). Browsers never let an extension select a share source silently, so the
+        // user still confirms the window once in that picker.
+        const state = await getState();
+        const tab = sender?.tab;
+        if (!state.recording || isMobileMode(state) || state.mobileModeLocked || !Number.isSafeInteger(tab?.id)) {
+          sendResponse({ ok: false });
+          break;
+        }
+        devToolsEvaluatedByTab.add(tab.id);
+        await adoptActiveTab(tab.id);
+        cancelRevertToTab(tab.id);
+        const target = {
+          tabId: tab.id,
+          windowId: Number.isSafeInteger(tab.windowId) ? tab.windowId : state.windowId,
+          title: String(tab.title || '').slice(0, 160),
+          devToolsOpen: isDevToolsOpenForTab(tab.id)
+        };
+        logLine(`SCREEN_SHARE_CONTINUE_TAB tabId=${target.tabId} windowId=${target.windowId} devTools=${target.devToolsOpen}`);
+        settingsUpdateChain = settingsUpdateChain.catch(() => {}).then(async () => {
+          await setState({ screenShareTarget: target });
+          const latest = await getState();
+          if (latest.settings.captureMode !== 'screen') {
+            await switchCaptureMode('screen');
+          } else {
+            // Raises the waiting helper, or opens one; an existing healthy share is re-picked.
+            await requestScreenReshare({ source: 'page-banner-tab' });
+          }
+          const helper = await getState();
+          if (Number.isSafeInteger(helper.screenWindowId)) {
+            const bounds = await screenHelperBoundsForTarget(target);
+            if (Object.keys(bounds).length) {
+              await chrome.windows.update(helper.screenWindowId, { state: 'normal' }).catch(() => {});
+              await chrome.windows.update(helper.screenWindowId, { ...bounds, focused: true }).catch(() => {});
+            }
+          }
+          await askScreen('SCREEN_SET_TARGET', { shareTarget: target, pick: true }).catch(() => null);
+          return setState({
+            modeNotice: `Pick the Chrome window "${target.title || 'this tab'}" in the share picker to capture this tab` +
+              `${target.devToolsOpen ? ' with its DevTools' : ''}.`
+          });
+        });
+        await settingsUpdateChain;
+        sendResponse({ ok: true, target });
+        break;
+      }
+
+      case 'SCREEN_GET_TARGET': {
+        const state = await getState();
+        sendResponse({ shareTarget: state.recording ? state.screenShareTarget || null : null });
+        break;
+      }
+
       case 'SCREEN_SHARE_ALERT_ACTION': {
         const state = await getState();
         if (Number.isSafeInteger(state.screenWindowId)) {
@@ -8845,7 +9109,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'REOPEN_SCREEN_SHARE':
         try {
-          sendResponse(await requestScreenReshare({ source: 'popup-recovery' }));
+          sendResponse(await requestScreenReshare({
+            source: message.source === 'popup-reshare' ? 'popup-reshare' : 'popup-recovery'
+          }));
         } catch (error) {
           sendResponse(await setState({ lastError: `Could not reopen screen sharing: ${error.message}` }));
         }
@@ -9230,7 +9496,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           state.recording && Number.isSafeInteger(sender.tab?.id) && state.trackedTabIds.includes(sender.tab.id)
         ));
         await configureApiHookForTab(sender.tab?.id, enabled);
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, pageClipboardButton: pageClipboardButtonWanted(state, sender.tab?.id) });
+        break;
+      }
+
+      case 'PAGE_CLIPBOARD_STATE_REQUEST': {
+        const state = await getState();
+        sendResponse({ ok: true, visible: pageClipboardButtonWanted(state, sender.tab?.id) });
+        break;
+      }
+
+      case 'CAPTURE_CAMERA_FROM_PAGE': {
+        const state = await getState();
+        if (!pageClipboardButtonWanted(state, sender.tab?.id)) {
+          sendResponse({ ok: false, error: 'Screenshots can be added only while this tab is being recorded.' });
+          break;
+        }
+        try {
+          const shot = await grabCameraScreenshot(state, sender.tab);
+          logLine(`CAMERA_CAPTURE_FROM_PAGE tabId=${sender.tab.id} source=${shot.source}`);
+          await captureClipboard(shot.dataUrl, state.sessionId, {
+            title: CAMERA_SCREENSHOT_TITLE,
+            url: shot.source === 'tab' ? String(sender.tab.url || '') : '',
+            reason: 'camera',
+            mode: 'camera',
+            titleBar: shot.source === 'tab',
+            kind: 'screenshot'
+          });
+          sendResponse({ ok: true, source: shot.source });
+        } catch (error) {
+          logLine(`CAMERA_CAPTURE_REJECTED error=${error.message}`);
+          sendResponse({ ok: false, error: error.message });
+        }
+        break;
+      }
+
+      case 'CAPTURE_CLIPBOARD_FROM_PAGE': {
+        const state = await getState();
+        if (!pageClipboardButtonWanted(state, sender.tab?.id)) {
+          sendResponse({ ok: false, error: 'Clipboard screenshots can be added only while this tab is being recorded.' });
+          break;
+        }
+        try {
+          logLine(`CLIPBOARD_CAPTURE_FROM_PAGE tabId=${sender.tab.id}`);
+          await captureClipboard(message.dataUrl, state.sessionId);
+          sendResponse({ ok: true });
+        } catch (error) {
+          logLine(`CLIPBOARD_CAPTURE_REJECTED source=page error=${error.message}`);
+          sendResponse({ ok: false, error: error.message });
+        }
         break;
       }
 

@@ -86,6 +86,45 @@ function setState(text, kind) {
   stateEl.className = `status ${kind}`;
 }
 
+// Set by "Capture this window + DevTools" in the recorded page: the Chrome window holding that tab (and its
+// docked DevTools) is what should be shared, so the picker opens on its Window pane.
+let shareTarget = null;
+
+function applyShareTarget(target) {
+  if (!target || !Number.isSafeInteger(target.tabId)) return;
+  shareTarget = {
+    tabId: target.tabId,
+    windowId: Number.isSafeInteger(target.windowId) ? target.windowId : null,
+    title: String(target.title || '').slice(0, 160),
+    devToolsOpen: target.devToolsOpen === true
+  };
+  const titleEl = document.getElementById('title');
+  const hintEl = document.getElementById('hint');
+  if (titleEl) titleEl.textContent = 'Share the window with your recorded tab';
+  if (hintEl) {
+    const name = document.createElement('strong');
+    name.textContent = `"${shareTarget.title || 'the recorded tab'}"`;
+    hintEl.replaceChildren(
+      'Click the button, open the ',
+      Object.assign(document.createElement('strong'), { textContent: 'Window' }),
+      ' pane and pick the Chrome window showing ',
+      name,
+      shareTarget.devToolsOpen
+        ? ' - its docked DevTools is captured with it. If DevTools is undocked, pick Entire Screen instead.'
+        : '.'
+    );
+  }
+}
+
+try {
+  Promise.resolve(chrome.runtime.sendMessage({ type: 'SCREEN_GET_TARGET', source: 'screen-window' }))
+    .then((response) => {
+      applyShareTarget(response?.shareTarget);
+      if (!stream) startTargetedShare();
+    })
+    .catch(() => {});
+} catch {}
+
 function clearBufferedCaptureState() {
   clearInterval(monitorTimer);
   clearInterval(memoryReportTimer);
@@ -704,7 +743,66 @@ async function waitForHealthyInitialFrame() {
 }
 
 // getDisplayMedia requires transient user activation, which only a real click provides.
-shareButton.addEventListener('click', async () => {
+function acquireDisplayStream() {
+  // Hints only: Chromium preselects the Entire Screen pane (or the Window pane when a recorded tab's
+  // window was chosen) and hides the helper's own tab, but cannot remove the Chrome Tab pane, so a
+  // tab pick is still rejected below and reported.
+  return navigator.mediaDevices.getDisplayMedia({
+    audio: false,
+    video: { cursor: 'never', displaySurface: shareTarget ? 'window' : 'monitor', frameRate: { ideal: 6, max: 8 } },
+    selfBrowserSurface: 'exclude',
+    surfaceSwitching: 'exclude',
+    monitorTypeSurfaces: 'include',
+    preferCurrentTab: false
+  });
+}
+
+function desktopPickerAvailable() {
+  return typeof chrome.desktopCapture?.chooseDesktopMedia === 'function';
+}
+
+// Chrome/Edge desktopCapture picker: unlike getDisplayMedia it needs no click inside this helper, so
+// "Capture this window + DevTools" goes straight to the browser's picker on its Window pane. Browsers
+// never allow a window to be shared without that one confirmation.
+function acquireDesktopStream() {
+  return new Promise((resolve, reject) => {
+    chrome.desktopCapture.chooseDesktopMedia(['window', 'screen'], (streamId) => {
+      if (!streamId) {
+        const error = new Error(chrome.runtime.lastError?.message || 'Screen sharing was cancelled.');
+        error.name = 'NotAllowedError';
+        reject(error);
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: streamId, maxFrameRate: 8 } }
+      }).then(resolve, reject);
+    });
+  });
+}
+
+// A desktopCapture stream may not report its surface; a frame as large as the display is a screen.
+function inferDesktopSurface(track) {
+  const { width = 0, height = 0 } = track?.getSettings?.() || {};
+  const ratio = window.devicePixelRatio || 1;
+  const screenWidth = Math.round(screen.width * ratio);
+  const screenHeight = Math.round(screen.height * ratio);
+  return width >= screenWidth - 2 && height >= screenHeight - 2 ? 'monitor' : 'window';
+}
+
+let autoPickerRequested = false;
+
+// Opens the picker once per target request; after a cancel the helper's own button takes over.
+function startTargetedShare() {
+  if (!shareTarget || !desktopPickerAvailable() || autoPickerRequested || shareButton.disabled) return false;
+  autoPickerRequested = true;
+  void startShare(acquireDesktopStream, true);
+  return true;
+}
+
+shareButton.addEventListener('click', () => startShare(acquireDisplayStream, false));
+
+async function startShare(acquire, desktopPicker) {
   shareButton.disabled = true;
   setState('Opening the share picker\u2026', 'idle');
   let nextStream = null;
@@ -721,19 +819,11 @@ shareButton.addEventListener('click', async () => {
   };
 
   try {
-    // Hints only: Chromium preselects the Entire Screen pane and hides the helper's own tab, but
-    // cannot remove the Chrome Tab pane, so a tab pick is still rejected below and reported.
-    nextStream = await navigator.mediaDevices.getDisplayMedia({
-      audio: false,
-      video: { cursor: 'never', displaySurface: 'monitor', frameRate: { ideal: 6, max: 8 } },
-      selfBrowserSurface: 'exclude',
-      surfaceSwitching: 'exclude',
-      monitorTypeSurfaces: 'include',
-      preferCurrentTab: false
-    });
+    nextStream = await acquire();
 
     const selectedTrack = nextStream.getVideoTracks()[0];
-    const selectedDisplaySurface = selectedTrack?.getSettings?.().displaySurface;
+    const selectedDisplaySurface = selectedTrack?.getSettings?.().displaySurface ||
+      (desktopPicker ? inferDesktopSurface(selectedTrack) : undefined);
     if (selectedDisplaySurface && selectedDisplaySurface !== 'monitor' && selectedDisplaySurface !== 'window') {
       throw new Error(
         selectedDisplaySurface === 'browser'
@@ -843,7 +933,7 @@ shareButton.addEventListener('click', async () => {
     }
     shareButton.disabled = false;
   }
-});
+}
 
 async function captureFrame() {
   const dataUrl = await frameDataUrl();
@@ -935,6 +1025,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.kind === 'error') shareButton.textContent = 'Share again';
       sendResponse({ ok: true });
       break;
+    case 'SCREEN_SET_TARGET': {
+      const previousTabId = shareTarget?.tabId;
+      applyShareTarget(message.shareTarget);
+      // A new "Capture this window + DevTools" click asks again, even after an earlier cancel.
+      if (message.shareTarget && (message.pick === true || shareTarget?.tabId !== previousTabId)) autoPickerRequested = false;
+      const pickerOpened = message.pick === true || !stream ? startTargetedShare() : false;
+      sendResponse({ ok: true, target: shareTarget, pickerOpened });
+      break;
+    }
     case 'SCREEN_STOP':
       stopStream();
       sendResponse({ ok: true });

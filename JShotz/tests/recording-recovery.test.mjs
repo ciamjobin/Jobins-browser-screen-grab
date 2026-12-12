@@ -277,11 +277,13 @@ function createChrome() {
     flowRecorderSessionControl: { sessionId, paused: false, captureGeneration: 4 },
     flowRecorderSessionTracking: { sessionId, tabIds: [99], windowIds: [100] }
   });
-  const createDevToolsPort = () => ({
-    name: `jshotz-devtools:${liveTab.id}`,
+  // The port that is already connected when the worker loads stands for a DevTools that stayed open
+  // while the worker restarted; connectDevTools() simulates a newly opened DevTools.
+  const createDevToolsPort = (resumed = false) => ({
+    name: `jshotz-devtools:${liveTab.id}${resumed ? ':resumed' : ''}`,
     onDisconnect: createEvent()
   });
-  let devToolsPort = createDevToolsPort();
+  let devToolsPort = createDevToolsPort(true);
   const runtimeOnConnect = createEvent();
   const addRuntimeConnectListener = runtimeOnConnect.addListener.bind(runtimeOnConnect);
   runtimeOnConnect.addListener = (listener) => {
@@ -293,6 +295,10 @@ function createChrome() {
   const offscreenMessages = [];
   const screenMessages = [];
   const exportRequests = [];
+  const outputBuildRequests = [];
+  let outputBuildFailure = null;
+  let windowsIncognito = false;
+  const outputReleaseRequests = [];
   const outputDialogRequests = [];
   const screenWindowRequests = [];
   const revealedDownloads = [];
@@ -492,6 +498,15 @@ function createChrome() {
             jpeg: message.wantJpeg ? { base64: 'cHJvYmU=', width: 1, height: 1 } : null
           };
         }
+        if (message.type === 'OUTPUT_BUILD_URL') {
+          outputBuildRequests.push(message);
+          if (outputBuildFailure) return { ok: false, error: outputBuildFailure };
+          return { ok: true, url: `blob:chrome-extension://jshotz-test/output-${outputBuildRequests.length}`, bytes: 10, pageCount: 1 };
+        }
+        if (message.type === 'OUTPUT_RELEASE_URL') {
+          outputReleaseRequests.push(message.url);
+          return { ok: true };
+        }
         throw new Error(`Unexpected offscreen message: ${message.type}`);
       }
     },
@@ -565,7 +580,7 @@ function createChrome() {
     windows: {
       onRemoved: createEvent(),
       async get(windowId) {
-        return { id: windowId };
+        return { id: windowId, incognito: windowsIncognito };
       },
       async getAll() {
         return strayHelperWindows.map((id) => ({
@@ -660,6 +675,14 @@ function createChrome() {
     downloadUiEvents,
     erasedDownloads,
     exportRequests,
+    outputBuildRequests,
+    failOutputBuild(error) {
+      outputBuildFailure = error;
+    },
+    setIncognito(value) {
+      windowsIncognito = value;
+    },
+    outputReleaseRequests,
     screenWindowRequests,
     injectedFiles,
     liveTab,
@@ -1104,8 +1127,11 @@ test('Mobile Mode requires confirmation, locks mode and flags, captures settled 
     }
     const flags = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureOnClick: true } });
     assert.match(flags.error, /Mobile API mode/);
-    const manual = await sendMessage(listener, { type: 'CAPTURE_CLIPBOARD', dataUrl: 'data:image/png;base64,cHJvYmU=' });
+    const manual = await sendMessage(listener, { type: 'CAPTURE_NOW' });
     assert.match(manual.error, /disabled/);
+    // Clipboard screenshots are not blocked by Mobile Mode (this one only lacks its session id).
+    const clipboard = await sendMessage(listener, { type: 'CAPTURE_CLIPBOARD', dataUrl: 'data:image/png;base64,cHJvYmU=' });
+    assert.doesNotMatch(clipboard.error, /disabled/);
     const captures = () => fixture.storageSnapshot().flowRecorderState.captures;
     await waitForCondition(() => captures().length === 1, 'the first device screen is captured from the tab', 4000);
     let state = fixture.storageSnapshot().flowRecorderState;
@@ -1549,8 +1575,8 @@ function holdScreenReady(fixture) {
 
 for (const closeAt of ['before create returns', 'during state publication', 'after listeners are installed', 'selection rejected']) {
   const title = closeAt === 'selection rejected'
-    ? 'cancels Screen startup promptly when the source selection is rejected'
-    : `cancels Screen startup promptly when the helper closes ${closeAt}`;
+    ? 'continues in API mode promptly when the Screen source selection is rejected'
+    : `continues in API mode promptly when the Screen helper closes ${closeAt}`;
   test(title, async () => {
     const originalChrome = globalThis.chrome;
     const fixture = createChrome();
@@ -1603,13 +1629,22 @@ for (const closeAt of ['before create returns', 'during state publication', 'aft
         }
       }
       await waitForCondition(() => Boolean(response), 'Closing the helper left startup blocked', 1000);
-      assert.equal(response.recording, false);
-      assert.match(response.lastError, closeAt === 'selection rejected'
-        ? /Selection cancelled by the user/ : /closed before sharing started/);
-      const idle = await sendMessage(listener, { type: 'GET_STATE' });
-      assert.equal(idle.lifecycleBusy, null);
-      assert.equal(idle.screenWindowId, null);
+      // A cancelled or closed share no longer fails the start: the flow continues in API mode.
+      assert.equal(response.recording, true);
+      assert.equal(response.settings.captureMode, 'api');
+      assert.equal(response.settings.captureApi, true);
+      assert.equal(response.settings.cleanDocument, true);
+      assert.equal(response.settings.devToolsCaptureRequested, false);
+      assert.match(response.modeNotice, /continue recording in API mode/i);
+      assert.match(response.notice, /continue recording in API mode/i);
+      const running = await sendMessage(listener, { type: 'GET_STATE' });
+      assert.equal(running.lifecycleBusy, null);
+      assert.equal(running.screenWindowId, null);
+      assert.equal(running.recording, true);
       assert.equal(fixture.chrome.windows.onRemoved.listeners.length, 1);
+      await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+      const idle = await sendMessage(listener, { type: 'GET_STATE' });
+      assert.equal(idle.modeNotice, null);
       const retried = await sendMessage(listener, {
         type: 'START', sessionFolderName: 'Retried capture',
         settings: { captureMode: 'api', fullPage: false, savePng: true, savePdf: false }
@@ -1627,6 +1662,82 @@ for (const closeAt of ['before create returns', 'during state publication', 'aft
     }
   });
 }
+
+test('API mode start without an explicit Clean choice keeps Clean files on', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  await fixture.setStorage({
+    flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+  });
+  let listener;
+  try {
+    await loadBackground();
+    listener = fixture.chrome.runtime.onMessage.listeners[0];
+    const started = await sendMessage(listener, {
+      type: 'START', sessionFolderName: 'Clean default',
+      settings: { captureMode: 'api', fullPage: false, savePng: true, savePdf: true }
+    });
+    assert.equal(started.recording, true);
+    assert.equal(started.settings.cleanDocument, true);
+  } finally {
+    if (listener) await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('"Capture this window + DevTools" makes the clicked tab\'s window the Screen share target', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  await fixture.setStorage({
+    flowRecorderState: { ...fixture.storageSnapshot().flowRecorderState, recording: false, sequence: 0, captures: [] }
+  });
+  let listener;
+  try {
+    await loadBackground();
+    listener = fixture.chrome.runtime.onMessage.listeners[0];
+    await sendMessage(listener, {
+      type: 'START', sessionFolderName: 'Continue tab',
+      settings: { captureMode: 'api', fullPage: false, savePng: true, savePdf: false }
+    });
+    const switched = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'screen' } });
+    assert.equal(switched.settings.captureMode, 'screen');
+    const before = await sendMessage(listener, { type: 'GET_STATE' });
+    const screenMessages = [];
+    const send = fixture.chrome.runtime.sendMessage;
+    fixture.chrome.runtime.sendMessage = async (message) => {
+      if (message?.target === 'screen') screenMessages.push(message);
+      return send(message);
+    };
+    const result = await new Promise((resolve) => {
+      listener({ type: 'SCREEN_SHARE_CONTINUE_TAB' },
+        { tab: { id: before.tabId, windowId: before.windowId, title: 'Sign in to your retirement plan' } }, resolve);
+    });
+    assert.equal(result.ok, true);
+    const after = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(after.recording, true);
+    assert.equal(after.settings.captureMode, 'screen');
+    assert.equal(after.settings.devToolsCaptureRequested, true);
+    assert.equal(after.tabId, before.tabId);
+    assert.deepEqual(
+      { tabId: after.screenShareTarget.tabId, windowId: after.screenShareTarget.windowId, title: after.screenShareTarget.title },
+      { tabId: before.tabId, windowId: before.windowId, title: 'Sign in to your retirement plan' }
+    );
+    assert.match(after.modeNotice, /Pick the Chrome window "Sign in to your retirement plan" in the share picker/);
+    const pushed = screenMessages.find((message) => message.type === 'SCREEN_SET_TARGET');
+    assert.equal(pushed?.shareTarget?.tabId, before.tabId);
+    assert.equal(pushed?.pick, true, 'the helper opens the share picker itself');
+    const asked = await sendMessage(listener, { type: 'SCREEN_GET_TARGET', source: 'screen-window' });
+    assert.equal(asked.shareTarget.windowId, before.windowId);
+
+    const back = await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
+    assert.equal(back.screenShareTarget, null);
+  } finally {
+    if (listener) await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+    globalThis.chrome = originalChrome;
+  }
+});
 
 test('accepts a healthy selection sent before screen-window state is published', async () => {
   const originalChrome = globalThis.chrome;
@@ -1750,7 +1861,7 @@ test('keeps the screen selection helper open when clicked before choosing a shar
 });
 
 for (const initialMode of ['tab', 'api']) {
-  test(`switches ${initialMode} to Screen + DevTools when DevTools opens, only once the share is confirmed`, async () => {
+  test(`switches ${initialMode} to Screen + DevTools when DevTools opens, then asks for the share`, async () => {
     const originalChrome = globalThis.chrome;
     const fixture = createChrome();
     globalThis.chrome = fixture.chrome;
@@ -1781,30 +1892,32 @@ for (const initialMode of ['tab', 'api']) {
       await waitForCondition(() => held.release !== null, 'DevTools opening did not open the share helper');
       assert.equal(fixture.screenWindowRequests.length, 1);
 
-      // The original Tab/API source keeps working while the share is pending.
+      // The prompt belongs to Screen + DevTools mode, so the mode changes before it appears, and
+      // capture continues from the tab until the share is confirmed.
       let state = await sendMessage(messageListener, { type: 'GET_STATE' });
-      assert.equal(state.settings.captureMode, initialMode);
-      assert.equal(state.settings.devToolsCaptureRequested, false);
+      assert.equal(state.settings.captureMode, 'screen');
+      assert.equal(state.settings.devToolsCaptureRequested, true);
+      assert.equal(state.screenShareStatus, 'awaiting-share');
       const before = state.sequence;
       await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
       state = await sendMessage(messageListener, { type: 'GET_STATE' });
       assert.equal(state.sequence, before + 1, 'Capture continues while the share is pending');
-      assert.equal(state.captures.at(-1).mode, initialMode);
 
       held.release();
       await waitForCondition(
-        async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).settings.captureMode === 'screen',
-        'The mode did not switch to Screen once the share was confirmed'
+        async () => (await sendMessage(messageListener, { type: 'GET_STATE' })).streamActive,
+        'The share was not confirmed'
       );
       state = await sendMessage(messageListener, { type: 'GET_STATE' });
+      assert.equal(state.settings.captureMode, 'screen');
       assert.equal(state.settings.devToolsCaptureRequested, true);
       assert.equal(state.screenShareStatus, 'healthy');
-      assert.equal(state.streamActive, true);
       assert.equal(state.recording, true);
       assert.equal(fixture.screenWindowRequests.length, 1, 'one share request, not one per heartbeat');
 
       const log = fixture.storageSnapshot().flowRecorderLog || [];
-      assert.ok(log.some((line) => line.includes(`DEVTOOLS_AUTO_SCREEN started from=${initialMode}`)));
+      assert.equal(log.filter((line) => line.includes(`DEVTOOLS_AUTO_SCREEN started from=${initialMode}`)).length, 1);
+      assert.ok(log.some((line) => line.includes(`MODE_SWITCH ${initialMode} -> screen`)));
       assert.ok(log.some((line) => line.includes('DEVTOOLS_AUTO_SCREEN switched to=screen')));
     } finally {
       globalThis.chrome = originalChrome;
@@ -1963,7 +2076,7 @@ test('closes a share helper that was never confirmed when DevTools closes, and r
 });
 
 for (const mode of ['tab', 'api']) {
-  test(`keeps ${mode} capture without an error when the automatic DevTools share is declined`, async () => {
+  test(`returns to ${mode} capture without an error when the automatic DevTools share is declined`, async () => {
     const originalChrome = globalThis.chrome;
     const fixture = createChrome();
     globalThis.chrome = fixture.chrome;
@@ -1993,8 +2106,8 @@ for (const mode of ['tab', 'api']) {
       await fixture.chrome.windows.remove(held.windowId);
       await waitForCondition(
         () => (fixture.storageSnapshot().flowRecorderLog || []).some((line) =>
-          line.includes('DEVTOOLS_AUTO_SCREEN not-switched')),
-        'The declined share was not logged'
+          line.includes(`SCREEN_HELPER_CLOSED switched to=${mode}`)),
+        'The declined share did not return to the earlier mode'
       );
       const state = await sendMessage(messageListener, { type: 'GET_STATE' });
       assert.equal(state.settings.captureMode, mode);
@@ -2011,7 +2124,7 @@ for (const mode of ['tab', 'api']) {
   });
 }
 
-test('a pending automatic DevTools share cannot override a deliberate API selection', async () => {
+test('choosing API while the DevTools share prompt is open closes the prompt and keeps API capture', async () => {
   const originalChrome = globalThis.chrome;
   const fixture = createChrome();
   globalThis.chrome = fixture.chrome;
@@ -2033,14 +2146,18 @@ test('a pending automatic DevTools share cannot override a deliberate API select
     });
     fixture.connectDevTools();
     await waitForCondition(() => held.windowId !== null, 'The automatic helper did not open');
+    fixture.tabMessages.length = 0;
     await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'api' } });
-    held.release();
-    await waitForCondition(() => (fixture.storageSnapshot().flowRecorderLog || []).some((line) =>
-      line.includes('DEVTOOLS_AUTO_SCREEN not-switched')), 'The stale share was not rejected');
     let state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.ok(fixture.removedWindowIds.includes(held.windowId), 'the unanswered share prompt is closed');
+    assert.equal(state.screenWindowId, null);
+    assert.ok(fixture.tabMessages.some(({ message }) => message.type === 'SCREEN_SHARE_ALERT_CLEAR'),
+      'the in-page share reminder is removed');
     assert.equal(state.settings.captureMode, 'api');
     assert.equal(state.settings.captureApi, true);
     assert.equal(state.lastError, null);
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    assert.ok(log.some((line) => line.includes('SCREEN_HELPER_DISMISSED mode=api')));
     await sendMessage(listener, {
       type: 'API_CAPTURE',
       detail: { outcome: 'success', url: 'https://example.test/api/check', method: 'GET', status: 200, body: '{}' }
@@ -2048,8 +2165,40 @@ test('a pending automatic DevTools share cannot override a deliberate API select
     state = await sendMessage(listener, { type: 'CAPTURE_NOW' });
     assert.equal(state.captures.at(-1).mode, 'api');
     assert.equal(state.captures.at(-1).apiCalls, 1);
+    assert.equal(fixture.screenWindowRequests.length, 1, 'the prompt is not reopened in API mode');
   } finally {
     if (listener) await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('a DevTools page reconnecting after a worker restart never switches the mode or prompts for a share', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  await fixture.setStorage({
+    flowRecorderState: {
+      ...fixture.storageSnapshot().flowRecorderState,
+      settings: { ...fixture.storageSnapshot().flowRecorderState.settings, captureMode: 'api', captureApi: true }
+    }
+  });
+  try {
+    // The fixture's DevTools port connects as soon as the restarted worker listens, flagged resumed.
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners[0];
+    let state = await sendMessage(listener, { type: 'GET_STATE' });
+    for (const listenerFn of fixture.chrome.runtime.onMessage.listeners) {
+      listenerFn({ type: 'DEVTOOLS_HEARTBEAT', tabId: fixture.liveTab.id, resumed: true, source: 'devtools-page' }, {}, () => {});
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    state = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(state.devToolsOpen, true);
+    assert.equal(state.settings.captureMode, 'api');
+    assert.equal(fixture.screenWindowRequests.length, 0);
+    const log = fixture.storageSnapshot().flowRecorderLog || [];
+    assert.ok(!log.some((line) => line.includes('DEVTOOLS_AUTO_SCREEN started')));
+    assert.ok(log.some((line) => line.includes('DEVTOOLS_AUTO_SCREEN skipped reason=resumed')));
+  } finally {
     globalThis.chrome = originalChrome;
   }
 });
@@ -2749,15 +2898,16 @@ test('defers interim PDF assembly until a capture burst drains', async () => {
       () => fixture.offscreenMessages.length === 1,
       'The first capture did not begin processing.'
     );
-    assert.equal(fixture.exportRequests.length, 0);
+    assert.equal(fixture.outputBuildRequests.length, 0);
 
     fixture.releaseOffscreenProcessing();
     await Promise.all([firstCapture, secondCapture]);
     await waitForCondition(
-      () => fixture.exportRequests.length === 1,
+      () => fixture.outputBuildRequests.length === 1,
       'The deferred interim PDF did not start after captures drained.'
     );
-    assert.equal(fixture.exportRequests[0].active, false);
+    // Built in the background: no exporter tab or window is opened while recording.
+    assert.equal(fixture.exportRequests.length, 0);
     assert.equal(fixture.outputDialogRequests.length, 0);
     await waitForCondition(async () => {
       const state = await sendMessage(messageListener, { type: 'GET_STATE' });
@@ -2771,6 +2921,42 @@ test('defers interim PDF assembly until a capture burst drains', async () => {
     globalThis.chrome = originalChrome;
   }
 });
+
+for (const incognito of [true, false]) {
+  test(`an interim PDF that cannot be built offscreen is built in the worker without a tab (${incognito ? 'incognito' : 'normal window'})`, async () => {
+    const originalChrome = globalThis.chrome;
+    const fixture = createChrome();
+    globalThis.chrome = fixture.chrome;
+
+    try {
+      const initialState = fixture.storageSnapshot().flowRecorderState;
+      await fixture.setStorage({
+        flowRecorderState: { ...initialState, sequence: 4, captures: initialState.captures.slice(0, 4) }
+      });
+      fixture.setIncognito(incognito);
+      fixture.failOutputBuild('offscreen unavailable');
+      await loadBackground();
+      const messageListener = fixture.chrome.runtime.onMessage.listeners[0];
+      await sendMessage(messageListener, { type: 'GET_STATE' });
+      await sendMessage(messageListener, { type: 'CAPTURE_NOW' });
+      await waitForCondition(
+        () => (fixture.storageSnapshot().flowRecorderLog || []).some((line) =>
+          line.includes('INTERIM_OUTPUT_BACKGROUND_FAILED')),
+        'The background interim failure was not logged.'
+      );
+      await waitForCondition(
+        () => fixture.downloadRequests.some(({ filename, url }) =>
+          filename.endsWith('/JShotz-interim.pdf') && url.startsWith('data:application/pdf;base64,')),
+        'The worker-built interim PDF was not downloaded.'
+      );
+      assert.equal(fixture.exportRequests.length, 0, 'no exporter tab is opened');
+      const state = await sendMessage(messageListener, { type: 'GET_STATE' });
+      assert.equal(state.recording, true);
+    } finally {
+      globalThis.chrome = originalChrome;
+    }
+  });
+}
 
 test('queues an automatically buffered DevTools visual update', async () => {
   const originalChrome = globalThis.chrome;
@@ -3640,6 +3826,45 @@ test('continues an interrupted Downloads recording in the same session folder af
     assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_START')));
     assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_INTERRUPTED')));
     assert.ok(report.sessions[0].lines.some((line) => line.includes('SESSION_CONTINUED_AFTER_RESTART')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('Continue recording resumes a stopped Downloads recording in its own session folder', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  const initialState = fixture.storageSnapshot().flowRecorderState;
+  await fixture.setStorage({
+    flowRecorderState: { ...initialState, recording: false, sequence: 0, captures: [] }
+  });
+  globalThis.chrome = fixture.chrome;
+
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const settings = { captureMode: 'tab', fullPage: false, savePng: true, savePdf: false };
+    const started = await sendMessage(listener, { type: 'START', sessionFolderName: 'Stopped flow', settings });
+    const beforeStop = (await sendMessage(listener, { type: 'CAPTURE_NOW' })).sequence;
+    const stopped = await sendMessage(listener, { type: 'STOP', keepFiles: true, createPdf: false });
+    assert.equal(stopped.recording, false);
+    assert.equal(stopped.completedEvidence.downloadDirectory, 'Jshotz/Stopped_flow');
+
+    const downloadsBeforeContinue = fixture.downloadRequests.length;
+    const continued = await sendMessage(listener, { type: 'RESUME_FROM_FOLDER', settings });
+    assert.equal(continued.recording, true);
+    assert.equal(continued.lastError, null);
+    assert.equal(continued.sessionId, started.sessionId);
+    assert.equal(continued.sessionFolderName, 'Stopped_flow');
+    assert.equal(continued.outputFolder, null);
+    assert.equal(continued.completedEvidence, null);
+    assert.equal(continued.sequence, beforeStop + 1);
+    const newImages = fixture.downloadRequests
+      .slice(downloadsBeforeContinue)
+      .filter(({ filename }) => filename.endsWith('.png'));
+    assert.equal(newImages.length, 1);
+    assert.ok(newImages[0].filename.startsWith('Jshotz/Stopped_flow/'));
+    await sendMessage(listener, { type: 'STOP', keepFiles: true, createPdf: false });
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -6399,21 +6624,23 @@ test('keeps the interim PDF when stopping without a final document', async () =>
       destination: 'downloads',
       captureSequence: 5
     });
-    assert.equal(fixture.exportRequests.length, 1);
-    assert.equal(fixture.exportRequests[0].active, false);
+    // The interim PDF is built in the background and downloaded without any tab or window.
+    assert.equal(fixture.exportRequests.length, 0);
     assert.equal(fixture.outputDialogRequests.length, 0);
-    assert.deepEqual(
-      JSON.parse(new URL(fixture.exportRequests[0].url, 'https://extension.test').searchParams.get('outputs')),
-      [{
-        format: 'pdf',
-        filename: `Jshotz/${fixture.sessionId}/JShotz-interim.pdf`,
-        overwrite: true
-      }]
-    );
+    assert.deepEqual(fixture.outputBuildRequests.map(({ format }) => format), ['pdf']);
+    const interimRequests = fixture.downloadRequests.filter((request) => request.filename.endsWith('JShotz-interim.pdf'));
+    assert.equal(interimRequests.length, 1);
+    assert.equal(interimRequests[0].filename, `Jshotz/${fixture.sessionId}/JShotz-interim.pdf`);
+    assert.match(interimRequests[0].url, /^blob:/);
+    assert.equal(interimRequests[0].conflictAction, 'overwrite');
+    assert.equal(interimRequests[0].saveAs, false);
+    assert.deepEqual(fixture.outputReleaseRequests, [interimRequests[0].url]);
     assert.deepEqual(fixture.removedDownloads, []);
-    assert.ok(fixture.downloadRequests.some((request) => request.filename.endsWith('/flow-manifest.json')));
-    assert.deepEqual(fixture.downloadLifecycleEvents, ['ui:false', 'ui:false', 'complete:1', 'ui:true']);
-    const manifest = JSON.parse(Buffer.from(fixture.downloadRequests[0].url.split(',')[1], 'base64').toString('utf8'));
+    const manifestRequest = fixture.downloadRequests.find((request) => request.filename.endsWith('/flow-manifest.json'));
+    assert.ok(manifestRequest);
+    assert.ok(!fixture.downloadLifecycleEvents.some((event) => event.startsWith('show:')));
+    assert.equal(fixture.downloadLifecycleEvents.at(-1), 'ui:true');
+    const manifest = JSON.parse(Buffer.from(manifestRequest.url.split(',')[1], 'base64').toString('utf8'));
     assert.ok(manifest.debugLog.some((line) => line.includes('FILE_SAVE status=requested type=manifest')));
     assert.ok(
       fixture.storageSnapshot().flowRecorderLog.some((line) =>
@@ -6454,17 +6681,12 @@ test('removes the interim PDF after a successful final document save', async () 
     assert.equal(stopped.recording, false);
     assert.equal(stopped.savedPdfFilename, 'completed-flow.pdf');
     assert.equal(stopped.interimOutput, null);
-    assert.equal(fixture.exportRequests.length, 2);
-    assert.deepEqual(
-      JSON.parse(new URL(fixture.exportRequests[0].url, 'https://extension.test').searchParams.get('outputs')),
-      [{
-        format: 'pdf',
-        filename: `Jshotz/${fixture.sessionId}/JShotz-interim.pdf`,
-        overwrite: true
-      }]
-    );
-    assert.deepEqual(fixture.removedDownloads, [5001]);
-    assert.deepEqual(fixture.erasedDownloads[0], { id: 5001 });
+    // Only the final document uses the output tab; the interim PDF never did.
+    assert.equal(fixture.exportRequests.length, 1);
+    const interimId = fixture.downloadRequests.findIndex((request) => request.filename.endsWith('JShotz-interim.pdf')) + 1;
+    assert.ok(interimId > 0);
+    assert.deepEqual(fixture.removedDownloads, [interimId]);
+    assert.deepEqual(fixture.erasedDownloads[0], { id: interimId });
     assert.match(fixture.erasedDownloads[1].filenameRegex, /Jshotz.*session_before_crash.*png\$$/);
     assert.equal(fixture.erasedDownloads.length, 2);
   } finally {
@@ -6496,8 +6718,10 @@ test('deletes the interim PDF when the user discards the session', async () => {
     assert.equal(stopped.recording, false);
     assert.equal(stopped.completedEvidence, null);
     assert.equal(stopped.interimOutput, null);
-    assert.deepEqual(fixture.removedDownloads, [5001]);
-    assert.deepEqual(fixture.erasedDownloads, [{ id: 5001 }]);
+    const interimId = fixture.downloadRequests.findIndex((request) => request.filename.endsWith('JShotz-interim.pdf')) + 1;
+    assert.ok(interimId > 0);
+    assert.deepEqual(fixture.removedDownloads, [interimId]);
+    assert.deepEqual(fixture.erasedDownloads, [{ id: interimId }]);
   } finally {
     globalThis.chrome = originalChrome;
   }
@@ -7866,11 +8090,7 @@ test('rejects invalid or stale clipboard screenshots and keeps the capture queue
       assert.equal(rejected.sequence, initial.sequence);
     }
     const stale = await sendMessage(messageListener, { ...message, sessionId: 'old-session' });
-    assert.match(stale.error, /recording changed or is paused/);
-    await sendMessage(messageListener, { type: 'SET_PAUSED', paused: true });
-    const paused = await sendMessage(messageListener, message);
-    assert.match(paused.error, /recording changed or is paused/);
-    await sendMessage(messageListener, { type: 'SET_PAUSED', paused: false });
+    assert.match(stale.error, /recording changed or stopped/);
 
     fixture.setOffscreenProcessFailure(() => new Error('Invalid image bytes'));
     const failed = await sendMessage(messageListener, message);
@@ -7884,6 +8104,104 @@ test('rejects invalid or stale clipboard screenshots and keeps the capture queue
     assert.equal(captured.sequence, initial.sequence + 1);
     assert.equal(captured.captures.at(-1).title, 'Relevant Screenshots from Clipboard');
     assert.ok(fixture.storageSnapshot().flowRecorderLog.some((line) => line.includes('CLIPBOARD_CAPTURE_FAILED')));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('clipboard screenshots (popup and floating page button) work in every mode and while paused, only from recorded tabs', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const initial = await sendMessage(listener, { type: 'GET_STATE' });
+    const fromTab = (message, tabId) => new Promise((resolve) => listener(message, { tab: { id: tabId } }, resolve));
+    const dataUrl = 'data:image/png;base64,Y2xpcGJvYXJk';
+
+    assert.equal((await fromTab({ type: 'PAGE_CLIPBOARD_STATE_REQUEST' }, initial.tabId)).visible, true);
+    assert.equal((await fromTab({ type: 'PAGE_CLIPBOARD_STATE_REQUEST' }, 999)).visible, false);
+    const outsider = await fromTab({ type: 'CAPTURE_CLIPBOARD_FROM_PAGE', dataUrl }, 999);
+    assert.equal(outsider.ok, false);
+
+    const added = await fromTab({ type: 'CAPTURE_CLIPBOARD_FROM_PAGE', dataUrl }, initial.tabId);
+    assert.equal(added.ok, true, added.error);
+    const after = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(after.sequence, initial.sequence + 1);
+    assert.equal(after.captures.at(-1).reason, 'clipboard');
+
+    fixture.tabMessages.length = 0;
+    await sendMessage(listener, { type: 'SET_PAUSED', paused: true });
+    assert.ok(!fixture.tabMessages.some(({ message }) => message.type === 'PAGE_CLIPBOARD_BUTTON' && message.visible === false),
+      'pausing keeps the floating button');
+    assert.equal((await fromTab({ type: 'PAGE_CLIPBOARD_STATE_REQUEST' }, initial.tabId)).visible, true);
+    const paused = await fromTab({ type: 'CAPTURE_CLIPBOARD_FROM_PAGE', dataUrl }, initial.tabId);
+    assert.equal(paused.ok, true, paused.error);
+    const popupPaused = await sendMessage(listener, {
+      type: 'CAPTURE_CLIPBOARD', sessionId: initial.sessionId, dataUrl: 'data:image/png;base64,cG9wdXA='
+    });
+    assert.equal(popupPaused.error, undefined);
+    const pausedState = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(pausedState.paused, true);
+    assert.equal(pausedState.sequence, initial.sequence + 3);
+
+    await sendMessage(listener, { type: 'SET_PAUSED', paused: false });
+    const mobile = await sendMessage(listener, {
+      type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true
+    });
+    assert.equal(mobile.settings.captureMode, 'mobile');
+    assert.equal((await fromTab({ type: 'PAGE_CLIPBOARD_STATE_REQUEST' }, initial.tabId)).visible, true);
+    const mobilePaste = await fromTab({ type: 'CAPTURE_CLIPBOARD_FROM_PAGE', dataUrl: 'data:image/png;base64,bW9iaWxl' }, initial.tabId);
+    assert.equal(mobilePaste.ok, true, mobilePaste.error);
+    const mobilePopup = await sendMessage(listener, {
+      type: 'CAPTURE_CLIPBOARD', sessionId: initial.sessionId, dataUrl: 'data:image/png;base64,bW9iaWxlMg=='
+    });
+    assert.equal(mobilePopup.error, undefined);
+    await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('the floating Camera button captures the visible screen in every mode and while paused, only from recorded tabs', async () => {
+  const originalChrome = globalThis.chrome;
+  const fixture = createChrome();
+  globalThis.chrome = fixture.chrome;
+  try {
+    await loadBackground();
+    const listener = fixture.chrome.runtime.onMessage.listeners.at(-1);
+    const initial = await sendMessage(listener, { type: 'GET_STATE' });
+    const tab = { id: initial.tabId, windowId: 11, url: 'https://example.test/page' };
+    const fromTab = (message, sender) => new Promise((resolve) => listener(message, { tab: sender }, resolve));
+
+    const outsider = await fromTab({ type: 'CAPTURE_CAMERA_FROM_PAGE' }, { id: 999, windowId: 1 });
+    assert.equal(outsider.ok, false);
+
+    fixture.tabMessages.length = 0;
+    const shot = await fromTab({ type: 'CAPTURE_CAMERA_FROM_PAGE' }, tab);
+    assert.equal(shot.ok, true, shot.error);
+    assert.equal(shot.source, 'tab');
+    const visibility = fixture.tabMessages
+      .filter(({ message }) => message.type === 'SCREEN_SHARE_ALERT_VISIBILITY')
+      .map(({ message }) => message.hidden);
+    assert.deepEqual(visibility, [true, false], 'JShotz overlays are hidden for the shot');
+    const after = await sendMessage(listener, { type: 'GET_STATE' });
+    assert.equal(after.sequence, initial.sequence + 1);
+    assert.equal(after.captures.at(-1).reason, 'camera');
+    assert.equal(after.captures.at(-1).title, 'Manual screenshot (Camera)');
+
+    await sendMessage(listener, { type: 'SET_PAUSED', paused: true });
+    const paused = await fromTab({ type: 'CAPTURE_CAMERA_FROM_PAGE' }, tab);
+    assert.equal(paused.ok, true, paused.error);
+    assert.equal((await sendMessage(listener, { type: 'GET_STATE' })).sequence, initial.sequence + 2);
+
+    await sendMessage(listener, { type: 'SET_PAUSED', paused: false });
+    await sendMessage(listener, { type: 'SET_SETTINGS', settings: { captureMode: 'mobile' }, mobileConfirmed: true });
+    const mobile = await fromTab({ type: 'CAPTURE_CAMERA_FROM_PAGE' }, tab);
+    assert.equal(mobile.ok, true, mobile.error);
+    assert.equal((await sendMessage(listener, { type: 'GET_STATE' })).sequence, initial.sequence + 3);
+    await sendMessage(listener, { type: 'STOP', keepFiles: false, createPdf: false });
   } finally {
     globalThis.chrome = originalChrome;
   }

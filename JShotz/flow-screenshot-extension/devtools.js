@@ -2,6 +2,9 @@ const tabId = Number(chrome.devtools?.inspectedWindow?.tabId);
 let port = null;
 let closing = false;
 let heartbeatTimer = 0;
+// Set once the port has been lost and is being reconnected (the worker was restarted). Such signals
+// report a DevTools that was already open, never a new opening that may switch the capture mode.
+let resumed = false;
 
 // After the extension is reloaded this page outlives its runtime; retrying would only keep
 // poking a half-registered service worker.
@@ -25,7 +28,7 @@ function sendPresence(type) {
     return;
   }
   try {
-    Promise.resolve(chrome.runtime.sendMessage({ type, tabId, source: 'devtools-page' })).catch(() => {});
+    Promise.resolve(chrome.runtime.sendMessage({ type, tabId, resumed, source: 'devtools-page' })).catch(() => {});
   } catch {
     stop();
   }
@@ -38,13 +41,14 @@ function connect() {
     return;
   }
   try {
-    port = chrome.runtime.connect({ name: `jshotz-devtools:${tabId}` });
+    port = chrome.runtime.connect({ name: `jshotz-devtools:${tabId}${resumed ? ':resumed' : ''}` });
   } catch {
     stop();
     return;
   }
   port.onDisconnect.addListener(() => {
     port = null;
+    resumed = true;
     if (!closing) setTimeout(connect, 250);
   });
   sendPresence('DEVTOOLS_HEARTBEAT');

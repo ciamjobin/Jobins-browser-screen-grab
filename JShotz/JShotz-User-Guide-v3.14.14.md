@@ -1,6 +1,6 @@
 # JShotz User Guide
 
-**Version 3.14.13**
+**Version 3.14.14**
 
 JShotz is a browser extension for Chrome, Edge, and Firefox that records a browsing flow as clean
 screenshots and exports PDF or Word documents. Each document shows the action time above its image
@@ -26,14 +26,14 @@ happened in a browser session.
 ## 1. Installing the extension
 
 **Chrome / Edge**
-1. Unzip `JShotz-3.14.13-chrome-edge.zip`.
+1. Unzip `JShotz-3.14.14-chrome-edge.zip`.
 2. Go to `chrome://extensions` (or `edge://extensions`).
 3. Turn on **Developer mode** (top-right toggle).
 4. Click **Load unpacked** and select the unzipped folder that contains `manifest.json`.
 5. If updating, remove or disable the old version first so only one JShotz copy is loaded.
 
 **Firefox**
-1. Unzip `JShotz-3.14.13-firefox.zip`.
+1. Unzip `JShotz-3.14.14-firefox.zip`.
 2. Go to `about:debugging#/runtime/this-firefox`.
 3. Click **Load Temporary Add-on** and select the `manifest.json` inside the unzipped folder.
 4. Firefox 128+ is required.
@@ -42,7 +42,7 @@ Once loaded, pin the JShotz icon to your toolbar for easy access.
 
 ### Sharing with other teams
 
-Distribute only `JShotz-3.14.13-team-release.zip`, which contains both browser packages and
+Distribute only `JShotz-3.14.14-team-release.zip`, which contains both browser packages and
 the PDF guides. Shipped JavaScript and CSS are minified without source maps. Tests, build
 scripts, dependencies, and the development repository are not included. The readable
 development files remain private and unchanged by the build.
@@ -194,10 +194,26 @@ dropdown at any time. Switching *to* Screen/window mode opens a small picker win
 automatically brought to the front first, since the picker needs a real click. Once a healthy
 source is confirmed, the helper minimizes so it never appears in the captured evidence.
 
-**Cancelling initial screen selection:** Closing the helper or cancelling the browser's share
-picker aborts startup, clears **Starting a new recording**, and re-enables the controls.
-JShotz shows the reason without starting a recording or silently changing capture mode.
-Choose **Start new recording** to retry sharing or select Tab/API before starting again.
+**Cancelling initial screen selection:** If you start a recording in Screen/window (DevTools) mode
+and then close the helper or cancel the browser's share picker, JShotz does not hang and does not
+abort. It tells you that it will continue in API mode (a desktop notification and a note under
+**Active source** in the popup), switches the capture source to **API + Screenshot**, and starts
+recording the browser tab and its API calls with Clean files on. Switch back to Screen/window at
+any time to share again.
+
+**Reshare screen:** While recording in Screen/window mode, or whenever DevTools is open, the popup
+shows an amber **Reshare screen** button directly below **Clipboard screenshot** and the start/stop
+button (it stays visible while a share is pending or screen evidence is paused). In Screen/window
+mode it brings the sharing helper back so you can pick a different screen or window; in another mode
+with DevTools open it switches to Screen/window, which opens the helper. Screen evidence pauses
+until the new share is confirmed. It is not shown in Mobile Mode.
+
+**Popup buttons:** Buttons use an iOS-style rounded-rectangle shape with a two-tone gradient, and
+every action has its own colour. **Clipboard screenshot** (burgundy) is the first button, followed
+by start/stop (indigo/red), **Continue recording** (teal), **Reshare screen** (yellow), pause
+(graphite), **Instant screenshot** (green), **Capture whole page** (blue), **Capture shared
+screen** (purple), **Save checkpoint** (orange) and **Generate evidences** (magenta). Unavailable
+buttons keep their colour but are dimmed.
 
 While recording, **Active source** below the selector shows the mode actually committed to the
 flow, including automatic mode changes. **API + Screenshot** records browser-tab screenshots
@@ -214,12 +230,16 @@ the helper stays visible until a healthy selection is confirmed.
 **DevTools switches the mode for you.** If DevTools is open when you open the popup, the capture
 source is preselected as **Screen / window (DevTools + taskbar)** unless you pick another mode
 yourself. A newly detected DevTools opening also preselects Screen in an idle popup, even if you
-previously picked API or Tab. If you open DevTools while recording in Tab or API mode, JShotz opens the share helper:
-choose Entire Screen (or the Chrome window) and JShotz switches to Screen + DevTools. Until you
-confirm the share it keeps capturing in Tab mode, so no screenshots are lost, and if you close the
-helper without sharing it stays in Tab mode and tells you so. It asks once per time DevTools is
-opened; switch modes manually at any time. DevTools that was already open when you started a
-recording in a mode you chose is left as you chose it.
+previously picked API or Tab. If you open DevTools while recording in Tab or API mode, JShotz first
+switches the capture source to **Screen + DevTools** and then opens the share helper: choose Entire
+Screen (or the Chrome window). Until you confirm the share it keeps capturing the tab, so no
+screenshots are lost. If you close the helper without sharing, JShotz returns to the mode you were
+using (Tab or API) and tells you so. If you choose any mode other than Screen while the helper is
+waiting, the helper and the in-page share reminder close immediately. The share prompt never
+appears while the capture source is API or Tab. It asks once per time DevTools is opened; switch
+modes manually at any time. DevTools that was already open when you started a recording in a mode
+you chose is left as you chose it, and a DevTools panel that simply reconnects after the browser
+restarts the extension in the background is never treated as a new opening.
 
 **Closing DevTools switches back.** If DevTools is closed during a Screen + DevTools recording,
 JShotz switches to Tab viewport mode after about two and a half seconds and keeps capturing, so no
@@ -241,6 +261,19 @@ helper rejects it. Whenever no healthy share is available — a rejected or canc
 stopped/blank share, or an action that was skipped because sharing is paused — JShotz shows a
 desktop notification (with a running count of skipped actions), sets the toolbar badge to **!**,
 and brings the sharing helper to the front. Click the notification to reopen the helper.
+
+The recorded page also shows a reminder banner (dark blue, white text, headed **JShotz ? Screen
+sharing needed**) with two buttons and a **?** to hide it: **Choose screen?** brings the sharing
+helper forward. **Capture this window + DevTools** stays in
+Screen + DevTools mode and makes the tab you clicked the recording tab and its Chrome window the
+share target. The tab, window and DevTools state are passed to the sharing helper. On Chrome and
+Edge the helper opens the browser's share picker straight away, centred over that window and on its
+**Window** pane, so there is nothing to click in the helper itself. Browser security still requires
+you to pick the window and click **Share** once in that picker; no browser lets an extension share
+a window silently. On Firefox the helper's own share button is still used. If DevTools is undocked, choose **Entire Screen** instead. Once
+shared, the popup shows `Requested share: the Chrome window "<title>"` and what kind of source was
+actually picked (a window or the entire screen). Browsers do not tell extensions *which* window
+was picked, so check that you chose the named window.
 
 While Screen/window mode is active, JShotz watches the shared pixels because browser security does
 not expose the native DevTools DOM to extensions. A screenshot is buffered when an API request opens,
@@ -341,6 +374,9 @@ session.
   stored screenshots, and offers **Generate evidences**. Click **Continue recording** to resume the
   same session in its original folder (see **Continuing after a browser crash** below), or start a
   new recording for a new flow.
+  After a normal stop into Downloads, **Continue recording** likewise resumes the finished session
+  in its own `Downloads/Jshotz/<session>` folder with the next screenshot number, without asking
+  you to choose a folder.
 5. When you're done, click **Stop recording**. Use the **Screenshots** list to clear any frames
   you do not want in output. **Select all** starts checked and automatically clears when any
   individual screenshot is unchecked. This choice remains for the current recording if the popup
@@ -385,7 +421,10 @@ available until you start a new recording.
 | Capture shared screen | When screen sharing is live, click **Capture shared screen**, or press **Alt+Shift+D** | Captures the shared screen whether or not DevTools is open. The retained helper is temporarily activated and returned to standby if normal flow capture is in Tab or API mode |
 | Clipboard screenshot | Copy a screenshot from another application, then click **Clipboard screenshot** | Inserts the image at the current point in the flow with the heading **Relevant Screenshots from Clipboard** |
 
-Manual captures are available only while recording is active and not paused.
+Manual captures are available only while recording is active and not paused. **Clipboard screenshot**
+and the floating **Paste screenshot** and **Capture screen** buttons are the exception: they work in
+every capture mode, including Mobile Mode, and while automatic recording is paused, so you can keep
+adding manual screenshots.
 
 For example, use Windows **Win+Shift+S** to copy a screenshot, return to the recording tab,
 open JShotz, and click **Clipboard screenshot**. Allow clipboard access if prompted. The image
@@ -394,6 +433,26 @@ and final PDF/Word evidence unless you deselect it. Recording continues without 
 changing the capture source. Individual PNGs follow **Save individual PNG files**.
 An empty clipboard, denied permission, or unreadable image displays an error without ending the
 flow. JShotz reads the clipboard only when you click this button; it does not monitor it.
+
+**Floating Paste screenshot button:** In every capture mode, including Mobile Mode, and also while
+recording is paused, each recorded page shows a burgundy **?? Paste screenshot** tab docked to the
+middle of its right edge, with a teal **?? Capture screen** tab directly below it. Click it to add
+the clipboard image to the flow without opening the popup; a short message confirms or explains
+the result. The browser may ask once to allow clipboard access for the site. Clicks on this button
+are never recorded as flow actions, and the button is hidden while JShotz photographs the tab or
+takes a whole-page capture. In Screen/window mode the shared screen shows everything on screen, so
+the button can appear in screen-mode screenshots.
+
+**Floating Capture screen (camera) button:** Click **?? Capture screen** to add what is visible right
+now to the flow, with the heading **Manual screenshot (Camera)**. JShotz hides its own floating
+buttons and banner for the shot. In Screen/window mode with a healthy share the shared screen is
+captured (so DevTools is included); in every other mode, and if the shared frame is unavailable,
+the visible browser tab is captured. Like the paste button, it works in Mobile Mode and while
+automatic capture is paused, and clicks on it are never recorded as flow actions.
+In Mobile Mode the button is hidden from device-screen frames and taps on it are never recorded
+as device actions.
+Chrome and Edge builds also ask for the screen-capture (`desktopCapture`) permission, used to open
+the share picker directly; updating an installed extension may ask you to approve it.
 Updating an installed extension may require approving the new clipboard-read permission.
 
 ### Saving while continuing
@@ -424,6 +483,16 @@ session's Downloads folder, so repeated backups do not create a growing set of f
 interim PDF remains available if the browser crashes, closes accidentally, or the recording stops
 without a document. A successful final PDF/Word save, or a successful post-stop **Generate
 evidences** save, removes the interim PDF.
+
+The interim PDF is built entirely in the background (an invisible extension document) and saved
+directly, so no tab or window opens and the browser never switches windows mid-recording. This
+applies to every capture mode, including Mobile Mode, and to incognito windows. If the background
+document cannot build it, the extension's service worker builds the PDF itself and saves it
+directly, so a **Writing PDF** tab never opens for the interim backup.
+
+**Clean files:** API and Screen/window modes always produce the Clean files unless you uncheck
+**Clean Document** yourself. This holds however often the mode changes between API and
+Screen/DevTools during a recording, including the automatic DevTools switches.
 
 ### Manifest backup from the first moment
 

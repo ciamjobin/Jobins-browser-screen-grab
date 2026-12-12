@@ -116,11 +116,15 @@ export async function getFrame(sequence) {
     } catch {}
   }
   const key = `${FRAME_PREFIX}${sequence}`;
-  return (await chrome.storage.local.get(key))[key] || null;
+  // Offscreen documents have no chrome.storage; there only IndexedDB frames are readable.
+  const local = globalThis.chrome?.storage?.local;
+  if (!local) return null;
+  return (await local.get(key))[key] || null;
 }
 
 async function legacyFrames({ metadataOnly = false } = {}) {
-  const local = chrome.storage.local;
+  const local = globalThis.chrome?.storage?.local;
+  if (!local) return [];
   if (typeof local.getKeys === 'function') {
     const keys = (await local.getKeys()).filter(isLegacyFrameKey);
     if (!keys.length) return [];

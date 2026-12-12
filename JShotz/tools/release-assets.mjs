@@ -26,6 +26,7 @@ export const releaseAssets = [
   'offscreen.js',
   'output-dialog.html',
   'output-dialog.js',
+  'output-build.js',
   'page-fields.js',
   'page-hook.js',
   'pdf-import.html',

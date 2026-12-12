@@ -3,7 +3,7 @@ import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { prepareReleaseAsset, releaseAssets } from './tools/release-assets.mjs';
 
-const CHROMIUM_ONLY_PERMS = new Set(['offscreen', 'downloads.ui', 'debugger']);
+const CHROMIUM_ONLY_PERMS = new Set(['offscreen', 'downloads.ui', 'debugger', 'desktopCapture']);
 let failed = false;
 
 const check = (label, ok, detail = '') => {
